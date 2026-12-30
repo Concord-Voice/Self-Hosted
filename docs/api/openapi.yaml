@@ -16411,14 +16411,44 @@ paths:
                     type: string
         '400':
           $ref: '#/components/responses/BadRequest'
+        '401':
+          description: >-
+            The session is missing, invalid, revoked, or no longer matches the current credential.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '404':
-          $ref: '#/components/responses/NotFound'
+          description: >-
+            The account has no active authenticator app.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          description: >-
+            The name could not be saved. Nothing was changed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /mfa/totp/reveal:
     post:
       tags:
       - MFA
       summary: Reveal current TOTP secret
-      description: 'Returns the caller''s live TOTP secret and otpauth URL only after verifying password and an exact current 6-digit TOTP code (never backup codes or WebAuthn inline tokens). Rate limit: 3 requests per 15 minutes (user-based, fail-closed). Response sets Cache-Control: no-store.'
+      description: >-
+        Returns the caller's live TOTP secret and otpauth URL after it verifies the
+        password and the current 6-digit authenticator code. A backup code or an inline
+        WebAuthn token is refused. A successful reveal records a security event and emails
+        the account a notice. `code` and `mfa_code` are the same field; send one. The
+        response sets Cache-Control: no-store.
+
+
+        Rate limit: 3 requests per 15 minutes (user-based). When the limiter cannot be
+        read the request is refused with 503.
       operationId: mfaTotpReveal
       security:
       - BearerAuth: []
@@ -16451,16 +16481,33 @@ paths:
                     type: string
         '400':
           $ref: '#/components/responses/BadRequest'
+        '401':
+          description: >-
+            The session is missing, invalid, revoked, or no longer matches the current credential.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '403':
-          description: Step-up required or invalid password / TOTP code
+          description: >-
+            The password or the current authenticator code is missing or wrong. When the
+            code is missing or is not a 6-digit authenticator code, the body sets
+            `totp_required`, `mfa_required` and `methods: ["totp"]`.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/StepUpError'
         '423':
-          $ref: '#/components/responses/AccountLocked'
+          description: >-
+            The account is locked after repeated wrong passwords (`error_code` `account_locked`). A wrong password here counts toward the same lockout as `/auth/login`, and while it holds even the correct password is refused.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '429':
-          $ref: '#/components/responses/StepUpAttemptsExhausted'
+          $ref: '#/components/responses/RateOrStepUpBudgetLimited'
+        '500':
+          $ref: '#/components/responses/StepUpVerificationFailed'
         '503':
           $ref: '#/components/responses/StepUpBudgetUnavailable'
   /mfa/totp/rotate/send-code:
@@ -16468,7 +16515,17 @@ paths:
       tags:
       - MFA
       summary: Send Email or Phone code for sole-TOTP rotation
-      description: 'Sends a 6-digit Email or Phone verification code when TOTP is the account''s sole real MFA method and the selected recovery channel is enabled. Rate limit: 3 requests per 5 minutes (user-based, fail-closed).'
+      description: >-
+        Sends a 6-digit email or phone code that `/mfa/totp/rotate/begin` accepts together
+        with the password. It works only when the authenticator app is the account's only
+        inline factor and the chosen channel is an enabled MFA method. It is refused when
+        sign-in requires the email and phone codes together, since one of them alone is
+        not a complete factor there. A phone request repeated while an earlier one is live
+        resends on the same `challenge_id`.
+
+
+        Rate limit: 3 requests per 5 minutes (user-based). When the limiter cannot be
+        read the request is refused with 503.
       operationId: mfaTotpRotateSendCode
       security:
       - BearerAuth: []
@@ -16491,6 +16548,7 @@ paths:
                   enum:
                   - text
                   - whatsapp
+                  description: Phone only. The delivery route, one the account has consented to.
       responses:
         '200':
           description: Recovery verification code sent
@@ -16505,30 +16563,72 @@ paths:
                     type: string
                   operation_id:
                     type: string
+                    description: Phone only.
                   route:
                     type: string
+                    description: Phone only.
                   masked_phone:
                     type: string
+                    description: Phone only.
                   expires_in:
                     type: integer
+                    description: Seconds until the code expires (600 for email, at most 300 for phone).
         '400':
           $ref: '#/components/responses/BadRequest'
-        '409':
-          description: Account has usable WebAuthn credentials; use a passkey or security key instead
+        '401':
+          description: >-
+            The session is missing, invalid, revoked, or no longer matches the current credential.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '403':
+          description: >-
+            The phone factor changed, so the verification cannot continue.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: >-
+            The account has a usable passkey or security key and must use it, requires its email and phone codes together, or already has
+            another phone verification in progress.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          $ref: '#/components/responses/PhoneSendRefused'
         '429':
-          $ref: '#/components/responses/TooManyRequests'
+          description: >-
+            Too many requests, or a code was sent moments ago. `Retry-After` gives the wait in seconds.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: >-
+            The code could not be prepared. Nothing was sent.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '503':
-          $ref: '#/components/responses/ServiceUnavailable'
+          description: >-
+            Email or phone delivery, or the limiter, is unavailable. Retry later.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /mfa/totp/rotate/begin:
     post:
       tags:
       - MFA
       summary: Begin atomic TOTP rotation
-      description: 'Stages a new sealed TOTP secret in Redis (10m TTL) without altering the active authenticator. If any usable WebAuthn key exists, strictly requires password plus a WebAuthn inline token for purpose `mfa_settings.totp_rotate`. When TOTP is the sole real MFA method, accepts password plus one of: the exact current TOTP, an enabled Email/Phone recovery code, or a backup code with `method: backup_code` (for a lost authenticator; the code is spent). A backup code sent under any other method is refused. Rate limit: 3 requests per minute (user-based). Response sets Cache-Control: no-store.'
+      description: 'Stages a new sealed TOTP secret in Redis (10m TTL) without altering the active authenticator. If any usable WebAuthn key exists, strictly requires password plus a WebAuthn inline token for purpose `mfa_settings.totp_rotate`. When TOTP is the sole real MFA method, accepts password plus one of: the exact current TOTP, an enabled Email/Phone recovery code, or a backup code with `method: backup_code` (for a lost authenticator; the code is spent). A backup code sent under any other method is refused. An Email or Phone code is refused when sign-in requires both together. `code` and `mfa_code` are the same field; send one. The new secret works only from the sign-in that asked for it. Response sets Cache-Control: no-store.
+
+
+        Rate limit: 3 requests per minute (user-based). When the limiter cannot be read the request is refused with 503.'
       operationId: mfaTotpRotateBegin
       security:
       - BearerAuth: []
@@ -16555,6 +16655,7 @@ paths:
                   - backup_code
                 challenge_id:
                   type: string
+                  description: Required for `email` and `phone`; the value `/mfa/totp/rotate/send-code` returned.
                 authenticator_name:
                   type: string
       responses:
@@ -16575,18 +16676,44 @@ paths:
                     type: string
                   expires_in:
                     type: integer
+                    description: Seconds until the pending secret expires (600).
+                    example: 600
         '400':
           $ref: '#/components/responses/BadRequest'
+        '401':
+          description: >-
+            The session is missing, invalid, revoked, or no longer matches the current credential.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '403':
-          description: Step-up required or invalid factor
+          description: >-
+            The password or the second factor is missing or wrong. When it is missing, the
+            body sets `mfa_required` and `methods`, the factors this account can use here:
+            `webauthn` alone, or `totp`, `backup_code` and any usable `email` and `phone`.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/StepUpError'
+        '409':
+          description: >-
+            The account's factors changed while the request ran. No code was spent.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '423':
-          $ref: '#/components/responses/AccountLocked'
+          description: >-
+            The account is locked after repeated wrong passwords (`error_code` `account_locked`). A wrong password here counts toward the same lockout as `/auth/login`, and while it holds even the correct password is refused.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '429':
-          $ref: '#/components/responses/StepUpAttemptsExhausted'
+          $ref: '#/components/responses/RateOrStepUpBudgetLimited'
+        '500':
+          $ref: '#/components/responses/StepUpVerificationFailed'
         '503':
           $ref: '#/components/responses/StepUpBudgetUnavailable'
   /mfa/totp/rotate/finish:
@@ -16594,7 +16721,20 @@ paths:
       tags:
       - MFA
       summary: Commit atomic TOTP rotation
-      description: 'Verifies a 6-digit code from the pending rotated secret and atomically replaces the active TOTP secret while preserving existing backup codes. Rate limit: 5 requests per minute (user-based).'
+      description: >-
+        Verifies a 6-digit code from the pending secret and replaces the active one in one
+        transaction. Existing backup codes keep working and other sessions stay signed in.
+        The old authenticator works until this succeeds. A 5xx does not say whether the
+        change was saved, so read `/mfa/status` before retrying.
+
+
+        Once the change commits, every connected client of the account receives a
+        `permissions_changed` WebSocket event (`data` is `{}`), and the account gets an
+        email notice that names the factor that approved the change.
+
+
+        Rate limit: 5 requests per minute (user-based). When the limiter cannot be read
+        the request is refused with 503.
       operationId: mfaTotpRotateFinish
       security:
       - BearerAuth: []
@@ -16629,7 +16769,19 @@ paths:
                   backup_codes_preserved:
                     type: boolean
         '400':
-          $ref: '#/components/responses/BadRequest'
+          description: >-
+            The request is malformed, or the rotation expired or belongs to another sign-in. Start again.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: >-
+            The session is missing, invalid, revoked, or no longer matches the current credential.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '403':
           description: Invalid verification code
           content:
@@ -16637,7 +16789,28 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '409':
-          description: TOTP state changed or a WebAuthn key was added during rotation
+          description: After the rotation began, the authenticator app was changed, a passkey or security key was added, or sign-in began to require the email and phone codes together for a rotation that one of them approved. Start again.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: >-
+            Too many requests, or too many wrong codes for this account.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: >-
+            The change could not be saved, or its outcome is unknown.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: >-
+            The pending secret or the limiter could not be read. Retry shortly.
           content:
             application/json:
               schema:
@@ -17317,8 +17490,15 @@ paths:
     post:
       tags:
       - MFA
-      summary: Downgrade active passkey registration session to Security Key
-      description: 'Single-use, session-bound endpoint that replaces an in-flight passkey registration session with non-resident Security Key creation options without requiring step-up re-entry. Preserves the original 5-minute TTL ceiling. Rate limit: 5 requests per minute (user-based).'
+      summary: Continue a passkey registration as a security key
+      description: >-
+        Replaces the caller's passkey registration in progress with security key creation
+        options, without asking for the password and factor again. It works once per
+        registration and only from the sign-in that began it, and it keeps the original
+        5-minute expiry.
+
+
+        Rate limit: 5 requests per minute (user-based).
       operationId: mfaWebauthnRegisterFallback
       security:
       - BearerAuth: []
@@ -17334,9 +17514,30 @@ paths:
                     type: object
                     additionalProperties: true
         '400':
-          $ref: '#/components/responses/BadRequest'
+          description: >-
+            No registration is in progress, or it belongs to another sign-in.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: >-
+            The session is missing, invalid, revoked, or no longer matches the current credential.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '409':
-          description: Fallback already used or active session is not a passkey registration
+          description: The fallback was already used, or the registration in progress is not for a passkey.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          description: >-
+            The security key options could not be prepared.
           content:
             application/json:
               schema:
@@ -17385,18 +17586,9 @@ paths:
                     type: string
                   is_passkey:
                     type: boolean
-                  effective_kind:
-                    type: string
-                    enum:
-                    - passkey
-                    - security_key
                   downgraded_from_passkey:
                     type: boolean
-                  downgrade_reason:
-                    type: string
-                    enum:
-                    - uv_unavailable
-                    - fallback
+                    description: True when the registration began as a passkey and the fallback turned it into a security key.
                   backup_eligible:
                     type: boolean
                   backup_state:
@@ -33379,6 +33571,13 @@ components:
             client can name the prompt.
           items:
             type: string
+        totp_required:
+          type: boolean
+          description: >-
+            Present and true only from `/mfa/totp/reveal`, which accepts nothing but the
+            current authenticator code. `/mfa/totp/rotate/begin` is the other exception to
+            the rule above: when the account has no passkey or security key, its `methods`
+            can also name "backup_code", "email" and "phone".
         inline_factor_required:
           type: boolean
           description: >-
@@ -34156,6 +34355,10 @@ components:
         mfa_code:
           type: string
           description: Required when MFA is already active (TOTP, backup code, or inline WebAuthn token)
+        authenticator_name:
+          type: string
+          maxLength: 64
+          description: Optional display name for the authenticator app. Read by TOTP setup only.
     StepUpRequirements:
       type: object
       description: The caller's step-up factors (GET /mfa/step-up). Carries no timestamps, credential names or
@@ -34308,6 +34511,20 @@ components:
           type: boolean
         totp_confirmed:
           type: boolean
+        authenticator_name:
+          type: string
+          description: Absent when no authenticator app is stored, like the three times below.
+        totp_created_at:
+          type: string
+          format: date-time
+        totp_confirmed_at:
+          type: string
+          format: date-time
+          nullable: true
+        totp_last_used_at:
+          type: string
+          format: date-time
+          nullable: true
         webauthn_credentials:
           type: integer
           description: Number of registered WebAuthn credentials
@@ -34351,6 +34568,14 @@ components:
           enum:
           - hardware
           - platform
+          - passkey
+        is_passkey:
+          type: boolean
+          description: True when the credential can sign in on its own.
+        backup_eligible:
+          type: boolean
+        backup_state:
+          type: boolean
         created_at:
           type: string
           format: date-time

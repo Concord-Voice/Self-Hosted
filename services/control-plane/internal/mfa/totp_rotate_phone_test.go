@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"sync"
 	"testing"
 	"time"
@@ -23,6 +24,8 @@ type toggleablePhoneProvider struct {
 	checks int
 	status phoneverify.Status
 	err    error
+	// onCheck runs while the provider judges a code.
+	onCheck func()
 }
 
 func (p *toggleablePhoneProvider) Start(_ context.Context, req phoneverify.StartRequest) (phoneverify.Verification, error) {
@@ -36,6 +39,9 @@ func (p *toggleablePhoneProvider) Check(_ context.Context, _ phoneverify.CheckRe
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.checks++
+	if p.onCheck != nil {
+		p.onCheck()
+	}
 	if p.err != nil {
 		return phoneverify.CheckResult{}, p.err
 	}
@@ -71,13 +77,16 @@ func TestPhoneOperationsTOTPRotate_InvalidArgGuards(t *testing.T) {
 }
 
 // sentPhoneRotation signs a user up with an authenticator app and a verified
-// phone, sends a rotation code to that phone and returns its challenge.
-func sentPhoneRotation(t *testing.T, provider *toggleablePhoneProvider) (*testhelpers.TestServer, testhelpers.TestUser, string) {
+// phone, sends a rotation code to that phone and returns its challenge and the
+// refresh token of the session that sent it.
+func sentPhoneRotation(t *testing.T, provider *toggleablePhoneProvider) (ts *testhelpers.TestServer, user testhelpers.TestUser, challengeID, session string) {
 	t.Helper()
 	host, port, roots, mailCode := captureVerificationEmail(t, false)
-	ts := testhelpers.SetupTestServerWithPhoneVerificationProviderAndSMTP(t, provider, host, port, roots)
-	user := ts.CreateTestUser(t, "totprotatephone")
+	ts = testhelpers.SetupTestServerWithPhoneVerificationProviderAndSMTP(t, provider, host, port, roots)
+	user = ts.CreateTestUser(t, "totprotatephone")
+	user.AccessToken, session = tokensOf(t, passwordLogin(ts, user))
 	secret, _ := enrollTOTP(t, ts, user)
+	user.AccessToken, session = tokensOf(t, refreshWith(ts, session))
 	totpCode, err := totp.GenerateCodeCustom(secret, time.Now(), totp.ValidateOpts{
 		Period: 30, Digits: otp.DigitsSix, Algorithm: otp.AlgorithmSHA1,
 	})
@@ -107,34 +116,44 @@ func sentPhoneRotation(t *testing.T, provider *toggleablePhoneProvider) (*testhe
 	require.Equal(t, http.StatusOK, send.Code, send.Body.String())
 	var sendBody map[string]any
 	testhelpers.ParseJSON(t, send, &sendBody)
-	challengeID, ok := sendBody["challenge_id"].(string)
+	challengeID, ok = sendBody["challenge_id"].(string)
 	require.True(t, ok)
 	require.NotEmpty(t, challengeID)
 	assert.NotEmpty(t, sendBody["operation_id"])
 	assert.NotEmpty(t, sendBody["masked_phone"])
-	return ts, user, challengeID
+	return ts, user, challengeID, session
 }
 
 func TestTOTPRotate_PhoneRecovery_EndToEnd(t *testing.T) {
 	// 1. Send phone rotation code
 	provider := &toggleablePhoneProvider{status: phoneverify.StatusApproved}
-	ts, user, challengeID := sentPhoneRotation(t, provider)
+	ts, user, challengeID, session := sentPhoneRotation(t, provider)
 
-	// 2. Immediate repeat send is refused while active/cooling down
-	repeat := ts.DoRequest(http.MethodPost, "/api/v1/mfa/totp/rotate/send-code", map[string]any{
-		"method": "phone", "route": "text",
-	}, testhelpers.AuthHeaders(user.AccessToken))
-	require.Contains(t, []int{http.StatusTooManyRequests, http.StatusServiceUnavailable}, repeat.Code, repeat.Body.String())
-	if repeat.Code == http.StatusTooManyRequests {
-		assert.NotEmpty(t, repeat.Header().Get("Retry-After"))
+	// 2. A repeat within the cooldown is refused with a wait time. After it, the
+	// resend goes to the same operation, so the challenge stays the same.
+	resend := func() *httptest.ResponseRecorder {
+		return ts.DoRequest(http.MethodPost, "/api/v1/mfa/totp/rotate/send-code", map[string]any{
+			"method": "phone", "route": "text",
+		}, testhelpers.AuthHeaders(user.AccessToken))
 	}
+	repeat := resend()
+	require.Equal(t, http.StatusTooManyRequests, repeat.Code, repeat.Body.String())
+	assert.NotEmpty(t, repeat.Header().Get("Retry-After"))
+	_, err := ts.DB.Exec(`UPDATE phone_mfa_operations SET next_send_at = now() - interval '1 second' WHERE user_id = $1 AND purpose = 'mfa_upgrade'`, user.ID)
+	require.NoError(t, err)
+	repeat = resend()
+	require.Equal(t, http.StatusOK, repeat.Code, repeat.Body.String())
+	assert.Equal(t, challengeID, jsonBody(t, repeat)["challenge_id"])
+
+	// The client refreshes its token here, which gives it a new sid.
+	access, session := tokensOf(t, refreshWith(ts, session))
 
 	checksBeforeWrongPW := provider.checkCount()
 
 	// 3. Wrong password must fail before invoking provider Check
 	wrongPW := ts.DoRequest(http.MethodPost, "/api/v1/mfa/totp/rotate/begin", map[string]any{
 		"password": "wrong-password", "method": "phone", "challenge_id": challengeID, "mfa_code": "123456",
-	}, testhelpers.AuthHeaders(user.AccessToken))
+	}, testhelpers.AuthHeaders(access))
 	require.Equal(t, http.StatusForbidden, wrongPW.Code, wrongPW.Body.String())
 	assert.Equal(t, checksBeforeWrongPW, provider.checkCount(), "wrong password must not trigger provider Check")
 
@@ -142,14 +161,14 @@ func TestTOTPRotate_PhoneRecovery_EndToEnd(t *testing.T) {
 	provider.setStatus(phoneverify.StatusPending)
 	pending := ts.DoRequest(http.MethodPost, "/api/v1/mfa/totp/rotate/begin", map[string]any{
 		"password": testPassword, "method": "phone", "challenge_id": challengeID, "mfa_code": "000000",
-	}, testhelpers.AuthHeaders(user.AccessToken))
+	}, testhelpers.AuthHeaders(access))
 	require.Equal(t, http.StatusForbidden, pending.Code, pending.Body.String())
 
 	// 5. Valid password with approved phone code succeeds
 	provider.setStatus(phoneverify.StatusApproved)
 	begin := ts.DoRequest(http.MethodPost, "/api/v1/mfa/totp/rotate/begin", map[string]any{
 		"password": testPassword, "method": "phone", "challenge_id": challengeID, "mfa_code": "123456",
-	}, testhelpers.AuthHeaders(user.AccessToken))
+	}, testhelpers.AuthHeaders(access))
 	require.Equal(t, http.StatusOK, begin.Code, begin.Body.String())
 	var beginBody map[string]any
 	testhelpers.ParseJSON(t, begin, &beginBody)
@@ -171,21 +190,39 @@ func TestTOTPRotate_PhoneRecovery_EndToEnd(t *testing.T) {
 	require.NoError(t, err)
 	assert.Zero(t, exists, "phone rotation challenge key must be deleted after consumption")
 
-	// 7. Complete rotation with new secret's TOTP code
+	var held bool
+	require.NoError(t, ts.DB.QueryRow(`SELECT EXISTS (SELECT 1 FROM phone_mfa_destination_claims WHERE safe_reuse_after > clock_timestamp())`).Scan(&held))
+	assert.False(t, held, "a used code must free the number for the next one")
+
+	// Both rotation routes charge the client address as every phone route does.
+	for _, kind := range []string{"send", "check"} {
+		prefix := "mfa:{phone-budget}:" + kind + ":"
+		account, err := ts.Redis.Get(t.Context(), prefix+"account:"+user.ID).Int()
+		require.NoError(t, err)
+		sources, err := ts.Redis.Keys(t.Context(), prefix+"source:*").Result()
+		require.NoError(t, err)
+		require.Len(t, sources, 1)
+		source, err := ts.Redis.Get(t.Context(), sources[0]).Int()
+		require.NoError(t, err)
+		assert.Equal(t, account, source, kind)
+	}
+
+	// 7. A second refresh, then complete the rotation with new secret's TOTP code
 	newCode, err := totp.GenerateCodeCustom(newSecret, time.Now(), totp.ValidateOpts{
 		Period: 30, Digits: otp.DigitsSix, Algorithm: otp.AlgorithmSHA1,
 	})
 	require.NoError(t, err)
+	access, _ = tokensOf(t, refreshWith(ts, session))
 	finish := ts.DoRequest(http.MethodPost, "/api/v1/mfa/totp/rotate/finish", map[string]any{
 		"rotation_id": rotationID, "code": newCode, "authenticator_name": "Phone Recovery App",
-	}, testhelpers.AuthHeaders(user.AccessToken))
+	}, testhelpers.AuthHeaders(access))
 	require.Equal(t, http.StatusOK, finish.Code, finish.Body.String())
 }
 
 // A provider outage is an outage, never "wrong code", and rotates nothing.
 func TestTOTPRotate_PhoneProviderOutageIsUnavailable(t *testing.T) {
 	provider := &toggleablePhoneProvider{status: phoneverify.StatusApproved}
-	ts, user, challengeID := sentPhoneRotation(t, provider)
+	ts, user, challengeID, _ := sentPhoneRotation(t, provider)
 	provider.mu.Lock()
 	provider.err = errors.New("provider outage")
 	provider.mu.Unlock()
@@ -194,7 +231,62 @@ func TestTOTPRotate_PhoneProviderOutageIsUnavailable(t *testing.T) {
 		"password": testPassword, "method": "phone", "challenge_id": challengeID, "mfa_code": "123456",
 	}, testhelpers.AuthHeaders(user.AccessToken))
 	require.Equal(t, http.StatusServiceUnavailable, begin.Code, begin.Body.String())
-	exists, err := ts.Redis.Exists(t.Context(), "mfa_totp_rotate:"+user.ID).Result()
+	exists, err := ts.Redis.Keys(t.Context(), "mfa_totp_rotate:"+user.ID+":*").Result()
 	require.NoError(t, err)
-	assert.Zero(t, exists)
+	assert.Empty(t, exists)
+}
+
+// The provider judges a code once. When the rotation's own transaction refuses
+// after an approval, the approval is still there for the retry, and when it
+// expires unused it does not hold the number.
+func TestTOTPRotate_PhoneApprovalSurvivesARefusal(t *testing.T) {
+	provider := &toggleablePhoneProvider{status: phoneverify.StatusApproved}
+	ts, user, challengeID, _ := sentPhoneRotation(t, provider)
+	auth := testhelpers.AuthHeaders(user.AccessToken)
+	exec := func(query string) {
+		_, err := ts.DB.Exec(query, user.ID)
+		require.NoError(t, err)
+	}
+	begin := func() *httptest.ResponseRecorder {
+		return ts.DoRequest(http.MethodPost, "/api/v1/mfa/totp/rotate/begin", map[string]any{
+			"password": testPassword, "method": "phone", "challenge_id": challengeID, "mfa_code": "123456",
+		}, auth)
+	}
+	// A key registered while the provider answers changes what is required.
+	provider.onCheck = func() {
+		exec(`INSERT INTO user_mfa_webauthn (user_id, credential_id, credential_name, credential_type, public_key, sign_count)
+			VALUES ($1, 'race-id', 'Owner key', 'public-key', 'race-key', 0)`)
+	}
+	refused := begin()
+	require.Equal(t, http.StatusConflict, refused.Code, refused.Body.String())
+	exec(`DELETE FROM user_mfa_webauthn WHERE user_id = $1`)
+	checks := provider.checkCount()
+
+	retried := begin()
+
+	require.Equal(t, http.StatusOK, retried.Code, retried.Body.String())
+	require.Equal(t, checks, provider.checkCount(), "the retry uses the saved approval")
+	replayed := begin()
+	require.Equal(t, http.StatusForbidden, replayed.Code, "a used approval opens nothing: "+replayed.Body.String())
+}
+
+func TestTOTPRotate_ExpiredPhoneApprovalFreesTheNumber(t *testing.T) {
+	ts, user, _, _ := sentPhoneRotation(t, &toggleablePhoneProvider{status: phoneverify.StatusApproved})
+	for _, query := range []string{
+		`UPDATE phone_mfa_challenges SET provider_state = 'approved', approved_at = now() WHERE operation_id IN (SELECT operation_id FROM phone_mfa_operations WHERE user_id = $1 AND purpose = 'mfa_upgrade')`,
+		`UPDATE phone_mfa_operations SET state = 'approved', created_at = now() - interval '6 minutes', next_send_at = NULL,
+			expires_at = now() - interval '1 second' WHERE user_id = $1 AND purpose = 'mfa_upgrade'`,
+	} {
+		_, err := ts.DB.Exec(query, user.ID)
+		require.NoError(t, err)
+	}
+	_, err := mfa.CleanupExpiredPhoneMFA(t.Context(), ts.DB, 0)
+	require.NoError(t, err)
+	require.NoError(t, ts.Redis.Del(t.Context(), "mfa_totp_rotate_phone_challenge:"+user.ID).Err())
+
+	send := ts.DoRequest(http.MethodPost, "/api/v1/mfa/totp/rotate/send-code", map[string]any{
+		"method": "phone", "route": "text",
+	}, testhelpers.AuthHeaders(user.AccessToken))
+
+	require.Equal(t, http.StatusOK, send.Code, send.Body.String())
 }

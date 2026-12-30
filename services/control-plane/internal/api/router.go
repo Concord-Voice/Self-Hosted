@@ -2544,10 +2544,12 @@ func NewRouter(
 				)
 				mfaRoutes.POST("/totp/rotate/send-code",
 					middleware.RateLimitByUserFailClosed(redis, 3, 5*time.Minute),
+					mfa.PhoneRequestSource,
 					mfaHandler.TOTPRotateSendCode,
 				)
 				mfaRoutes.POST("/totp/rotate/begin",
 					middleware.RateLimitByUserFailClosed(redis, 3, 1*time.Minute),
+					mfa.PhoneRequestSource,
 					mfaHandler.TOTPRotateBegin,
 				)
 				mfaRoutes.POST("/totp/rotate/finish",

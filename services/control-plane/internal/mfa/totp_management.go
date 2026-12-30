@@ -1,6 +1,7 @@
 package mfa
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -25,6 +26,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/config"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"github.com/pquerna/otp"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -33,7 +35,7 @@ const (
 	maxAuthenticatorNameRunes      = 64
 	totpRotateSessionTTL           = 10 * time.Minute
 	totpRotateCodeTTL              = 10 * time.Minute
-	redisKeyTOTPRotate             = "mfa_totp_rotate:%s"
+	redisKeyTOTPRotate             = "mfa_totp_rotate:%s:%s" // user, rotation
 	redisKeyTOTPRotateAttempts     = "mfa_totp_rotate_attempts:%s"
 	redisKeyTOTPRotateEmailCode    = "mfa_totp_rotate_email_code:%s"
 	redisKeyTOTPRotatePhoneChal    = "mfa_totp_rotate_phone_challenge:%s"
@@ -44,6 +46,7 @@ const (
 	errMsgTOTPRotateStateChanged   = "Your authenticator settings changed during rotation. Start rotation again."
 	errMsgTOTPRotateKeyAdded       = "A passkey or security key was added during rotation. Start rotation again using that key."
 	errMsgTOTPRotateNeedWebAuthn   = "Verify with a passkey or security key to rotate your authenticator app."
+	errMsgTOTPRotatePaired         = "Email and phone codes cannot replace an authenticator app while Email + phone Hardened Mode is on. Use the current app or a backup code."
 	errMsgInvalidBackupCode        = "Invalid backup code"
 	errMsgInvalidEmailCode         = "Invalid or expired email verification code"
 	errMsgInvalidPhoneCode         = "Invalid or expired phone verification code"
@@ -61,42 +64,49 @@ var (
 	}
 )
 
-// releaseTOTPRotateScript deletes key only when its JSON field matches expected.
-var releaseTOTPRotateScript = redis.NewScript(`
-local raw = redis.call("GET", KEYS[1])
-if not raw then return 0 end
-local ok, parsed = pcall(cjson.decode, raw)
-if not ok then return 0 end
-if parsed[ARGV[1]] == ARGV[2] then
-	return redis.call("DEL", KEYS[1])
-end
-return 0
-`)
-
+// totpRotatePending is a rotation that begin opened and finish may commit.
+// PriorSecretNonce names the secret it replaces, so a second pending rotation
+// can never commit over the first. An empty name keeps the current one.
 type totpRotatePending struct {
-	RotationID           string `json:"rotation_id"`
-	SecretEnc            []byte `json:"secret_enc"`
-	SecretNonce          []byte `json:"secret_nonce"`
-	KeyVersion           int    `json:"key_version"`
-	AuthenticatorName    string `json:"authenticator_name"`
-	PriorSecretNonce     []byte `json:"prior_secret_nonce"`
-	SessionID            string `json:"session_id"`
-	CredEpoch            string `json:"cred_epoch"`
-	VerifiedWithWebAuthn bool   `json:"verified_with_webauthn"`
+	SecretEnc         []byte `json:"secret_enc"`
+	SecretNonce       []byte `json:"secret_nonce"`
+	KeyVersion        int    `json:"key_version"`
+	AuthenticatorName string `json:"authenticator_name,omitempty"`
+	PriorSecretNonce  []byte `json:"prior_secret_nonce"`
+	LoginFamily       string `json:"login_family"`
+	CredEpoch         string `json:"cred_epoch"`
+	Proof             string `json:"proof"`
 }
 
 // totpRotateChallenge is one sent code. CodeHash is set for email; the phone
-// provider holds its own code, so phone stores OperationID instead.
+// provider holds its own code.
 type totpRotateChallenge struct {
 	ChallengeID string `json:"challenge_id"`
 	CodeHash    string `json:"code_hash,omitempty"`
-	OperationID string `json:"operation_id,omitempty"`
-	SessionID   string `json:"session_id"`
+	LoginFamily string `json:"login_family"`
 	CredEpoch   string `json:"cred_epoch"`
 }
 
+// ownedBy reports whether the code was sent to this login family under this
+// credential epoch.
+func (ch totpRotateChallenge) ownedBy(family, epoch string) bool {
+	return subtle.ConstantTimeCompare([]byte(ch.LoginFamily), []byte(family)) == 1 &&
+		subtle.ConstantTimeCompare([]byte(ch.CredEpoch), []byte(epoch)) == 1
+}
+
+// loginFamilyID names the login a multi-step ceremony belongs to. A token
+// refresh between two steps replaces the sid and keeps the family. Every route
+// behind AuthRequired has a family; without one the ceremony is bound to the
+// sid, which is stricter.
+func loginFamilyID(c *gin.Context) string {
+	if _, grant, ok := middleware.VerifiedAccessFromContext(c); ok {
+		return grant.FamilyID.String()
+	}
+	return middleware.TokenSessionID(c)
+}
+
 // normalizeAuthenticatorName trims raw and checks length (1..64 runes) and
-// absence of ASCII control characters (C0/DEL). When allowEmpty is true, an
+// absence of control characters (C0, DEL, C1). When allowEmpty is true, an
 // empty/blank input returns defaultAuthenticatorName.
 func normalizeAuthenticatorName(raw string, allowEmpty bool) (string, error) {
 	trimmed := strings.TrimSpace(raw)
@@ -129,18 +139,24 @@ func setNoStoreHeaders(c *gin.Context) {
 
 // sendTOTPSecurityAlert sends a best-effort out-of-band notice when a user
 // reveals or rotates their TOTP seed. Never includes secret or code material.
+// It runs in the background: the change has committed, and a slow mail server
+// must not make the client believe that it failed.
 func (h *Handler) sendTOTPSecurityAlert(ctx context.Context, userID, subject, bodyText string) {
 	if h.emailSvc == nil {
 		return
 	}
-	var emailAddr sql.NullString
-	if err := h.db.QueryRowContext(ctx, `SELECT email FROM users WHERE id = $1`, userID).Scan(&emailAddr); err != nil || !emailAddr.Valid || emailAddr.String == "" {
-		h.log.Warn("Could not look up email for TOTP security alert", "user_id", userID, "error", err)
-		return
-	}
-	if err := h.emailSvc.SendSecurityNotice(emailAddr.String, subject, bodyText); err != nil {
-		h.log.Warn("Could not send TOTP security alert email", "user_id", userID, "error", err)
-	}
+	alertCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), postCommitTimeout)
+	go func() {
+		defer cancel()
+		var emailAddr sql.NullString
+		if err := h.db.QueryRowContext(alertCtx, `SELECT email FROM public.users WHERE id = $1`, userID).Scan(&emailAddr); err != nil || emailAddr.String == "" {
+			h.log.Warn("Could not look up email for TOTP security alert", "user_id", userID, "error", err)
+			return
+		}
+		if err := h.emailSvc.SendSecurityNotice(emailAddr.String, subject, bodyText); err != nil {
+			h.log.Warn("Could not send TOTP security alert email", "user_id", userID, "error", err)
+		}
+	}()
 }
 
 func countUsableWebAuthnTx(ctx context.Context, tx *sql.Tx, userID string) (int, error) {
@@ -354,11 +370,9 @@ func (h *Handler) TOTPReveal(c *gin.Context) {
 		return
 	}
 	h.clearTxStepUpAfterCommit(c, userID)
-	h.emitHTTPEvent(c, securityevent.Event{EventType: securityevent.EventMFA, Outcome: securityevent.OutcomeSuccess, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonChallengeVerified, AuthMethod: securityevent.AuthTOTP})
+	h.emitHTTPEvent(c, securityevent.Event{EventType: securityevent.EventMFA, Outcome: securityevent.OutcomeSuccess, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonFactorSecretRevealed, AuthMethod: securityevent.AuthTOTP})
 
-	alertCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), postCommitTimeout)
-	defer cancel()
-	h.sendTOTPSecurityAlert(alertCtx, userID,
+	h.sendTOTPSecurityAlert(ctx, userID,
 		"Your Concord authenticator key was viewed",
 		"Someone verified your password and authenticator code to view your Concord Voice TOTP setup key. If this wasn't you, rotate your password and authenticator app immediately.",
 	)
@@ -437,7 +451,7 @@ func (h *Handler) TOTPRotateSendCode(c *gin.Context) {
 
 	challenge := totpRotateChallenge{
 		ChallengeID: uuid.NewString(),
-		SessionID:   middleware.TokenSessionID(c),
+		LoginFamily: loginFamilyID(c),
 		CredEpoch:   middleware.TokenCredentialEpoch(c),
 	}
 	if method == "email" {
@@ -448,8 +462,9 @@ func (h *Handler) TOTPRotateSendCode(c *gin.Context) {
 }
 
 // checkSoleTOTP reports whether the live session's account has a confirmed
-// authenticator app and no usable security key. On refusal it has written the
-// response and returns false.
+// authenticator app, no usable security key, and no rule that an emailed or
+// phoned code alone is not enough. On refusal it has written the response and
+// returns false.
 func (h *Handler) checkSoleTOTP(c *gin.Context, userID string) bool {
 	ctx := c.Request.Context()
 	tx, err := h.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
@@ -466,23 +481,19 @@ func (h *Handler) checkSoleTOTP(c *gin.Context, userID string) bool {
 	if !h.guardTOTPRotateSessionTx(c, tx, userID) {
 		return false
 	}
-	var confirmed bool
-	err = tx.QueryRowContext(ctx, `SELECT (enabled AND confirmed) FROM user_mfa_totp WHERE user_id = $1`, userID).Scan(&confirmed)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+	state, err := readTOTPRotateState(ctx, tx, userID, "")
+	switch {
+	case err != nil:
 		h.failTOTPRotate(c, http.StatusInternalServerError, "read TOTP state", err)
 		return false
-	}
-	if !confirmed {
+	case !state.active:
 		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgTOTPNotEnabled})
 		return false
-	}
-	waCount, err := countUsableWebAuthnTx(ctx, tx, userID)
-	if err != nil {
-		h.failTOTPRotate(c, http.StatusInternalServerError, "count security keys", err)
-		return false
-	}
-	if waCount > 0 {
+	case state.securityKeys > 0:
 		c.JSON(http.StatusConflict, gin.H{"error": errMsgTOTPRotateNeedWebAuthn})
+		return false
+	case state.paired:
+		c.JSON(http.StatusConflict, gin.H{"error": errMsgTOTPRotatePaired})
 		return false
 	}
 	if err := tx.Commit(); err != nil {
@@ -519,13 +530,14 @@ func (h *Handler) sendTOTPRotateEmailCode(c *gin.Context, userID string, challen
 	}
 	challenge.CodeHash = sha256Hex(code)
 	key := fmt.Sprintf(redisKeyTOTPRotateEmailCode, userID)
-	if err := h.storeTOTPRotateJSON(ctx, key, challenge, totpRotateCodeTTL); err != nil {
+	payload, err := h.storeTOTPRotateJSON(ctx, key, challenge, totpRotateCodeTTL)
+	if err != nil {
 		h.failTOTPRotate(c, http.StatusServiceUnavailable, "store email challenge", err)
 		return
 	}
 	if err := h.emailSvc.SendVerificationCode(targetEmail, code); err != nil {
 		h.log.Error("Failed to send TOTP rotation email code", "user_id", userID, "error", err)
-		h.releaseTOTPRotateKey(ctx, key, "challenge_id", challenge.ChallengeID)
+		h.releaseTOTPRotateChallenge(ctx, key, payload)
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "Failed to send verification email"})
 		return
 	}
@@ -546,29 +558,22 @@ func (h *Handler) sendTOTPRotatePhoneCode(c *gin.Context, userID string, challen
 	if route == "" {
 		route = config.PhoneMFARouteText
 	}
+	challenge, ok := h.claimTOTPRotatePhoneChallenge(c, userID, challenge)
+	if !ok {
+		return
+	}
 	op, err := h.phone.StartTOTPRotate(ctx, PhoneTOTPRotateStart{
 		UserID:          userID,
-		SessionID:       challenge.SessionID,
+		LoginFamily:     challenge.LoginFamily,
 		ChallengeJTI:    challenge.ChallengeID,
 		CredentialEpoch: challenge.CredEpoch,
 		Route:           route,
 	})
-	switch {
-	case errors.Is(err, ErrPhoneMFACooldown):
-		setPhoneRetryAfter(c, err)
-		c.JSON(http.StatusTooManyRequests, gin.H{"error": "Please wait before requesting another phone code"})
-		return
-	case errors.Is(err, ErrPhoneMFAInvalid):
+	if errors.Is(err, ErrPhoneMFAInvalid) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Phone verification is not enabled for this delivery route"})
 		return
-	case err != nil:
-		h.log.Error("Failed to send TOTP rotation phone code", "user_id", userID, "error", err)
-		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "Failed to send phone verification code"})
-		return
 	}
-	challenge.OperationID = op.ID
-	if err := h.storeTOTPRotateJSON(ctx, fmt.Sprintf(redisKeyTOTPRotatePhoneChal, userID), challenge, totpRotateCodeTTL); err != nil {
-		h.failTOTPRotate(c, http.StatusServiceUnavailable, "store phone challenge", err)
+	if h.writePhoneOperationError(c, err) {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{
@@ -577,26 +582,67 @@ func (h *Handler) sendTOTPRotatePhoneCode(c *gin.Context, userID string, challen
 		"method":       "phone",
 		"route":        op.Route,
 		"masked_phone": op.MaskedPhone,
-		"expires_in":   int(totpRotateCodeTTL.Seconds()),
+		"expires_in":   max(0, int(time.Until(op.ExpiresAt).Seconds())),
 	})
 }
 
-func (h *Handler) storeTOTPRotateJSON(ctx context.Context, key string, value any, ttl time.Duration) error {
-	payload, err := json.Marshal(value)
+// claimTOTPRotatePhoneChallenge returns the live challenge of this login, or
+// stores fresh as a new one. A resend has to name the challenge of the first
+// send: the phone operation, its cooldown and its hold on the number are all
+// keyed to it. The challenge is stored before the send and lives no longer
+// than the operation. On refusal it has written the response.
+func (h *Handler) claimTOTPRotatePhoneChallenge(c *gin.Context, userID string, fresh totpRotateChallenge) (totpRotateChallenge, bool) {
+	ctx := c.Request.Context()
+	key := fmt.Sprintf(redisKeyTOTPRotatePhoneChal, userID)
+	payload, err := json.Marshal(fresh)
 	if err != nil {
-		return fmt.Errorf("encode TOTP rotation state: %w", err)
+		h.failTOTPRotate(c, http.StatusInternalServerError, "encode phone challenge", err)
+		return fresh, false
 	}
-	if err := h.redis.Set(ctx, key, payload, ttl).Err(); err != nil {
-		return fmt.Errorf("store TOTP rotation state: %w", err)
+	stored, err := h.redis.SetNX(ctx, key, payload, phoneOperationTTL).Result()
+	if err != nil {
+		h.failTOTPRotate(c, http.StatusServiceUnavailable, "store phone challenge", err)
+		return fresh, false
 	}
-	return nil
+	if stored {
+		return fresh, true
+	}
+	var live totpRotateChallenge
+	raw, err := h.redis.Get(ctx, key).Bytes()
+	if err == nil {
+		err = json.Unmarshal(raw, &live)
+	}
+	if err != nil {
+		h.failTOTPRotate(c, http.StatusServiceUnavailable, "read phone challenge", err)
+		return fresh, false
+	}
+	if !live.ownedBy(fresh.LoginFamily, fresh.CredEpoch) {
+		h.writePhoneOperationError(c, ErrPhoneMFAConflict)
+		return fresh, false
+	}
+	return live, true
 }
 
-// releaseTOTPRotateKey deletes key while its JSON field still equals want. A
+// storeTOTPRotateJSON stores value and returns the exact bytes it stored.
+func (h *Handler) storeTOTPRotateJSON(ctx context.Context, key string, value any, ttl time.Duration) ([]byte, error) {
+	if h.redis == nil {
+		return nil, errors.New("store TOTP rotation state: no Redis client")
+	}
+	payload, err := json.Marshal(value)
+	if err != nil {
+		return nil, fmt.Errorf("encode TOTP rotation state: %w", err)
+	}
+	if err := h.redis.Set(ctx, key, payload, ttl).Err(); err != nil {
+		return nil, fmt.Errorf("store TOTP rotation state: %w", err)
+	}
+	return payload, nil
+}
+
+// releaseTOTPRotateChallenge deletes key while it still holds payload. A
 // failure only leaves the key to its TTL, so it is logged and not returned.
-func (h *Handler) releaseTOTPRotateKey(ctx context.Context, key, field, want string) {
-	if err := releaseTOTPRotateScript.Run(ctx, h.redis, []string{key}, field, want).Err(); err != nil {
-		h.log.Warn("Could not release TOTP rotation state", "field", field, "error", err)
+func (h *Handler) releaseTOTPRotateChallenge(ctx context.Context, key string, payload []byte) {
+	if err := releaseOwnedScript.Run(ctx, h.redis, []string{key}, payload).Err(); err != nil {
+		h.log.Warn("Could not release a TOTP rotation challenge", "error", err)
 	}
 }
 
@@ -641,20 +687,60 @@ func (h *Handler) resolveEmailMFATargetForUser(ctx context.Context, userID strin
 	return rawUserEmail.String, nil
 }
 
+// totpRotateState is what a rotation needs to know about the account.
+type totpRotateState struct {
+	active, hasBackupCode bool
+	// paired is email_phone_hardened: the account asked that an email code and
+	// a phone code count only together, so neither replaces the app alone.
+	paired       bool
+	securityKeys int
+	nonce        []byte
+	name         string
+	accountLabel string
+}
+
+type rowQuerier interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+const totpRotateStateQuery = `
+		SELECT t.totp_secret_nonce, t.authenticator_name, t.enabled AND t.confirmed,
+		       COALESCE(FALSE = ANY(t.backup_codes_used), FALSE),
+		       COALESCE(NULLIF(u.email, ''), u.username), u.email_phone_hardened,
+		       (SELECT COUNT(*) FROM public.user_mfa_webauthn w
+		         WHERE w.user_id = t.user_id AND w.maturity_contested_at IS NULL)
+		  FROM public.user_mfa_totp t
+		  JOIN public.users u ON u.id = t.user_id
+		 WHERE t.user_id = $1`
+
+// readTOTPRotateState reads the account; lock is "" or a locking clause. An
+// account without an authenticator app reads as inactive.
+func readTOTPRotateState(ctx context.Context, q rowQuerier, userID, lock string) (totpRotateState, error) {
+	var s totpRotateState
+	err := q.QueryRowContext(ctx, totpRotateStateQuery+lock, userID).
+		Scan(&s.nonce, &s.name, &s.active, &s.hasBackupCode, &s.accountLabel, &s.paired, &s.securityKeys)
+	if errors.Is(err, sql.ErrNoRows) {
+		return totpRotateState{}, nil
+	}
+	if err != nil {
+		return totpRotateState{}, fmt.Errorf("read TOTP rotation state: %w", err)
+	}
+	return s, nil
+}
+
 // totpRotateBegin is one TOTPRotateBegin request and what its steps learn.
 type totpRotateBegin struct {
-	userID, sessionID, credEpoch      string
-	password, mfaCode                 string
-	method, challengeID               string
-	requestedName, currentName        string
-	accountLabel                      string
-	currentNonce                      []byte
-	emailEnabled, phoneEnabled        bool
-	hasBackupCode                     bool
-	challengeRaw                      []byte
-	phoneProof                        *PhoneProof
-	charged                           stepup.Charged
-	verifiedWithWebAuthn, spentStored bool
+	userID, loginFamily, credEpoch string
+	password, mfaCode              string
+	method, challengeID            string
+	requestedName                  string
+	state                          totpRotateState
+	emailEnabled, phoneEnabled     bool
+	challengeRaw                   []byte
+	phoneProof                     *PhoneProof
+	charged                        stepup.Charged
+	rotationID                     string // set once the pending rotation is stored
+	newKey                         *otp.Key
 }
 
 // challengeKey is the Redis key of the emailed or phoned code, "" for the
@@ -670,29 +756,53 @@ func (r *totpRotateBegin) challengeKey() string {
 }
 
 // challenge returns the stored challenge when it is the one this request
-// names, sent to this session under this credential epoch.
+// names, sent to this login under this credential epoch.
 func (r *totpRotateBegin) challenge() (totpRotateChallenge, bool) {
 	var ch totpRotateChallenge
 	if r.challengeID == "" || len(r.challengeRaw) == 0 || json.Unmarshal(r.challengeRaw, &ch) != nil {
 		return ch, false
 	}
 	return ch, subtle.ConstantTimeCompare([]byte(ch.ChallengeID), []byte(r.challengeID)) == 1 &&
-		subtle.ConstantTimeCompare([]byte(ch.SessionID), []byte(r.sessionID)) == 1 &&
-		subtle.ConstantTimeCompare([]byte(ch.CredEpoch), []byte(r.credEpoch)) == 1
+		ch.ownedBy(r.loginFamily, r.credEpoch)
+}
+
+// proof names the factor this request has to prove beside the password.
+func (r *totpRotateBegin) proof() string {
+	switch {
+	case r.state.securityKeys > 0:
+		return "webauthn"
+	case r.method == "":
+		return "totp"
+	}
+	return r.method
 }
 
 // TOTPRotateBegin starts an atomic TOTP rotation without replacing the active
 // secret. If any usable WebAuthn key exists, strictly requires Password +
 // WebAuthn (PurposeTOTPRotate). When TOTP is the sole real MFA factor, allows
 // Password plus one of: the exact current TOTP code, one backup code, or an
-// Email/Phone recovery code when that method is enabled. The backup code is
-// the way back for a lost phone on an account with nothing else. It opens
-// nothing new: the same two proofs can already register a security key.
+// Email/Phone recovery code when that method is enabled and the account does
+// not require the two together. The backup code is the way back for a lost
+// phone on an account with nothing else. It opens nothing new: the same two
+// proofs can already register a security key.
+//
+// The pending rotation is stored before the transaction that spends the
+// factor, and removed again when that transaction refuses. A Redis failure
+// can therefore not cost the user a backup code.
 // POST /api/v1/mfa/totp/rotate/begin
 func (h *Handler) TOTPRotateBegin(c *gin.Context) {
 	ctx := c.Request.Context()
 	r, ok := bindTOTPRotateBegin(c)
-	if !ok || !h.loadTOTPRotateMethods(c, r) || !h.approvePhoneRotateCode(c, r) {
+	if !ok || !h.loadTOTPRotateMethods(c, r) || !h.stageTOTPRotation(c, r) {
+		return
+	}
+	begun := false
+	defer func() {
+		if !begun {
+			h.dropStagedTOTPRotation(ctx, r)
+		}
+	}()
+	if !h.approvePhoneRotateCode(c, r) {
 		return
 	}
 
@@ -704,7 +814,6 @@ func (h *Handler) TOTPRotateBegin(c *gin.Context) {
 	r.charged = charged
 
 	if !h.checkTOTPRotatePassword(c, attempt, subj, r.password) ||
-		!h.loadRotatingTOTPTx(c, tx, r) ||
 		!h.verifyTOTPRotateFactorTx(c, tx, r) {
 		return
 	}
@@ -712,11 +821,51 @@ func (h *Handler) TOTPRotateBegin(c *gin.Context) {
 		h.failTOTPRotate(c, http.StatusInternalServerError, "commit begin transaction", err)
 		return
 	}
-	h.clearTxStepUpAfterCommit(c, r.userID)
-	if r.spentStored {
-		h.releaseTOTPRotateKey(ctx, r.challengeKey(), "challenge_id", r.challengeID)
+	if !h.spendTOTPRotateChallenge(c, r) {
+		return
 	}
-	h.storeAndRespondTOTPRotateBegin(c, r)
+	begun = true
+	h.clearTxStepUpAfterCommit(c, r.userID)
+	h.emitHTTPEvent(c, securityevent.Event{EventType: securityevent.EventMFA, Outcome: securityevent.OutcomeSuccess, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonChallengeVerified, AuthMethod: totpRotateAuthMethod(r.proof())})
+	h.respondTOTPRotateBegun(c, r)
+}
+
+// totpRotateAuthMethod maps a rotation's proof to the audit vocabulary, which
+// has one value for an emailed or phoned recovery code.
+func totpRotateAuthMethod(proof string) securityevent.AuthMethod {
+	switch proof {
+	case "webauthn":
+		return securityevent.AuthWebAuthn
+	case "backup_code":
+		return securityevent.AuthBackupCode
+	case "email", "phone":
+		return securityevent.AuthRecovery
+	}
+	return securityevent.AuthTOTP
+}
+
+// spendTOTPRotateChallenge deletes the code that approved this request. The
+// phone operation was consumed by the transaction, so its key only needs
+// tidying. The emailed code lives in Redis alone: of two requests that carry
+// it, the one whose delete finds it has spent it, and the other is refused.
+func (h *Handler) spendTOTPRotateChallenge(c *gin.Context, r *totpRotateBegin) bool {
+	ctx := c.Request.Context()
+	switch r.proof() {
+	case "phone":
+		h.releaseTOTPRotateChallenge(ctx, r.challengeKey(), r.challengeRaw)
+	case "email":
+		spent, err := releaseOwnedScript.Run(ctx, h.redis, []string{r.challengeKey()}, r.challengeRaw).Int()
+		if err != nil {
+			h.failTOTPRotate(c, http.StatusServiceUnavailable, "spend email code", err)
+			return false
+		}
+		if spent != 1 {
+			h.emitTOTPRotateRefused(c)
+			c.JSON(http.StatusForbidden, gin.H{"error": errMsgInvalidEmailCode})
+			return false
+		}
+	}
+	return true
 }
 
 func bindTOTPRotateBegin(c *gin.Context) (*totpRotateBegin, bool) {
@@ -734,7 +883,7 @@ func bindTOTPRotateBegin(c *gin.Context) (*totpRotateBegin, bool) {
 	}
 	r := &totpRotateBegin{
 		userID:        c.GetString("user_id"),
-		sessionID:     middleware.TokenSessionID(c),
+		loginFamily:   loginFamilyID(c),
 		credEpoch:     middleware.TokenCredentialEpoch(c),
 		password:      req.Password,
 		mfaCode:       strings.TrimSpace(req.MFACode),
@@ -754,16 +903,21 @@ func bindTOTPRotateBegin(c *gin.Context) (*totpRotateBegin, bool) {
 	return r, true
 }
 
-// loadTOTPRotateMethods reads, before any transaction opens, which recovery
-// methods the account has on and the stored challenge of the one in use.
+// loadTOTPRotateMethods reads, before any transaction opens, the account, the
+// recovery methods it has on and the stored challenge of the one in use. The
+// transaction reads the account again under its locks.
 func (h *Handler) loadTOTPRotateMethods(c *gin.Context, r *totpRotateBegin) bool {
 	ctx := c.Request.Context()
 	var err error
+	if r.state, err = readTOTPRotateState(ctx, h.db, r.userID, ""); err != nil {
+		h.failTOTPRotate(c, http.StatusInternalServerError, "read TOTP state", err)
+		return false
+	}
 	if r.emailEnabled, err = h.isEmailMFAEnabledForUser(ctx, r.userID); err != nil {
 		h.failTOTPRotate(c, http.StatusInternalServerError, "read email MFA state", err)
 		return false
 	}
-	if h.phone != nil {
+	if h.phone != nil && h.phone.PhoneAvailable() {
 		if r.phoneEnabled, err = h.phone.HasEnabledRecoveryPhone(ctx, r.userID); err != nil {
 			h.failTOTPRotate(c, http.StatusInternalServerError, "read phone MFA state", err)
 			return false
@@ -779,13 +933,59 @@ func (h *Handler) loadTOTPRotateMethods(c *gin.Context, r *totpRotateBegin) bool
 	return true
 }
 
+// stageTOTPRotation generates the new secret and stores the pending rotation.
+// Its ID is told to nobody until the request succeeds. A request that has to be
+// refused anyway, one without a code or an authenticator app, stages nothing.
+func (h *Handler) stageTOTPRotation(c *gin.Context, r *totpRotateBegin) bool {
+	if r.mfaCode == "" || !r.state.active {
+		return true
+	}
+	key, err := GenerateSecret(r.state.accountLabel)
+	if err != nil {
+		h.failTOTPRotate(c, http.StatusInternalServerError, "generate secret", err)
+		return false
+	}
+	enc, nonce, keyVer, err := h.keyring.Seal([]byte(key.Secret()))
+	if err != nil {
+		h.failTOTPRotate(c, http.StatusInternalServerError, "seal secret", err)
+		return false
+	}
+	rotationID := uuid.NewString()
+	if _, err := h.storeTOTPRotateJSON(c.Request.Context(), fmt.Sprintf(redisKeyTOTPRotate, r.userID, rotationID), totpRotatePending{
+		SecretEnc:         enc,
+		SecretNonce:       nonce,
+		KeyVersion:        keyVer,
+		AuthenticatorName: r.requestedName,
+		PriorSecretNonce:  r.state.nonce,
+		LoginFamily:       r.loginFamily,
+		CredEpoch:         r.credEpoch,
+		Proof:             r.proof(),
+	}, totpRotateSessionTTL); err != nil {
+		h.failTOTPRotate(c, http.StatusServiceUnavailable, "store pending rotation", err)
+		return false
+	}
+	r.rotationID, r.newKey = rotationID, key
+	return true
+}
+
+// dropStagedTOTPRotation removes the pending rotation of a refused request,
+// also when the client is gone.
+func (h *Handler) dropStagedTOTPRotation(ctx context.Context, r *totpRotateBegin) {
+	if r.rotationID == "" {
+		return
+	}
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), postCommitTimeout)
+	defer cancel()
+	h.delBestEffort(cleanupCtx, "Could not drop a refused TOTP rotation", r.userID, fmt.Sprintf(redisKeyTOTPRotate, r.userID, r.rotationID))
+}
+
 // approvePhoneRotateCode asks the provider about a phoned code. It verifies
 // the password in a short transaction of its own first, so a wrong password
 // never triggers provider I/O or wedges an in-flight challenge, and no SQL
 // lock spans that I/O. A wrong code leaves phoneProof nil and is refused, and
 // charged, in the main transaction.
 func (h *Handler) approvePhoneRotateCode(c *gin.Context, r *totpRotateBegin) bool {
-	if r.method != "phone" || r.password == "" || r.mfaCode == "" || h.phone == nil {
+	if r.proof() != "phone" || r.password == "" || r.mfaCode == "" || !r.phoneEnabled || r.state.paired {
 		return true
 	}
 	if _, ok := r.challenge(); !ok {
@@ -796,7 +996,7 @@ func (h *Handler) approvePhoneRotateCode(c *gin.Context, r *totpRotateBegin) boo
 	}
 	proof, err := h.phone.ApproveTOTPRotate(c.Request.Context(), PhoneTOTPRotateCheck{
 		UserID:          r.userID,
-		SessionID:       r.sessionID,
+		LoginFamily:     r.loginFamily,
 		ChallengeJTI:    r.challengeID,
 		CredentialEpoch: r.credEpoch,
 		Code:            r.mfaCode,
@@ -845,67 +1045,64 @@ func (h *Handler) checkTOTPRotatePassword(c *gin.Context, attempt *stepup.Passwo
 	return false
 }
 
-// loadRotatingTOTPTx locks the authenticator app being replaced and reads what
-// the rest of the request needs from it.
-func (h *Handler) loadRotatingTOTPTx(c *gin.Context, tx *sql.Tx, r *totpRotateBegin) bool {
-	var active bool
-	err := tx.QueryRowContext(c.Request.Context(), `
-		SELECT t.totp_secret_nonce, t.authenticator_name, t.enabled AND t.confirmed,
-		       COALESCE(FALSE = ANY(t.backup_codes_used), FALSE),
-		       COALESCE(NULLIF(u.email, ''), u.username)
-		  FROM user_mfa_totp t
-		  JOIN users u ON u.id = t.user_id
-		 WHERE t.user_id = $1
-		   FOR UPDATE OF t`, r.userID,
-	).Scan(&r.currentNonce, &r.currentName, &active, &r.hasBackupCode, &r.accountLabel)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		h.failTOTPRotate(c, http.StatusInternalServerError, "read TOTP state", err)
+// verifyTOTPRotateFactorTx locks the authenticator app being replaced and
+// verifies the factor beside the password. A usable security key is the only
+// one accepted while the account has one. An account that changed since
+// loadTOTPRotateMethods read it is refused before any factor is spent.
+func (h *Handler) verifyTOTPRotateFactorTx(c *gin.Context, tx *sql.Tx, r *totpRotateBegin) bool {
+	before := r.state
+	var err error
+	if r.state, err = readTOTPRotateState(c.Request.Context(), tx, r.userID, " FOR UPDATE OF t"); err != nil {
+		h.failTOTPRotate(c, http.StatusInternalServerError, "lock TOTP state", err)
 		return false
 	}
-	if !active {
+	if !r.state.active {
 		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgTOTPNotEnabled})
 		return false
 	}
-	return true
-}
-
-// verifyTOTPRotateFactorTx verifies the factor beside the password. A usable
-// security key is the only one accepted while the account has one.
-func (h *Handler) verifyTOTPRotateFactorTx(c *gin.Context, tx *sql.Tx, r *totpRotateBegin) bool {
-	ctx := c.Request.Context()
-	waCount, err := countUsableWebAuthnTx(ctx, tx, r.userID)
-	if err != nil {
-		h.failTOTPRotate(c, http.StatusInternalServerError, "count security keys", err)
+	if r.mfaCode == "" {
+		h.refuseTOTPRotateMethods(c, r, "Verify your identity to rotate your authenticator app.")
 		return false
 	}
-	if waCount == 0 {
-		return h.verifySoleTOTPRotateMethodTx(c, tx, r)
+	if r.rotationID == "" || !bytes.Equal(before.nonce, r.state.nonce) || (before.securityKeys > 0) != (r.state.securityKeys > 0) {
+		c.JSON(http.StatusConflict, gin.H{"error": errMsgTOTPRotateStateChanged})
+		return false
 	}
-	refusal := errMsgTOTPRotateNeedWebAuthn
-	if r.mfaCode != "" {
-		spent, err := h.consumeWebAuthnInlineToken(ctx, tx, r.userID, stepup.PurposeTOTPRotate, r.mfaCode)
-		if err != nil {
-			h.failTOTPRotate(c, http.StatusInternalServerError, "spend security-key proof", err)
-			return false
-		}
-		if spent {
-			r.verifiedWithWebAuthn = true
-			return true
-		}
-		refusal = stepup.ErrMsgInvalidMFACode
+	if r.state.securityKeys > 0 {
+		return h.verifyKeyedTOTPRotateTx(c, tx, r)
+	}
+	return h.verifySoleTOTPRotateMethodTx(c, tx, r)
+}
+
+func (h *Handler) verifyKeyedTOTPRotateTx(c *gin.Context, tx *sql.Tx, r *totpRotateBegin) bool {
+	spent, err := h.consumeWebAuthnInlineToken(c.Request.Context(), tx, r.userID, stepup.PurposeTOTPRotate, r.mfaCode)
+	if err != nil {
+		h.failTOTPRotate(c, http.StatusInternalServerError, "spend security-key proof", err)
+		return false
+	}
+	if !spent {
 		h.emitTOTPRotateRefused(c)
+		h.refuseTOTPRotateMethods(c, r, stepup.ErrMsgInvalidMFACode)
 	}
-	c.JSON(http.StatusForbidden, gin.H{"error": refusal, "mfa_required": true, "methods": []string{"webauthn"}})
-	return false
+	return spent
+}
+
+// refuseTOTPRotateMethods answers 403 with the methods that would be accepted.
+func (h *Handler) refuseTOTPRotateMethods(c *gin.Context, r *totpRotateBegin, msg string) {
+	methods := r.soleTOTPMethods()
+	if r.state.securityKeys > 0 {
+		methods = []string{"webauthn"}
+		if r.mfaCode == "" {
+			msg = errMsgTOTPRotateNeedWebAuthn
+		}
+	}
+	c.JSON(http.StatusForbidden, gin.H{"error": msg, "mfa_required": true, "methods": methods})
 }
 
 func (h *Handler) verifySoleTOTPRotateMethodTx(c *gin.Context, tx *sql.Tx, r *totpRotateBegin) bool {
-	if r.mfaCode == "" {
-		c.JSON(http.StatusForbidden, gin.H{
-			"error":        "Verify your identity to rotate your authenticator app.",
-			"mfa_required": true,
-			"methods":      r.soleTOTPMethods(),
-		})
+	if r.state.paired && r.challengeKey() != "" {
+		h.emitTOTPRotateRefused(c)
+		h.refuseTOTPRotateMethods(c, r, errMsgTOTPRotatePaired)
 		return false
 	}
 	ctx := c.Request.Context()
@@ -923,17 +1120,19 @@ func (h *Handler) verifySoleTOTPRotateMethodTx(c *gin.Context, tx *sql.Tx, r *to
 		refusal = errMsgInvalidEmailCode
 		ch, ok := r.challenge()
 		matched = ok && r.emailEnabled && subtle.ConstantTimeCompare([]byte(ch.CodeHash), []byte(sha256Hex(r.mfaCode))) == 1
-		r.spentStored = matched
 	case "phone":
 		refusal = errMsgInvalidPhoneCode
-		if r.phoneEnabled && r.phoneProof != nil {
-			err = h.phone.ConsumeTOTPRotateTx(ctx, tx, *r.phoneProof, r.sessionID)
+		if r.phoneProof != nil {
+			err = h.phone.ConsumeTOTPRotateTx(ctx, tx, *r.phoneProof, r.loginFamily)
 			matched = err == nil
 		}
 		if errors.Is(err, ErrPhoneMFAInvalid) {
 			err = nil
 		}
-		r.spentStored = matched
+		if errors.Is(err, ErrPhoneMFAUnavailable) {
+			h.writePhoneOperationError(c, err)
+			return false
+		}
 	default:
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Unsupported verification method"})
 		return false
@@ -971,60 +1170,30 @@ func (h *Handler) emitTOTPRotateRefused(c *gin.Context) {
 // only inline factor is the authenticator app.
 func (r *totpRotateBegin) soleTOTPMethods() []string {
 	methods := []string{"totp"}
-	if r.hasBackupCode {
+	if r.state.hasBackupCode {
 		methods = append(methods, "backup_code")
 	}
-	if r.emailEnabled {
+	if r.emailEnabled && !r.state.paired {
 		methods = append(methods, "email")
 	}
-	if r.phoneEnabled {
+	if r.phoneEnabled && !r.state.paired {
 		methods = append(methods, "phone")
 	}
 	return methods
 }
 
-func (h *Handler) storeAndRespondTOTPRotateBegin(c *gin.Context, r *totpRotateBegin) {
-	ctx := c.Request.Context()
-	key, err := GenerateSecret(r.accountLabel)
-	if err != nil {
-		h.failTOTPRotate(c, http.StatusInternalServerError, "generate secret", err)
-		return
-	}
-	enc, nonce, keyVer, err := h.keyring.Seal([]byte(key.Secret()))
-	if err != nil {
-		h.failTOTPRotate(c, http.StatusInternalServerError, "seal secret", err)
-		return
-	}
-	nextName := r.currentName
+func (h *Handler) respondTOTPRotateBegun(c *gin.Context, r *totpRotateBegin) {
+	h.delBestEffort(c.Request.Context(), "Could not reset TOTP rotation attempts", r.userID, fmt.Sprintf(redisKeyTOTPRotateAttempts, r.userID))
+	name := r.state.name
 	if r.requestedName != "" {
-		nextName = r.requestedName
+		name = r.requestedName
 	}
-	rotationID := uuid.NewString()
-	err = h.storeTOTPRotateJSON(ctx, fmt.Sprintf(redisKeyTOTPRotate, r.userID), totpRotatePending{
-		RotationID:           rotationID,
-		SecretEnc:            enc,
-		SecretNonce:          nonce,
-		KeyVersion:           keyVer,
-		AuthenticatorName:    nextName,
-		PriorSecretNonce:     r.currentNonce,
-		SessionID:            r.sessionID,
-		CredEpoch:            r.credEpoch,
-		VerifiedWithWebAuthn: r.verifiedWithWebAuthn,
-	}, totpRotateSessionTTL)
-	if err != nil {
-		h.failTOTPRotate(c, http.StatusServiceUnavailable, "store pending rotation", err)
-		return
-	}
-	if err := h.redis.Del(ctx, fmt.Sprintf(redisKeyTOTPRotateAttempts, r.userID)).Err(); err != nil {
-		h.log.Warn("Could not reset TOTP rotation attempts", "user_id", r.userID, "error", err)
-	}
-
 	setNoStoreHeaders(c)
 	c.JSON(http.StatusOK, gin.H{
-		"rotation_id":        rotationID,
-		"otpauth_url":        key.URL(),
-		"secret":             key.Secret(),
-		"authenticator_name": nextName,
+		"rotation_id":        r.rotationID,
+		"otpauth_url":        r.newKey.URL(),
+		"secret":             r.newKey.Secret(),
+		"authenticator_name": name,
 		"expires_in":         int(totpRotateSessionTTL.Seconds()),
 	})
 }
@@ -1050,13 +1219,12 @@ func (h *Handler) TOTPRotateFinish(c *gin.Context) {
 	if !h.checkSetupLockout(ctx, c, userID, lockoutKey) {
 		return
 	}
-	attemptsKey := fmt.Sprintf(redisKeyTOTPRotateAttempts, userID)
-	attempt, _, ok := h.reserveSetupAttempt(ctx, c, userID, attemptsKey, lockoutKey)
+	pending, ok := h.loadTOTPRotatePending(c, userID, req.RotationID, req.AuthenticatorName)
 	if !ok {
 		return
 	}
-
-	pending, ok := h.loadTOTPRotatePending(c, userID, req.RotationID, req.AuthenticatorName)
+	attemptsKey := fmt.Sprintf(redisKeyTOTPRotateAttempts, userID)
+	attempt, _, ok := h.reserveSetupAttempt(ctx, c, userID, attemptsKey, lockoutKey)
 	if !ok {
 		return
 	}
@@ -1070,53 +1238,67 @@ func (h *Handler) TOTPRotateFinish(c *gin.Context) {
 		h.refuseWrongSetupCode(ctx, c, userID, lockoutKey, attempt)
 		return
 	}
-	if !h.commitTOTPRotation(c, userID, pending, newStep) {
+	authName, ok := h.commitTOTPRotation(c, userID, pending, newStep)
+	if !ok {
 		return
 	}
 
 	h.invalidatePermissionState(ctx, userID)
-	h.releaseTOTPRotateKey(ctx, fmt.Sprintf(redisKeyTOTPRotate, userID), "rotation_id", pending.RotationID)
-	if err := h.redis.Del(ctx, attemptsKey).Err(); err != nil {
-		h.log.Warn("Could not reset TOTP rotation attempts", "user_id", userID, "error", err)
-	}
-	h.emitHTTPEvent(c, securityevent.Event{EventType: securityevent.EventMFA, Outcome: securityevent.OutcomeSuccess, Severity: securityevent.SeverityInformational, ReasonCode: securityevent.ReasonFactorEnabled, AuthMethod: securityevent.AuthTOTP})
+	h.delBestEffort(ctx, "Could not clear a finished TOTP rotation", userID, fmt.Sprintf(redisKeyTOTPRotate, userID, req.RotationID), attemptsKey)
+	h.emitHTTPEvent(c, securityevent.Event{EventType: securityevent.EventMFA, Outcome: securityevent.OutcomeSuccess, Severity: securityevent.SeverityInformational, ReasonCode: securityevent.ReasonFactorRotated, AuthMethod: totpRotateAuthMethod(pending.Proof)})
 
-	alertCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), postCommitTimeout)
-	defer cancel()
-	h.sendTOTPSecurityAlert(alertCtx, userID,
+	h.sendTOTPSecurityAlert(ctx, userID,
 		"Your Concord authenticator app was rotated",
-		"Your Concord Voice TOTP authenticator app was rotated to a new key. Unused backup codes remain valid. If this wasn't you, secure your account immediately.",
+		"Your Concord Voice TOTP authenticator app was rotated to a new key, approved with your password and "+totpRotateProofText(pending.Proof)+". Unused backup codes remain valid. If this wasn't you, secure your account immediately.",
 	)
 
 	c.JSON(http.StatusOK, gin.H{
 		"message":                "Authenticator app rotated successfully",
-		"authenticator_name":     pending.AuthenticatorName,
+		"authenticator_name":     authName,
 		"backup_codes_preserved": true,
 	})
 }
 
+// totpRotateProofText names a rotation's proof in the notice email.
+func totpRotateProofText(proof string) string {
+	switch proof {
+	case "webauthn":
+		return "a passkey or security key"
+	case "backup_code":
+		return "a backup code"
+	case "email":
+		return "a code sent by email"
+	case "phone":
+		return "a code sent to your phone"
+	}
+	return "a code from the previous app"
+}
+
 // commitTOTPRotation swaps the active secret for the pending one in one
-// transaction. On refusal it has written the response and returns false.
-func (h *Handler) commitTOTPRotation(c *gin.Context, userID string, pending totpRotatePending, newStep int64) bool {
+// transaction and returns the authenticator's name. On refusal it has written
+// the response and returns false.
+func (h *Handler) commitTOTPRotation(c *gin.Context, userID string, pending totpRotatePending, newStep int64) (string, bool) {
 	ctx := c.Request.Context()
 	tx, err := h.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		h.failTOTPRotate(c, http.StatusInternalServerError, "begin finish transaction", err)
-		return false
+		return "", false
 	}
 	defer h.rollbackQuietly(tx)
 
 	if !h.guardTOTPRotateFinishTx(c, tx, userID, pending) {
-		return false
+		return "", false
 	}
-	// CAS atomic swap: preserves backup_codes_hash & backup_codes_used.
+	// CAS atomic swap: preserves backup_codes_hash & backup_codes_used, and a
+	// name set since begin when the rotation did not ask for one.
 	// accountguard_material_user_mfa_totp resets 72h maturity automatically.
-	res, err := tx.ExecContext(ctx, `
-		UPDATE user_mfa_totp
+	var authName string
+	err = tx.QueryRowContext(ctx, `
+		UPDATE public.user_mfa_totp
 		   SET totp_secret_enc    = $1,
 		       totp_secret_nonce  = $2,
 		       key_version        = $3,
-		       authenticator_name = $4,
+		       authenticator_name = COALESCE(NULLIF($4, ''), authenticator_name),
 		       last_used_step     = $5,
 		       last_used_at       = NOW(),
 		       verified_at        = NOW(),
@@ -1126,30 +1308,27 @@ func (h *Handler) commitTOTPRotation(c *gin.Context, userID string, pending totp
 		   AND enabled = TRUE
 		   AND confirmed = TRUE
 		   AND totp_secret_nonce = $7
-	`, pending.SecretEnc, pending.SecretNonce, pending.KeyVersion, pending.AuthenticatorName, newStep, userID, pending.PriorSecretNonce)
+		RETURNING authenticator_name
+	`, pending.SecretEnc, pending.SecretNonce, pending.KeyVersion, pending.AuthenticatorName, newStep, userID, pending.PriorSecretNonce).Scan(&authName)
+	if errors.Is(err, sql.ErrNoRows) {
+		c.JSON(http.StatusConflict, gin.H{"error": errMsgTOTPRotateStateChanged})
+		return "", false
+	}
 	if err != nil {
 		h.failTOTPRotate(c, http.StatusInternalServerError, "swap secret", err)
-		return false
-	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		h.failTOTPRotate(c, http.StatusInternalServerError, "count swapped secrets", err)
-		return false
-	}
-	if n != 1 {
-		c.JSON(http.StatusConflict, gin.H{"error": errMsgTOTPRotateStateChanged})
-		return false
+		return "", false
 	}
 	if err := tx.Commit(); err != nil {
 		h.failTOTPRotate(c, http.StatusInternalServerError, "commit rotation", err)
-		return false
+		return "", false
 	}
-	return true
+	return authName, true
 }
 
 // guardTOTPRotateFinishTx re-checks, under the users lock, what begin relied
-// on: the session and epoch, and that no usable security key was added since a
-// rotation that no security key approved.
+// on: the session and epoch, that Hardened Mode has not since been turned on
+// for a rotation that one emailed or phoned code approved, and that no usable
+// security key was added since a rotation that no security key approved.
 func (h *Handler) guardTOTPRotateFinishTx(c *gin.Context, tx *sql.Tx, userID string, pending totpRotatePending) bool {
 	ctx := c.Request.Context()
 	if err := loginfamily.EnsureWriterBarrierTx(ctx, tx); err != nil {
@@ -1157,7 +1336,8 @@ func (h *Handler) guardTOTPRotateFinishTx(c *gin.Context, tx *sql.Tx, userID str
 		return false
 	}
 	var currentEpoch string
-	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(credential_epoch, '') FROM users WHERE id = $1 FOR NO KEY UPDATE`, userID).Scan(&currentEpoch); err != nil {
+	var paired bool
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(credential_epoch, ''), email_phone_hardened FROM users WHERE id = $1 FOR NO KEY UPDATE`, userID).Scan(&currentEpoch, &paired); err != nil {
 		h.failTOTPRotate(c, http.StatusInternalServerError, "lock account", err)
 		return false
 	}
@@ -1168,8 +1348,12 @@ func (h *Handler) guardTOTPRotateFinishTx(c *gin.Context, tx *sql.Tx, userID str
 		c.JSON(http.StatusUnauthorized, gin.H{"error": stepup.ErrMsgSessionNoLongerValid})
 		return false
 	}
-	if pending.VerifiedWithWebAuthn {
+	if pending.Proof == "webauthn" {
 		return true
+	}
+	if paired && (pending.Proof == "email" || pending.Proof == "phone") {
+		c.JSON(http.StatusConflict, gin.H{"error": errMsgTOTPRotatePaired})
+		return false
 	}
 	waCount, err := countUsableWebAuthnTx(ctx, tx, userID)
 	if err != nil {
@@ -1183,25 +1367,24 @@ func (h *Handler) guardTOTPRotateFinishTx(c *gin.Context, tx *sql.Tx, userID str
 	return true
 }
 
-// loadTOTPRotatePending reads the pending rotation this session began, with
+// loadTOTPRotatePending reads the pending rotation this login began, with
 // requestedName in place of its name when one was sent.
 func (h *Handler) loadTOTPRotatePending(c *gin.Context, userID, rotationID, requestedName string) (totpRotatePending, bool) {
 	var pending totpRotatePending
-	rawPending, err := h.redis.Get(c.Request.Context(), fmt.Sprintf(redisKeyTOTPRotate, userID)).Bytes()
+	rawPending, err := h.redis.Get(c.Request.Context(), fmt.Sprintf(redisKeyTOTPRotate, userID, rotationID)).Bytes()
 	if errors.Is(err, redis.Nil) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgTOTPRotateExpired})
 		return pending, false
 	}
 	if err != nil {
-		h.failTOTPRotate(c, http.StatusInternalServerError, "read pending rotation", err)
+		h.failTOTPRotate(c, http.StatusServiceUnavailable, "read pending rotation", err)
 		return pending, false
 	}
 	if err := json.Unmarshal(rawPending, &pending); err != nil {
 		h.failTOTPRotate(c, http.StatusInternalServerError, "decode pending rotation", err)
 		return pending, false
 	}
-	if subtle.ConstantTimeCompare([]byte(pending.RotationID), []byte(rotationID)) != 1 ||
-		subtle.ConstantTimeCompare([]byte(pending.SessionID), []byte(middleware.TokenSessionID(c))) != 1 ||
+	if subtle.ConstantTimeCompare([]byte(pending.LoginFamily), []byte(loginFamilyID(c))) != 1 ||
 		subtle.ConstantTimeCompare([]byte(pending.CredEpoch), []byte(middleware.TokenCredentialEpoch(c))) != 1 {
 		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgTOTPRotateExpired})
 		return pending, false

@@ -70,16 +70,16 @@ func (p *PhoneOperations) StartChallenge(ctx context.Context, r PhoneChallengeSt
 }
 
 // StartTOTPRotate sends a verification code to the user's enrolled, consented
-// phone factor for sole-TOTP rotation recovery, bound to their live session.
+// phone factor for sole-TOTP rotation recovery, bound to their login family.
 // Accepts recovery-only phone factors because rotating a sole TOTP app is a
 // recovery effort.
 func (p *PhoneOperations) StartTOTPRotate(ctx context.Context, r PhoneTOTPRotateStart) (PhoneOperation, error) {
-	if r.UserID == "" || r.SessionID == "" || r.ChallengeJTI == "" {
+	if r.UserID == "" || r.LoginFamily == "" || r.ChallengeJTI == "" {
 		return PhoneOperation{}, ErrPhoneMFAInvalid
 	}
 	return p.send(ctx, phoneSendRequest{
 		userID:    r.UserID,
-		sessionID: r.SessionID,
+		sessionID: r.LoginFamily,
 		jti:       r.ChallengeJTI,
 		epoch:     r.CredentialEpoch,
 		purpose:   PhonePurposeTOTPRotate,
@@ -249,12 +249,15 @@ func phoneLookupErr(err error) error {
 }
 
 // Settings requests carry the signed access identity from auth middleware.
-// Reserve provider work only while that exact login family is still live.
+// Reserve provider work only while that exact login family is still live. An
+// enrollment is also bound to the sid. A rotation stores the family itself, so
+// here GuardFamilyTx alone decides.
 func lockPhoneOwner(ctx context.Context, tx *sql.Tx, userID string, purpose PhoneOperationPurpose, sessionID string) (string, error) {
 	sessionBound := purpose == PhonePurposeEnrollment || purpose == PhonePurposeTOTPRotate
 	if sessionBound {
 		identity, ok := loginfamily.AccessIdentityFromContext(ctx)
-		if !ok || identity.SID.String() != sessionID || identity.UserID.String() != userID {
+		if !ok || identity.UserID.String() != userID ||
+			(purpose == PhonePurposeEnrollment && identity.SID.String() != sessionID) {
 			return "", ErrPhoneMFAInvalid
 		}
 		if err := loginfamily.EnsureWriterBarrierTx(ctx, tx); err != nil {

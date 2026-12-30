@@ -1174,7 +1174,6 @@ func (h *Handler) GetStatus(c *gin.Context) {
 
 	result["mfa_enabled"] = flags.enabled
 	result["methods"] = flags.methods
-	result["min_mfa_required"] = totpActive || webauthnCount > 0
 	result["recovery_only_methods"] = flags.recoveryOnly
 	var emailPhoneHardened bool
 	if err := h.db.QueryRowContext(ctx, `SELECT email_phone_hardened FROM users WHERE id = $1`, userID).Scan(&emailPhoneHardened); err != nil {
@@ -1613,7 +1612,7 @@ func (h *Handler) enableVerifiedTOTP(ctx context.Context, c *gin.Context, userID
 	usedFlags := make([]bool, len(hashes))
 	result, err := h.db.ExecContext(ctx, `
 		UPDATE user_mfa_totp
-		SET enabled = TRUE, verified_at = NOW(), backup_codes_hash = $1, backup_codes_used = $2, last_used_step = $3, updated_at = NOW()
+		SET enabled = TRUE, verified_at = NOW(), backup_codes_hash = $1, backup_codes_used = $2, last_used_step = $3, last_used_at = NOW(), updated_at = NOW()
 		WHERE user_id = $4 AND enabled = FALSE AND totp_secret_nonce = $5
 	`, pq.Array(hashes), pq.Array(usedFlags), step, userID, secretNonce)
 	if err != nil {
@@ -1754,6 +1753,8 @@ type totpDisableRequest struct {
 
 const errMsgNoRegInProgress = "No registration in progress or session expired"
 
+const errMsgFallbackOnce = "Fallback is only available once for a passkey registration session"
+
 // TOTPDisable disables TOTP MFA. Removing an enrolled factor requires password
 // and a valid MFA code; an absent factor is an idempotent no-op.
 //
@@ -1820,7 +1821,8 @@ func (h *Handler) TOTPDisable(c *gin.Context) {
 	if totpExists {
 		h.emitHTTPEvent(c, securityevent.Event{EventType: securityevent.EventMFA, Outcome: securityevent.OutcomeSuccess, Severity: securityevent.SeverityInformational, ReasonCode: securityevent.ReasonFactorDisabled, AuthMethod: securityevent.AuthTOTP})
 		if h.redis != nil {
-			_ = h.redis.Del(ctx, fmt.Sprintf(redisKeyTOTPRotate, userID), fmt.Sprintf(redisKeyTOTPSetupSession, userID)).Err()
+			// A pending rotation needs no cleanup: it names the deleted secret.
+			h.delBestEffort(context.WithoutCancel(ctx), "Could not clear the TOTP setup session", userID, fmt.Sprintf(redisKeyTOTPSetupSession, userID))
 		}
 	}
 	c.JSON(http.StatusOK, gin.H{"message": "TOTP MFA has been disabled"})
@@ -1977,12 +1979,14 @@ func (h *Handler) RegenerateBackupCodes(c *gin.Context) {
 
 	// The code's step is recorded in the same statement, under the guard
 	// acceptTOTPStep uses: a replayed code, or the loser of two concurrent
-	// submissions of one code, updates no row and answers as a wrong code.
+	// submissions of one code, updates no row and answers as a wrong code. The
+	// nonce does the same for a code of a secret that a rotation replaced.
 	usedFlags := make([]bool, len(hashes))
 	result, err := h.db.ExecContext(ctx, `
-		UPDATE user_mfa_totp SET backup_codes_hash = $1, backup_codes_used = $2, last_used_step = $3, updated_at = NOW()
+		UPDATE user_mfa_totp SET backup_codes_hash = $1, backup_codes_used = $2, last_used_step = $3, last_used_at = NOW(), updated_at = NOW()
 		WHERE user_id = $4 AND (last_used_step IS NULL OR last_used_step < $3)
-	`, pq.Array(hashes), pq.Array(usedFlags), step, userID)
+		  AND enabled = TRUE AND confirmed = TRUE AND totp_secret_nonce = $5
+	`, pq.Array(hashes), pq.Array(usedFlags), step, userID, secretNonce)
 	if err != nil {
 		h.log.Error("Failed to store regenerated backup codes", "user_id", userID, "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to store backup codes"})
@@ -2071,7 +2075,7 @@ func (h *Handler) WebAuthnRegisterBegin(c *gin.Context) {
 		CredentialName:   credName,
 		CredentialType:   credType,
 		MFAProved:        subj.MFAEnabled,
-		SessionID:        middleware.TokenSessionID(c),
+		LoginFamily:      loginFamilyID(c),
 		CredEpoch:        middleware.TokenCredentialEpoch(c),
 		RequestedPasskey: requestedPasskey,
 		FallbackUsed:     false,
@@ -2157,6 +2161,50 @@ func storeWebAuthnCredentialTx(ctx context.Context, tx *sql.Tx, userID string, c
 	return nil
 }
 
+// takeRegistrationMeta reads and deletes the registration session in one step,
+// so no failed delete can leave it replayable until its TTL runs out. It has
+// answered the request when ok is false.
+func (h *Handler) takeRegistrationMeta(c *gin.Context, userID, failMsg string) (webAuthnRegMeta, bool) {
+	raw, err := h.redis.GetDel(c.Request.Context(), fmt.Sprintf(redisKeyWebAuthnReg, userID)).Bytes()
+	return h.decodeRegistrationMeta(c, raw, err, failMsg)
+}
+
+func (h *Handler) decodeRegistrationMeta(c *gin.Context, raw []byte, err error, failMsg string) (meta webAuthnRegMeta, ok bool) {
+	if errors.Is(err, redis.Nil) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgNoRegInProgress})
+		return meta, false
+	}
+	if err != nil {
+		h.log.Error("Failed to read WebAuthn registration session", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": failMsg})
+		return meta, false
+	}
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		h.log.Error("Failed to decode WebAuthn registration metadata", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgInvalidSessionData})
+		return meta, false
+	}
+	return meta, true
+}
+
+// swapOwnedScript replaces KEYS[1] with ARGV[2] for ARGV[3] milliseconds only
+// while it still holds ARGV[1], the value the caller read.
+var swapOwnedScript = redis.NewScript(`
+if redis.call('GET', KEYS[1]) ~= ARGV[1] then
+	return 0
+end
+redis.call('SET', KEYS[1], ARGV[2], 'PX', ARGV[3])
+return 1
+`)
+
+// boundTo reports whether the registration began in this request's login and
+// credential epoch. The client may refresh its token during the ceremony.
+func (m *webAuthnRegMeta) boundTo(c *gin.Context) bool {
+	sameLogin := subtle.ConstantTimeCompare([]byte(m.LoginFamily), []byte(loginFamilyID(c))) == 1
+	sameEpoch := subtle.ConstantTimeCompare([]byte(m.CredEpoch), []byte(middleware.TokenCredentialEpoch(c))) == 1
+	return sameLogin && sameEpoch
+}
+
 // WebAuthnRegisterFallback atomically downgrades an in-flight passkey
 // registration session to a non-resident Security Key ceremony without
 // requiring the user to re-enter password/MFA. Single-use and preserves the
@@ -2165,29 +2213,18 @@ func (h *Handler) WebAuthnRegisterFallback(c *gin.Context) {
 	userID := c.GetString("user_id")
 	ctx := c.Request.Context()
 
-	metaJSON, err := h.redis.GetDel(ctx, fmt.Sprintf(redisKeyWebAuthnReg, userID)).Bytes()
-	if errors.Is(err, redis.Nil) {
-		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgNoRegInProgress})
-		return
-	}
-	if err != nil {
-		h.log.Error("Failed to read WebAuthn registration session for fallback", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedStartReg})
-		return
-	}
-
-	var meta webAuthnRegMeta
-	if err := json.Unmarshal(metaJSON, &meta); err != nil {
-		h.log.Error("Failed to decode WebAuthn registration metadata for fallback", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgInvalidSessionData})
+	// Read only: a refused fallback must leave the ceremony it was refused for.
+	key := fmt.Sprintf(redisKeyWebAuthnReg, userID)
+	raw, err := h.redis.Get(ctx, key).Bytes()
+	meta, ok := h.decodeRegistrationMeta(c, raw, err, errMsgFailedStartReg)
+	if !ok {
 		return
 	}
 	if !meta.RequestedPasskey || meta.FallbackUsed {
-		c.JSON(http.StatusConflict, gin.H{"error": "Fallback is only available once for a passkey registration session"})
+		c.JSON(http.StatusConflict, gin.H{"error": errMsgFallbackOnce})
 		return
 	}
-	if meta.SessionID == "" || subtle.ConstantTimeCompare([]byte(meta.SessionID), []byte(middleware.TokenSessionID(c))) != 1 ||
-		subtle.ConstantTimeCompare([]byte(meta.CredEpoch), []byte(middleware.TokenCredentialEpoch(c))) != 1 {
+	if meta.LoginFamily == "" || !meta.boundTo(c) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Registration session does not match this sign-in"})
 		return
 	}
@@ -2223,9 +2260,21 @@ func (h *Handler) WebAuthnRegisterFallback(c *gin.Context) {
 	if meta.CredentialName == "Passkey" {
 		meta.CredentialName = "Security Key"
 	}
-	if err := h.storeRegistrationSessionMeta(ctx, userID, session, meta, remainingTTL); err != nil {
+	next, err := encodeRegistrationMeta(session, meta)
+	if err != nil {
+		h.log.Error("Failed to encode WebAuthn fallback registration session", "error", err, "user_id", userID)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedStartReg})
+		return
+	}
+	swapped, err := swapOwnedScript.Run(ctx, h.redis, []string{key}, raw, next, max(1, remainingTTL.Milliseconds())).Int()
+	if err != nil {
 		h.log.Error("Failed to store WebAuthn fallback registration session", "error", err, "user_id", userID)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedStartReg})
+		return
+	}
+	if swapped != 1 {
+		// A concurrent fallback or finish took the ceremony.
+		c.JSON(http.StatusConflict, gin.H{"error": errMsgFallbackOnce})
 		return
 	}
 
@@ -2237,27 +2286,11 @@ func (h *Handler) WebAuthnRegisterFinish(c *gin.Context) {
 	userID := c.GetString("user_id")
 	ctx := c.Request.Context()
 
-	// Read and delete the session data in one step, so no failed delete can
-	// leave it replayable until its TTL runs out.
-	metaJSON, err := h.redis.GetDel(ctx, fmt.Sprintf(redisKeyWebAuthnReg, userID)).Bytes()
-	if errors.Is(err, redis.Nil) {
-		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgNoRegInProgress})
+	meta, ok := h.takeRegistrationMeta(c, userID, "Failed to complete registration")
+	if !ok {
 		return
 	}
-	if err != nil {
-		h.log.Error("Failed to read WebAuthn registration session", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to complete registration"})
-		return
-	}
-
-	var meta webAuthnRegMeta
-	if err := json.Unmarshal(metaJSON, &meta); err != nil {
-		h.log.Error("Failed to decode WebAuthn registration metadata", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgInvalidSessionData})
-		return
-	}
-	if meta.SessionID != "" && (subtle.ConstantTimeCompare([]byte(meta.SessionID), []byte(middleware.TokenSessionID(c))) != 1 ||
-		subtle.ConstantTimeCompare([]byte(meta.CredEpoch), []byte(middleware.TokenCredentialEpoch(c))) != 1) {
+	if meta.LoginFamily != "" && !meta.boundTo(c) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Registration session does not match this sign-in"})
 		return
 	}
@@ -2276,19 +2309,16 @@ func (h *Handler) WebAuthnRegisterFinish(c *gin.Context) {
 		return
 	}
 
-	credential, parsed, err := h.webauthn.FinishRegistrationParsed(user, session, c.Request)
+	credential, err := h.webauthn.FinishRegistration(user, session, c.Request)
 	if err != nil {
 		h.log.Error("WebAuthn FinishRegistration failed", "error", err)
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Registration verification failed"})
 		return
 	}
-	flags := parsed.Response.AttestationObject.AuthData.Flags
-	if !flags.HasUserPresent() {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Registration verification failed"})
-		return
-	}
-
-	effectiveCredType, effectiveKind, isPasskey, downgraded, downgradeReason := classifyWebAuthnRegistration(meta, flags)
+	// A passkey ceremony requires user verification (webAuthnRegistrationSelection),
+	// so the library has already refused one without it. The fallback turns the
+	// ceremony into a security key and changes CredentialType with it.
+	isPasskey := meta.CredentialType == "passkey"
 
 	// The credential and the flags commit together (B1): a key that is stored
 	// but not listed is never challenged at login.
@@ -2302,7 +2332,7 @@ func (h *Handler) WebAuthnRegisterFinish(c *gin.Context) {
 		if err := refuseUnprovedSetupTx(ctx, tx, userID, meta.MFAProved); err != nil {
 			return err
 		}
-		return storeWebAuthnCredentialTx(ctx, tx, userID, credential, meta.CredentialName, effectiveCredType, isPasskey)
+		return storeWebAuthnCredentialTx(ctx, tx, userID, credential, meta.CredentialName, meta.CredentialType, isPasskey)
 	}); err != nil {
 		if errors.Is(err, errWebAuthnCredentialLimit) {
 			c.JSON(http.StatusConflict, gin.H{"error": "Maximum of 10 WebAuthn credentials reached. Remove an existing key first."})
@@ -2322,41 +2352,15 @@ func (h *Handler) WebAuthnRegisterFinish(c *gin.Context) {
 	if isPasskey {
 		msg = "Passkey registered successfully"
 	}
-	resp := gin.H{
+	c.JSON(http.StatusOK, gin.H{
 		"message":                 msg,
 		"credential_name":         meta.CredentialName,
-		"credential_type":         effectiveCredType,
+		"credential_type":         meta.CredentialType,
 		"is_passkey":              isPasskey,
-		"effective_kind":          effectiveKind,
-		"downgraded_from_passkey": downgraded,
+		"downgraded_from_passkey": meta.FallbackUsed,
 		"backup_eligible":         credential.Flags.BackupEligible,
 		"backup_state":            credential.Flags.BackupState,
-	}
-	if downgradeReason != "" {
-		resp["downgrade_reason"] = downgradeReason
-	}
-	c.JSON(http.StatusOK, resp)
-}
-
-// classifyWebAuthnRegistration applies server-authoritative passkey classification:
-// a passkey requires live UV=1. If the caller requested a passkey and the
-// authenticator returned UP=1, UV=0, downgrade directly to a Security Key.
-func classifyWebAuthnRegistration(meta webAuthnRegMeta, flags protocol.AuthenticatorFlags) (effectiveCredType, effectiveKind string, isPasskey, downgraded bool, downgradeReason string) {
-	wantPasskey := meta.CredentialType == "passkey" && !meta.FallbackUsed
-	effectiveCredType = meta.CredentialType
-	effectiveKind = "security_key"
-	downgraded = meta.FallbackUsed
-	if meta.FallbackUsed {
-		downgradeReason = "fallback"
-	}
-	switch {
-	case wantPasskey && flags.HasUserVerified():
-		return "passkey", "passkey", true, false, ""
-	case wantPasskey && !flags.HasUserVerified():
-		return "hardware", "security_key", false, true, "uv_unavailable"
-	default:
-		return effectiveCredType, effectiveKind, false, downgraded, downgradeReason
-	}
+	})
 }
 
 // WebAuthnListCredentials returns the user's registered WebAuthn credentials.
@@ -2379,7 +2383,6 @@ func (h *Handler) WebAuthnListCredentials(c *gin.Context) {
 		ID             string  `json:"id"`
 		CredentialName string  `json:"credential_name"`
 		CredentialType string  `json:"credential_type"`
-		EffectiveKind  string  `json:"effective_kind"`
 		IsPasskey      bool    `json:"is_passkey"`
 		BackupEligible bool    `json:"backup_eligible"`
 		BackupState    bool    `json:"backup_state"`
@@ -2398,11 +2401,6 @@ func (h *Handler) WebAuthnListCredentials(c *gin.Context) {
 			h.log.Error("Failed to read a WebAuthn credential", "user_id", userID, "error", err)
 			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedListKeys})
 			return
-		}
-		if ci.IsPasskey {
-			ci.EffectiveKind = "passkey"
-		} else {
-			ci.EffectiveKind = "security_key"
 		}
 		ci.CreatedAt = createdAt.Format(time.RFC3339)
 		if lastUsed.Valid {
@@ -2935,7 +2933,7 @@ type webAuthnRegMeta struct {
 	CredentialName   string `json:"credential_name"`
 	CredentialType   string `json:"credential_type"`
 	MFAProved        bool   `json:"mfa_proved"`
-	SessionID        string `json:"session_id,omitempty"`
+	LoginFamily      string `json:"login_family,omitempty"`
 	CredEpoch        string `json:"cred_epoch,omitempty"`
 	RequestedPasskey bool   `json:"requested_passkey,omitempty"`
 	FallbackUsed     bool   `json:"fallback_used,omitempty"`
@@ -2944,19 +2942,27 @@ type webAuthnRegMeta struct {
 
 // storeRegistrationSessionMeta persists the WebAuthn registration ceremony state.
 func (h *Handler) storeRegistrationSessionMeta(ctx context.Context, userID string, session *webauthn.SessionData, meta webAuthnRegMeta, ttl time.Duration) error {
-	sessionJSON, err := json.Marshal(session)
+	metaJSON, err := encodeRegistrationMeta(session, meta)
 	if err != nil {
-		return fmt.Errorf("marshal registration session: %w", err)
-	}
-	meta.Session = string(sessionJSON)
-	metaJSON, err := json.Marshal(meta)
-	if err != nil {
-		return fmt.Errorf("marshal registration metadata: %w", err)
+		return err
 	}
 	if err := h.redis.Set(ctx, fmt.Sprintf(redisKeyWebAuthnReg, userID), metaJSON, ttl).Err(); err != nil {
 		return fmt.Errorf("store registration session: %w", err)
 	}
 	return nil
+}
+
+func encodeRegistrationMeta(session *webauthn.SessionData, meta webAuthnRegMeta) ([]byte, error) {
+	sessionJSON, err := json.Marshal(session)
+	if err != nil {
+		return nil, fmt.Errorf("marshal registration session: %w", err)
+	}
+	meta.Session = string(sessionJSON)
+	metaJSON, err := json.Marshal(meta)
+	if err != nil {
+		return nil, fmt.Errorf("marshal registration metadata: %w", err)
+	}
+	return metaJSON, nil
 }
 
 // challengeRefused answers a challenge that is already used or whose user is

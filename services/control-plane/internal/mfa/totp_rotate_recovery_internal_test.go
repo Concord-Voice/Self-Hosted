@@ -1,16 +1,21 @@
 package mfa
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/go-webauthn/webauthn/protocol"
 	"github.com/lib/pq"
+	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -177,23 +182,20 @@ func TestTOTPRotate_DatabaseFaultsFailClosed(t *testing.T) {
 	)
 	for _, tc := range []struct {
 		name, route, match string
-		rowsOnly           bool
 	}{
-		{"begin: email flag", begin, "SELECT email_mfa_enabled FROM users", false},
-		{"begin: TOTP row", begin, "FOR UPDATE OF t", false},
-		{"begin: security keys", begin, "SELECT COUNT(*) FROM user_mfa_webauthn WHERE user_id = $1 AND maturity_contested_at", false},
-		{"begin: secret", begin, "authenticator_name\n\t\t   FROM user_mfa_totp", false},
-		{"finish: account lock", finish, "SELECT COALESCE(credential_epoch, '') FROM users WHERE id = $1 FOR NO KEY UPDATE", false},
-		{"finish: security keys", finish, "SELECT COUNT(*) FROM user_mfa_webauthn WHERE user_id = $1 AND maturity_contested_at", false},
-		{"finish: swap", finish, "SET totp_secret_enc    = $1", false},
-		{"finish: swap count", finish, "SET totp_secret_enc    = $1", true},
-		{"send: TOTP state", send, "SELECT (enabled AND confirmed) FROM user_mfa_totp", false},
-		{"send: security keys", send, "SELECT COUNT(*) FROM user_mfa_webauthn WHERE user_id = $1 AND maturity_contested_at", false},
-		{"send: email flag", send, "SELECT email_mfa_enabled FROM users", false},
-		{"send: email target", send, "SELECT email_mfa_target_id::text, email FROM users", false},
+		{"begin: email flag", begin, "SELECT email_mfa_enabled FROM users"},
+		{"begin: TOTP row", begin, "FOR UPDATE OF t"},
+		{"begin: account state", begin, "SELECT t.totp_secret_nonce, t.authenticator_name"},
+		{"begin: secret", begin, "authenticator_name\n\t\t   FROM user_mfa_totp"},
+		{"finish: account lock", finish, "SELECT COALESCE(credential_epoch, ''), email_phone_hardened FROM users WHERE id = $1 FOR NO KEY UPDATE"},
+		{"finish: security keys", finish, "SELECT COUNT(*) FROM user_mfa_webauthn WHERE user_id = $1 AND maturity_contested_at"},
+		{"finish: swap", finish, "SET totp_secret_enc    = $1"},
+		{"send: TOTP state", send, "SELECT t.totp_secret_nonce, t.authenticator_name"},
+		{"send: email flag", send, "SELECT email_mfa_enabled FROM users"},
+		{"send: email target", send, "SELECT email_mfa_target_id::text, email FROM users"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			faulty, hits := sfOpenFaultDB(t, tc.match, tc.rowsOnly)
+			faulty, hits := sfOpenFaultDB(t, tc.match, false)
 			db, err := sql.Open("postgres", dbtest.DatabaseURL()) // sfOpenFaultDB holds the setup lock
 			require.NoError(t, err)
 			t.Cleanup(func() { _ = db.Close() })
@@ -236,7 +238,8 @@ func TestTOTPRotate_RedisFaultsFailClosed(t *testing.T) {
 	}{
 		{"stored email code", "get", "mfa_totp_rotate_email_code:", "email", http.StatusServiceUnavailable},
 		{"pending rotation write", "set", "mfa_totp_rotate:", "totp", http.StatusServiceUnavailable},
-		{"pending rotation read", "get", "mfa_totp_rotate:", "finish", http.StatusInternalServerError},
+		{"pending rotation read", "get", "mfa_totp_rotate:", "finish", http.StatusServiceUnavailable},
+		{"email code spend", "evalsha|eval", "mfa_totp_rotate_email_code:", "email", http.StatusServiceUnavailable},
 		{"email code write", "set", "mfa_totp_rotate_email_code:", "send", http.StatusServiceUnavailable},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -256,11 +259,15 @@ func TestTOTPRotate_RedisFaultsFailClosed(t *testing.T) {
 				w = rrFinish(h, userID, map[string]interface{}{"rotation_id": "any"}, "123456")
 			case "send":
 				w = rrCall(h.TOTPRotateSendCode, `{"method":"email"}`, userID, "")
+			case "email":
+				rrStoreEmailCode(t, h, userID)
+				w = rrBeginEmail(h, userID)
 			default:
 				w = rrBegin(h, userID, tc.method, iuTOTPCode(t, secret))
 			}
 			sfRequireFired(t, hits)
 			require.Equal(t, tc.want, w.Code, w.Body.String())
+			require.Empty(t, rrPending(t, h, userID), "a refused request leaves no pending rotation")
 		})
 	}
 }
@@ -316,4 +323,158 @@ func TestWebAuthnRegistrationTypeAndSelection(t *testing.T) {
 		assert.Equal(t, tc.attachment, selection.AuthenticatorAttachment)
 		assert.Equal(t, tc.residency, selection.ResidentKey)
 	}
+}
+
+const rrEmailCode = "654321"
+
+// rrStoreEmailCode stores an emailed code that this test knows.
+func rrStoreEmailCode(t *testing.T, h *Handler, userID string) {
+	t.Helper()
+	_, err := h.storeTOTPRotateJSON(t.Context(), fmt.Sprintf(redisKeyTOTPRotateEmailCode, userID),
+		totpRotateChallenge{ChallengeID: "chal-1", CodeHash: sha256Hex(rrEmailCode), LoginFamily: "sess-1"}, time.Minute)
+	require.NoError(t, err)
+}
+
+func rrBeginEmail(h *Handler, userID string) *httptest.ResponseRecorder {
+	return rrCall(h.TOTPRotateBegin, fmt.Sprintf(`{"password":%q,"method":"email","challenge_id":"chal-1","mfa_code":%q}`, iuPassword, rrEmailCode), userID, "")
+}
+
+func rrPending(t *testing.T, h *Handler, userID string) []string {
+	t.Helper()
+	keys, err := h.redis.Keys(t.Context(), fmt.Sprintf(redisKeyTOTPRotate, userID, "*")).Result()
+	require.NoError(t, err)
+	return keys
+}
+
+// The pending rotation is stored before the backup code is spent, so a Redis
+// failure costs the user nothing.
+func TestTOTPRotate_BackupCodeSurvivesARedisFault(t *testing.T) {
+	db := iuNewTestDB(t)
+	kr := iuKeyring(t)
+	userID, _, codes := busyBackupUser(t, db, kr)
+	hook, hits := sfFault("set", "mfa_totp_rotate:")
+
+	w := rrBegin(iuHandler(db, sfHooked(t, hook), kr), userID, "backup_code", codes[0])
+
+	sfRequireFired(t, hits)
+	require.Equal(t, http.StatusServiceUnavailable, w.Code, w.Body.String())
+	require.Zero(t, rrUsedCodes(t, db, userID))
+	h := iuHandler(db, iuNewTestRedis(t), kr)
+	require.Equal(t, http.StatusForbidden, rrBegin(h, userID, "backup_code", "WRONGCOD").Code)
+	require.Empty(t, rrPending(t, h, userID), "a refused request leaves no pending rotation")
+	w = rrBegin(h, userID, "backup_code", codes[0])
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+}
+
+// Hardened Mode asks for an emailed and a phoned code together, so one of them
+// must not replace the authenticator app, and the client is not told it could.
+func TestTOTPRotate_EmailCodeAloneRefusedInHardenedMode(t *testing.T) {
+	db := iuNewTestDB(t)
+	kr := iuKeyring(t)
+	h := iuHandler(db, iuNewTestRedis(t), kr)
+	h.SetEmailService(email.NewService(&config.Config{Environment: "development"}, logger.New("test")))
+	userID, _, codes := busyBackupUser(t, db, kr)
+	_, err := db.Exec(`UPDATE users SET email_mfa_enabled = TRUE WHERE id = $1`, userID)
+	require.NoError(t, err)
+	rrStoreEmailCode(t, h, userID)
+	setHardened := func(on bool) {
+		_, err := db.Exec(`UPDATE users SET email_phone_hardened = $2 WHERE id = $1`, userID, on)
+		require.NoError(t, err)
+	}
+	setHardened(true)
+
+	w := rrBeginEmail(h, userID)
+	require.Equal(t, http.StatusForbidden, w.Code, w.Body.String())
+	require.Equal(t, errMsgTOTPRotatePaired, iuBody(t, w)["error"])
+	require.Equal(t, []interface{}{"totp", "backup_code"}, iuBody(t, w)["methods"])
+	w = rrCall(h.TOTPRotateSendCode, `{"method":"email"}`, userID, "")
+	require.Equal(t, http.StatusConflict, w.Code)
+	require.Equal(t, errMsgTOTPRotatePaired, iuBody(t, w)["error"])
+	w = rrBegin(h, userID, "backup_code", codes[0])
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+
+	setHardened(false)
+	w = rrBeginEmail(h, userID)
+	require.Equal(t, http.StatusOK, w.Code, "the same code works without Hardened Mode: %s", w.Body.String())
+
+	begun := iuBody(t, w)
+	setHardened(true)
+	w = rrFinish(h, userID, begun, iuTOTPCode(t, rrSecret(t, begun)))
+	require.Equal(t, http.StatusConflict, w.Code, "Hardened Mode turned on after begin: %s", w.Body.String())
+	require.Equal(t, errMsgTOTPRotatePaired, iuBody(t, w)["error"])
+	setHardened(false)
+	w = rrFinish(h, userID, begun, iuTOTPCode(t, rrSecret(t, begun)))
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+}
+
+// rrRaceHook deletes the emailed code just before the request spends it, as a
+// second request with the same code would.
+type rrRaceHook struct {
+	sfFaultHook
+	other *redis.Client
+}
+
+func (h rrRaceHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		if args := cmd.Args(); cmd.Name() == "evalsha" && len(args) > 3 {
+			if key, ok := args[3].(string); ok && strings.HasPrefix(key, "mfa_totp_rotate_email_code:") {
+				h.hits.Add(1)
+				if err := h.other.Del(ctx, key).Err(); err != nil {
+					return err
+				}
+			}
+		}
+		return next(ctx, cmd)
+	}
+}
+
+func TestTOTPRotate_EmailCodeOpensOneRotation(t *testing.T) {
+	db := iuNewTestDB(t)
+	kr := iuKeyring(t)
+	rdb, _ := iuLockoutRedis(t)
+	other := redis.NewClient(rdb.Options())
+	t.Cleanup(func() { _ = other.Close() })
+	hits := new(atomic.Int32)
+	rdb.AddHook(rrRaceHook{sfFaultHook{hits: hits}, other})
+	h := iuHandler(db, rdb, kr)
+	userID := iuCreateUser(t, db, iuPassword)
+	iuEnrollTOTP(t, db, kr, userID)
+	_, err := db.Exec(`UPDATE users SET email_mfa_enabled = TRUE WHERE id = $1`, userID)
+	require.NoError(t, err)
+	rrStoreEmailCode(t, h, userID)
+
+	w := rrBeginEmail(h, userID)
+
+	sfRequireFired(t, hits)
+	require.Equal(t, http.StatusForbidden, w.Code, w.Body.String())
+	require.Equal(t, errMsgInvalidEmailCode, iuBody(t, w)["error"])
+	require.Empty(t, rrPending(t, h, userID))
+}
+
+// A rename between begin and finish wins over the name begin read, and a
+// pending rotation belongs to the login that began it.
+func TestTOTPRotate_FinishKeepsANewerNameAndTheLogin(t *testing.T) {
+	db := iuNewTestDB(t)
+	kr := iuKeyring(t)
+	h := iuHandler(db, iuNewTestRedis(t), kr)
+	userID := iuCreateUser(t, db, iuPassword)
+	secret := iuEnrollTOTP(t, db, kr, userID)
+	w := rrBegin(h, userID, "totp", iuTOTPCode(t, secret))
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	begun := iuBody(t, w)
+	_, err := db.Exec(`UPDATE user_mfa_totp SET authenticator_name = 'Renamed' WHERE user_id = $1`, userID)
+	require.NoError(t, err)
+	code := iuTOTPCode(t, rrSecret(t, begun))
+
+	c, other := iuGinContextWithSession(http.MethodPost, "/api/v1/mfa/totp", fmt.Sprintf(`{"rotation_id":%q,"code":%q}`, begun["rotation_id"], code), userID, "sess-2", "")
+	h.TOTPRotateFinish(c)
+	require.Equal(t, http.StatusBadRequest, other.Code, other.Body.String())
+	require.Equal(t, errMsgTOTPRotateExpired, iuBody(t, other)["error"])
+
+	w = rrFinish(h, userID, begun, code)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	require.Equal(t, "Renamed", iuBody(t, w)["authenticator_name"])
+	var stored string
+	require.NoError(t, db.QueryRow(`SELECT authenticator_name FROM user_mfa_totp WHERE user_id = $1`, userID).Scan(&stored))
+	require.Equal(t, "Renamed", stored)
 }

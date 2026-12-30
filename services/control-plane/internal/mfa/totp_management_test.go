@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/go-webauthn/webauthn/protocol"
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -89,63 +88,6 @@ func TestSHA256HexDeterministic(t *testing.T) {
 	require.Equal(t, a, b)
 	require.NotEqual(t, a, c)
 	require.Len(t, a, 64)
-}
-
-func TestClassifyWebAuthnRegistration(t *testing.T) {
-	tests := []struct {
-		name           string
-		meta           webAuthnRegMeta
-		flags          protocol.AuthenticatorFlags
-		wantCredType   string
-		wantKind       string
-		wantIsPasskey  bool
-		wantDowngraded bool
-		wantReason     string
-	}{
-		{
-			name:          "passkey with UV=1 stays passkey",
-			meta:          webAuthnRegMeta{CredentialType: "passkey", FallbackUsed: false},
-			flags:         protocol.FlagUserPresent | protocol.FlagUserVerified,
-			wantCredType:  "passkey",
-			wantKind:      "passkey",
-			wantIsPasskey: true,
-		},
-		{
-			name:           "passkey with UV=0 downgrades to security key",
-			meta:           webAuthnRegMeta{CredentialType: "passkey", FallbackUsed: false},
-			flags:          protocol.FlagUserPresent,
-			wantCredType:   "hardware",
-			wantKind:       "security_key",
-			wantDowngraded: true,
-			wantReason:     "uv_unavailable",
-		},
-		{
-			name:           "fallback flag downgrades with fallback reason",
-			meta:           webAuthnRegMeta{CredentialType: "hardware", FallbackUsed: true},
-			flags:          protocol.FlagUserPresent | protocol.FlagUserVerified,
-			wantCredType:   "hardware",
-			wantKind:       "security_key",
-			wantDowngraded: true,
-			wantReason:     "fallback",
-		},
-		{
-			name:         "hardware security key stays security key",
-			meta:         webAuthnRegMeta{CredentialType: "hardware", FallbackUsed: false},
-			flags:        protocol.FlagUserPresent,
-			wantCredType: "hardware",
-			wantKind:     "security_key",
-		},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			credType, kind, isPasskey, downgraded, reason := classifyWebAuthnRegistration(tc.meta, tc.flags)
-			assert.Equal(t, tc.wantCredType, credType)
-			assert.Equal(t, tc.wantKind, kind)
-			assert.Equal(t, tc.wantIsPasskey, isPasskey)
-			assert.Equal(t, tc.wantDowngraded, downgraded)
-			assert.Equal(t, tc.wantReason, reason)
-		})
-	}
 }
 
 func TestTOTPRename_Integration(t *testing.T) {
@@ -531,7 +473,7 @@ func TestWebAuthnRegisterFallback_SingleUse(t *testing.T) {
 		CredentialName:   "Passkey",
 		CredentialType:   "passkey",
 		RequestedPasskey: true,
-		SessionID:        "other-session",
+		LoginFamily:      "other-session",
 		CredEpoch:        "",
 		ExpiresAt:        time.Now().Add(2 * time.Minute).Format(time.RFC3339Nano),
 	})
@@ -540,13 +482,14 @@ func TestWebAuthnRegisterFallback_SingleUse(t *testing.T) {
 	c, w = iuGinContextWithSession(http.MethodPost, "/api/v1/mfa/webauthn/register/fallback", `{}`, userID, "sess-1", "")
 	h.WebAuthnRegisterFallback(c)
 	require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+	require.Equal(t, mismatchMeta, []byte(rdb.Get(ctx, key).Val()), "a refused fallback leaves the ceremony alone")
 
 	// Expired ExpiresAt returns 400
 	expiredMeta, err := json.Marshal(webAuthnRegMeta{
 		CredentialName:   "Passkey",
 		CredentialType:   "passkey",
 		RequestedPasskey: true,
-		SessionID:        "sess-1",
+		LoginFamily:      "sess-1",
 		CredEpoch:        "",
 		ExpiresAt:        time.Now().Add(-time.Second).Format(time.RFC3339Nano),
 	})
@@ -561,7 +504,7 @@ func TestWebAuthnRegisterFallback_SingleUse(t *testing.T) {
 		CredentialName:   "Passkey",
 		CredentialType:   "passkey",
 		RequestedPasskey: true,
-		SessionID:        "sess-1",
+		LoginFamily:      "sess-1",
 		CredEpoch:        "",
 		ExpiresAt:        time.Now().Add(2 * time.Minute).Format(time.RFC3339Nano),
 	})
@@ -583,6 +526,7 @@ func TestWebAuthnRegisterFallback_SingleUse(t *testing.T) {
 	c, w = iuGinContextWithSession(http.MethodPost, "/api/v1/mfa/webauthn/register/fallback", `{}`, userID, "sess-1", "")
 	h.WebAuthnRegisterFallback(c)
 	require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+	require.Equal(t, storedRaw, []byte(rdb.Get(ctx, key).Val()), "the first fallback can still finish")
 }
 
 func TestWebAuthnRegisterBegin_IntentVariants(t *testing.T) {

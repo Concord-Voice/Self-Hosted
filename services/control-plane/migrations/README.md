@@ -89,7 +89,7 @@ ALTER TABLE users ADD COLUMN status VARCHAR(20) DEFAULT 'active';
 ALTER TABLE users DROP COLUMN IF EXISTS status;
 ```
 
-## Existing Migrations (000001–000288)
+## Existing Migrations (000001–000289)
 
 Migrations 000243–000244 add custom vanity invite links (`server_vanity_invites`, `server_vanity_invite_holdbacks`, the `BEFORE DELETE ON servers` holdback trigger `record_deleted_server_vanity_holdback`, and the concurrent `idx_server_invites_lower_code` index). The 000243 down migration refuses while any active/in-grace slug or unexpired holdback remains.
 
@@ -98,8 +98,7 @@ Migrations 000243–000244 add custom vanity invite links (`server_vanity_invite
 
 | # | Name | Tables/Changes |
 | --- | --- | --- |
-| 000290 | validate_totp_name_check | Validates the `NOT VALID` `authenticator_name` CHECK constraint added in `000289`. Down migration is a no-op. |
-| 000289 | add_totp_name_and_last_used | Adds `authenticator_name` (`TEXT NOT NULL DEFAULT 'Authenticator App'`, `NOT VALID` 1–64 trimmed rune/no-control-char CHECK) and nullable `last_used_at TIMESTAMPTZ` to `user_mfa_totp`. |
+| 000289 | add_totp_name_and_last_used | Adds `authenticator_name` (`TEXT NOT NULL DEFAULT 'Authenticator App'`, CHECK of 1 to 64 characters, not blank, no control characters) and nullable `last_used_at TIMESTAMPTZ` to `user_mfa_totp`. The CHECK is NOT VALID on purpose and needs no later validation, because the column is new. No backfill. Apply before the binary. After a failed up, confirm `authenticator_name` is absent, force **288** and migrate again. Down drops both columns, unguarded: it loses chosen names and last-used times, never a secret. Stop the control plane before a down, and roll its image back too, because an older image refuses to boot on a newer database version. After a failed down, confirm `authenticator_name` exists, then force **289**, never 288. |
 | 000288 | authority_realms | Creates `authority_realms`, the account authority realms that must not be used again, seeded with an existing `server_identity.credential_realm`. The first `authority init` or `authority upgrade` takes the server's `credential_realm` and records it here; a later one finds it here and takes a new realm, and so does the first one on a server whose id existed before 000288. The control plane records a configured authority's realm at startup. The runtime role set can read and insert but not change rows, checked by effective privilege. Apply before the binary. After a failed up, confirm the table is absent, force **287** and migrate again. Down drops the table, unguarded; after a failed down, confirm the table exists, then force **288**, never 287. |
 | 000287 | phone_consent_evidence | Adds the consent evidence to `phone_mfa_consent_events`, all nullable: the sealed number (`phone_ciphertext`, `phone_nonce`, `encryption_key_version`, set together and only on a `grant`), `ip_address`, `client_application`, `client_version` and `grant_consent_id` (only on a `withdraw`; not a foreign key). The CHECKs are NOT VALID on purpose and need no later validation, because the columns are new. No backfill. Apply before the binary. Down takes ACCESS EXCLUSIVE and refuses with `restrict_violation` while any row holds evidence; after a refused down, confirm `phone_ciphertext` exists, then force **287**; after a failed up it does not exist, so force **286** and migrate again. |
 | 000286 | validate_nullable_email_and_recovery_fks | Validates `chk_users_email_non_empty` and `fk_local_recovery_tokens_user` created in `000285` in a separate transaction (`SHARE UPDATE EXCLUSIVE`). Down migration is a no-op. |
