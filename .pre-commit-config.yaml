@@ -544,7 +544,7 @@ repos:
         name: 'Every feature layer is reached by the layer above it'
         entry: scripts/check-feature-wiring.sh
         language: script
-        files: '^(services/control-plane/(internal/api/router\.go|cmd/server/main\.go|internal/storage/registry\.go|pkg/config/config\.go)|docker-compose\.production\.yml|docs/api/openapi\.yaml|scripts/check-feature-wiring\.sh|infrastructure/deploy/nginx/concordvoice\.conf)$'
+        files: '^(services/control-plane/(internal/api/router\.go|cmd/server/main\.go|internal/storage/registry\.go|pkg/config/config\.go)|docker-compose\.production\.yml|docs/api/openapi\.yaml|scripts/check-feature-wiring\.sh|infrastructure/deploy/nginx/.*)$'
         pass_filenames: false
 
       - id: check-attachment-write-callers

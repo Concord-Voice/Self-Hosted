@@ -102,6 +102,7 @@ A new account can enroll its E2EE key with the account authority, and the server
 
 ### Security
 
+- **Self-Hosted:** The nginx access logs now hold only the minute, a route class, the status and a latency bucket. The Admin Console virtual host no longer logs addresses, account names, referrers and user agents, and no longer writes request details to the host's nginx error log. Tools that parse the old log format need an update. (#866)
 - **Accounts:** A sign-in guess for an unknown username or email now counts before its password is checked, the same as for a real account, so a burst of guesses cannot pass the limit or tell the two apart.
 - **Admin:** When age re-enablement cannot confirm the account's state after it clears the block, it puts the block back.
 - **Dependencies:** Updated `tar` to 8.2.2 in the media plane and the CI license checker, and `minimatch` to 11.0.25 in the development tooling, to close published advisories.
