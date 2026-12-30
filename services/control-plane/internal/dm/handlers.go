@@ -3753,8 +3753,10 @@ func (h *Handler) liveDMCallEvent(
 		return nil, false
 	}
 	if stored, loaded := pendingDMCalls.Load(convUUID); loaded {
+		// An accepted or ended ring stays in the map until its event is sent. That
+		// event, not this response, tells the client what happened.
 		ring, ok := stored.(*PendingCall)
-		if !ok {
+		if !ok || ring.isEnding() {
 			return nil, false
 		}
 		return liveCallEvent(ring.RingID, ring.CallerUserID, ring.RingStartedAt, time.Time{}), true
@@ -3769,10 +3771,13 @@ func (h *Handler) liveDMCallEvent(
 		// call ended. Rows past the lease window are left over from a lost terminal
 		// event, as in expireStaleDMVoiceParticipants.
 		oldest := time.Now().Add(-DMVoiceCallLeaseTTL).UnixMicro()
-		return nil, !slices.ContainsFunc(participants, func(p dmVoiceParticipant) bool { return p.EventTsUs >= oldest })
+		if slices.ContainsFunc(participants, func(p dmVoiceParticipant) bool { return p.EventTsUs >= oldest }) {
+			return nil, false
+		}
+		return nil, h.markedDMRingEnded(ctx, convUUID)
 	}
 	if lease.RingID == uuid.Nil {
-		return nil, true
+		return nil, h.markedDMRingEnded(ctx, convUUID)
 	}
 	if !lease.Promoted || len(participants) == 0 {
 		return nil, false
@@ -3782,6 +3787,28 @@ func (h *Handler) liveDMCallEvent(
 		return nil, false
 	}
 	return liveCallEvent(lease.CallID, lease.CallerUserID, joinedAt, joinedAt), true
+}
+
+// markedDMRingEnded reports whether the ring in the conversation's shared marker,
+// if any, has a stored row. Pending rings are local to one process, so without
+// that row another process can still own the ring.
+func (h *Handler) markedDMRingEnded(ctx context.Context, convID uuid.UUID) bool {
+	ringID, err := lookupDMPendingVoiceCall(ctx, h.redis, convID)
+	if err != nil {
+		h.log.Warn("Failed to look up the pending DM call marker", "error", err)
+		return false
+	}
+	if ringID == uuid.Nil {
+		return true
+	}
+	var stored bool
+	if err := h.db.QueryRowContext(ctx,
+		`SELECT EXISTS (SELECT 1 FROM dm_messages WHERE id = $1 AND conversation_id = $2)`, ringID, convID,
+	).Scan(&stored); err != nil {
+		h.log.Warn("Failed to look up the marked DM call's row", "error", err)
+		return false
+	}
+	return stored
 }
 
 // --- Personal Thread ---
@@ -5412,12 +5439,6 @@ func (h *Handler) RingDMCall(c *gin.Context) {
 		return
 	}
 	defer rollbackDMVoiceMembershipTx(tx, h.log)
-	if err := MarkDMPendingVoiceCall(c.Request.Context(), h.redis, convUUID, reservationID); err != nil {
-		h.log.Error("Failed to mark pending DM voice call", "error", err,
-			"conversation_id", sanitizeLogValue(convIDStr))
-		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedAuthorize})
-		return
-	}
 	// T1 commits the durable topology effect before either a map claim or a
 	// user-visible invitation. A reset that wins after T1 therefore leaves no
 	// ephemeral ring to retract.
@@ -5447,6 +5468,15 @@ func (h *Handler) RingDMCall(c *gin.Context) {
 	}
 	if len(recipients.calleeIDs) == 0 {
 		c.JSON(http.StatusBadRequest, gin.H{"error": noDMVoiceCalleesError(recipients.isGroup)})
+		return
+	}
+	// Mark only a ring that is about to exist: a marker without a ring or a row keeps
+	// the live call snapshot unknown until it expires. This transaction's conversation
+	// lock keeps retirement out until the marker is visible.
+	if err := MarkDMPendingVoiceCall(c.Request.Context(), h.redis, convUUID, reservationID); err != nil {
+		h.log.Error("Failed to mark pending DM voice call", "error", err,
+			"conversation_id", sanitizeLogValue(convIDStr))
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedAuthorize})
 		return
 	}
 

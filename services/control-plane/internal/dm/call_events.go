@@ -82,6 +82,9 @@ type CallEventRow struct {
 	MessageID uuid.UUID        `json:"message_id"`
 	CreatedAt time.Time        `json:"created_at"`
 	Payload   CallEventPayload `json:"call_event_payload"`
+	// ExpiresAt is the stored row's expiry, nil for a live state. The frame carries
+	// it; the snapshot holds live states only.
+	ExpiresAt *time.Time `json:"-"`
 	// Respawned lists the participants whose hidden conversation this row
 	// revealed. The caller publishes them.
 	Respawned []uuid.UUID `json:"-"`
@@ -89,6 +92,11 @@ type CallEventRow struct {
 
 // Message builds the dm_call_event frame for a conversation's participants.
 func (r *CallEventRow) Message(convID uuid.UUID) websocket.OutgoingMessage {
+	expiresAt := r.ExpiresAt
+	if expiresAt != nil {
+		utc := expiresAt.UTC()
+		expiresAt = &utc
+	}
 	return websocket.OutgoingMessage{
 		Type: dmCallEventType,
 		Data: map[string]any{
@@ -96,6 +104,7 @@ func (r *CallEventRow) Message(convID uuid.UUID) websocket.OutgoingMessage {
 			"message_id":         r.MessageID.String(),
 			"created_at":         r.CreatedAt.UTC(),
 			"call_event_payload": r.Payload,
+			"expires_at":         expiresAt,
 		},
 	}
 }
@@ -188,8 +197,8 @@ func (h *Handler) insertCallEvent(ctx context.Context, convID uuid.UUID, payload
 			       CASE WHEN $6::integer IS NULL THEN NULL ELSE timestamps.created_at + make_interval(secs => $6) END
 			FROM timestamps
 			ON CONFLICT (id) DO NOTHING
-			RETURNING created_at
-		`, row.MessageID, convID, payload.CallerUserID, dmMessagesCallEventType, payloadJSON, windowSeconds).Scan(&row.CreatedAt)
+			RETURNING created_at, expires_at
+		`, row.MessageID, convID, payload.CallerUserID, dmMessagesCallEventType, payloadJSON, windowSeconds).Scan(&row.CreatedAt, &row.ExpiresAt)
 		if errors.Is(err, sql.ErrNoRows) {
 			row = nil
 			return nil
@@ -416,7 +425,7 @@ func insertCompletedCallEvent(
 			       CASE WHEN $7::integer IS NULL THEN NULL ELSE timestamps.created_at + make_interval(secs => $7) END
 			FROM timestamps
 			ON CONFLICT (id) DO NOTHING
-			RETURNING created_at
+			RETURNING created_at, expires_at
 		`
 		if terminal != nil {
 			// An exact heartbeat fallback can arrive before the media plane's richer
@@ -436,13 +445,13 @@ func insertCompletedCallEvent(
 				  AND dm_messages.type = 'call_event'
 				  AND (dm_messages.user_id, dm_messages.call_event_payload)
 				      IS DISTINCT FROM (EXCLUDED.user_id, EXCLUDED.call_event_payload)
-				RETURNING created_at
+				RETURNING created_at, expires_at
 			`
 		}
 		err = tx.QueryRowContext(
 			ctx, query, messageID, convID, payload.CallerUserID,
 			dmMessagesCallEventType, payloadJSON, payload.EndedAt, windowSeconds,
-		).Scan(&row.CreatedAt)
+		).Scan(&row.CreatedAt, &row.ExpiresAt)
 		if errors.Is(err, sql.ErrNoRows) {
 			row = nil
 			return nil

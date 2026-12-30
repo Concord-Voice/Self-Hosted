@@ -7081,16 +7081,19 @@ paths:
         '429':
           $ref: '#/components/responses/DeleteRateOrBudgetLimited'
         '503':
-          description: >-
-            Either the step-up check could not be evaluated and nothing changed
-            (an error body; tell the cases apart by the body flag), or a bounded backfill may leave a durable marker, or any Start commit error may return a candidate ExpirationPolicy that was not persisted, including new_only and leave_pending. Re-fetch the chat policy; resume only when the fetched policy has backfill_pending true at the matching revision.
+          description: A bounded backfill may leave a durable marker, or any Start commit error may return a candidate ExpirationPolicy that was not persisted, including new_only and leave_pending. Re-fetch the chat policy; resume only when the fetched policy has backfill_pending true at the matching revision. The step-up check adds two more 503s. Either its attempt budget is unreachable (`step_up_budget_unavailable` is true), or a backup code could not be checked yet (`verification_busy` is true, with `Retry-After` 1). The policy is unchanged for both.
+          headers:
+            Retry-After:
+              description: Seconds to wait before retrying a busy check (1). Absent on the other bodies.
+              schema:
+                type: integer
+                example: 1
           content:
             application/json:
               schema:
                 anyOf:
                 - $ref: '#/components/schemas/ExpirationPolicy'
                 - $ref: '#/components/schemas/StepUpBudgetUnavailableError'
-                - $ref: '#/components/schemas/LockConflictError'
                 - $ref: '#/components/schemas/VerificationBusyError'
                 - $ref: '#/components/schemas/Error'
   /dm/conversations/{id}/keys:
@@ -8595,7 +8598,8 @@ paths:
                     description: >-
                       The conversation's rung call while it is live. `null` confirms that
                       no rung call is live. The field is absent when the server cannot say,
-                      and the client then keeps what it has.
+                      for example while a ring is ending or may be pending in another server
+                      process, and the client then keeps what it has.
                     type: object
                     nullable: true
                     required: [message_id, created_at, call_event_payload]
@@ -26495,7 +26499,7 @@ paths:
 
         | `dm_voice_state_update` | `conversation_id`, `action`, `user_id`, `username`, `display_name`, `call_id`, optional v2 fields (`avatar_url`, mute/video/screen flags, `joined_at`, `connection_state`, `disconnected_at`, `disconnect_expires_at`, `reclaimed`, `event_ts_us`) | DM voice call state delta; `action: "soft_disconnected"` is delivered only to `?voice_roster_v2=1` connections |
 
-        | `dm_call_event` | `conversation_id`, `message_id`, `created_at`, `call_event_payload` | One DM call''s timeline entry. `message_id` is the call ID and stays the same for the whole call. `call_event_payload.status` is `started` or `answered` while a rung call is live; all participants receive these states, and they are never stored. A terminal status (`completed`, `missed`, `declined`, `canceled`, `failed`) is sent only after that row is stored, and only to participants who can see it. Clients that do not know this event ignore it |
+        | `dm_call_event` | `conversation_id`, `message_id`, `created_at`, `call_event_payload`, `expires_at` (`null` for a live state or without message expiration) | One DM call''s timeline entry. `message_id` is the call ID and stays the same for the whole call. `call_event_payload.status` is `started` or `answered` while a rung call is live; all participants receive these states, and they are never stored. A terminal status (`completed`, `missed`, `declined`, `canceled`, `failed`) is sent only after that row is stored, and only to participants who can see it. Clients that do not know this event ignore it |
 
         | `unread_notify` | `channel_id`, `server_id` | Unread notification |
 
