@@ -8,16 +8,17 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dmlimits"
 	"github.com/google/uuid"
 )
 
 const (
 	// A reconnect or one media lifecycle event may touch many senders, but it
 	// must never turn that fan-out into an unbounded number of authoritative
-	// call reads. These request-local limits align with the snapshot's raw-row
-	// and exact-Redis batch bounds.
+	// call reads. The participant limit covers the widest valid event: a full
+	// group, and one more full group for each of its people.
 	activityBuildPrivateCallLimit        = 64
-	activityBuildPrivateParticipantLimit = 512
+	activityBuildPrivateParticipantLimit = dmlimits.MaxGroupParticipants * (dmlimits.MaxGroupParticipants + 1)
 )
 
 var (

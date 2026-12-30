@@ -300,6 +300,7 @@ control_plane:
   - 'infrastructure/docker/nats/**'
   - 'docker-compose*.yml'
   - 'scripts/test-tools/nats-server.sh'
+  - 'infrastructure/deploy/selfhost-authority.sh'
 media_plane:
   - '.github/ci/docker-engine-packages.lock'
   - 'scripts/ci/install-docker-engine.sh'

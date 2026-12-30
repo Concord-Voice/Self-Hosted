@@ -58,14 +58,15 @@ A new account can enroll its E2EE key with the account authority, and the server
 
 ### Changed
 
+- **DMs:** A group DM can now hold up to 25 people, the creator included. Before, the limit was 10. An app needs a version that knows the new limit to offer more than 10. API: `GET /api/v1/server/capabilities` now reports `features.maxGroupDMMembers`. `GET /api/v1/users/{id}/public-key` and `GET /api/v1/users/{id}/mutual-servers` now allow 75 requests a minute instead of 30, because an app reads them once per person in a group. A DM's key can now be rotated 25 times in 24 hours instead of 10, because each person who is added needs a new key. One DM key upload now takes up to 25 wrapped keys instead of 10. A person listed twice when a group DM is created now counts once; before, the request failed ([#118](https://github.com/Concord-Voice/Self-Hosted/issues/118)).
 - **Media startup** now limits the Self-Hosted Compose start and reports container state and configured UDP ports when available. (#906)
 - **Collection write limits:** Limits are off by default. Operators can enable them separately with `COLLECTION_LIMITS_ENABLED`. [#892](https://github.com/Concord-Voice/Self-Hosted/pull/892)
-
 - **Account authority:** the server now has a permanent server id, which it makes on its first start after this update. That start stops when accounts are still bound to an account authority but `ACCOUNT_AUTHORITY_URLS` is not set: set the four `ACCOUNT_AUTHORITY_*` variables again and restart.
 - **Phone verification:** All addresses in one IPv6 /64 network now share one limit for sending and checking codes.
 - **Feedback:** The hosted service now deletes a bug report's screenshot 72 hours after upload, once the feedback repository holds its own copy. The report then shows the copy, which is public and permanent, so it also outlives the account. A screenshot that never got a copy is deleted after 180 days. This includes screenshots it already holds. Self-hosted servers keep theirs.
 - **Recovery:** Setting up a new Recovery Circle, or changing a saved one, is now paused, as Recovery Circle recovery already was. A saved one is kept and still shown, and the API can still delete it. API: `PUT /api/v1/mfa/recovery-circle` answers `503` `recovery_circle_paused` and stores nothing.
 - **Self-host:** The media plane image always compiles the mediasoup worker from the locked package. It no longer tries to download a prebuilt worker first.
+- **Self-host:** The first account authority setup now uses the server's own id as its realm, and a later setup gets a new one. Setup needs the control plane of this release to have started once; until then it stops before it asks for the passphrase.
 
 ### Removed
 
@@ -74,6 +75,10 @@ A new account can enroll its E2EE key with the account authority, and the server
 
 ### Fixed
 
+- **Accounts:** On a self-hosted server with `EMAIL_POLICY=optional` or `disabled`, an account without an email address can open the live connection, keeps its access after a password or key change, and can erase itself. No email confirmation is asked for when none could arrive.
+- **Accounts:** Password sign-in works again for an account whose email address is stored with capital letters, when it is typed the same way, and never picks another account whose address differs only by case.
+- **Accounts:** Registration again refuses an email address that has no real domain, such as an IP address or `localhost`.
+- **Direct messages:** The event for a finished call now includes the time its history line expires, so an app can remove that line together with other expired messages. An app that opens a conversation is no longer told that a call is still ringing while it is ending, or that no call is ringing while another server process may still be ringing it during an update.
 - **Host Agent** can start its audit log on Ubuntu systems where the syslog group can write to `/var/log`. Existing trusted audit records and the backup interval survive upgrades.
 - **Phone verification:** When the phone routes' provider refuses to send a code, the number is no longer reserved for 24 hours. The response now has a `code` that says whether to use another number, use another route, wait, or opt in again.
 - **Feedback:** The hosted service now refuses a bug report screenshot only when its main disk is 90% full, not 75%.
@@ -97,6 +102,8 @@ A new account can enroll its E2EE key with the account authority, and the server
 ### Security
 
 - **Self-Hosted:** The nginx access logs now hold only the minute, a route class, the status and a latency bucket. The Admin Console virtual host no longer logs addresses, account names, referrers and user agents, and no longer writes request details to the host's nginx error log. Tools that parse the old log format need an update. (#866)
+- **Accounts:** A sign-in guess for an unknown username or email now counts before its password is checked, the same as for a real account, so a burst of guesses cannot pass the limit or tell the two apart.
+- **Admin:** When age re-enablement cannot confirm the account's state after it clears the block, it puts the block back.
 - **Dependencies:** Updated `tar` to 8.2.2 in the media plane and the CI license checker, and `minimatch` to 11.0.25 in the development tooling, to close published advisories.
 - **DM Expiration & Group Deletion:** Added migration `000282` (`expiration_backfill_author_id` on `dm_conversations`) to scope 1:1 DM retroactive expiration applies, pin-expiry transitions, and resumed backfills to the acting participant's own messages (leaving peer messages untouched and preserving `held_expires_at` invariants). Added `dm.expiration` and `dm.group_delete` own-rule step-up verification honoring `require_auth_before_purge` on destructive DM expiration transitions and permanent group DM deletion.
 - **Config, TURN, Redemption CLI & Self-Host Update:** Enforced value-based secret checks (rejecting `.env.example`/default placeholders and short secrets) in both control-plane and media-plane for every environment except explicit `development` or `test`, and switched media-plane's unset `ENVIRONMENT` default to `production`; opened `issue-codes --csv` output with `O_CREAT|O_EXCL` mode `0600`; pinned `selfhost-update.sh` to SSH-format release tag signatures (refusing OpenPGP/X.509 signatures before `verify-tag`); and added coturn `user-quota=8` with 6-hour hour-bucketed TURN REST credentials.

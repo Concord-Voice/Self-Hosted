@@ -156,7 +156,8 @@ func checkLegacyProof(t *testing.T, v vector) {
 	digest := sha256.Sum256([]byte(email))
 	short := mac(verifier, "concord-legacy-login-v1", []byte(d.Realm), d.Subject[:], digest[:], nonce[:31])
 	require.False(t, VerifyLegacyProof(short, verifier, d, email, nonce[:31]))
-	empty := mac(nil, "concord-legacy-login-v1", []byte(d.Realm), d.Subject[:], digest[:], nonce)
+	// HMAC pads its key with zeros, so this is the proof that an empty key makes.
+	empty := mac([]byte{0}, "concord-legacy-login-v1", []byte(d.Realm), d.Subject[:], digest[:], nonce)
 	require.False(t, VerifyLegacyProof(empty, nil, d, email, nonce))
 }
 
@@ -216,9 +217,15 @@ func openChallenge(t *testing.T, key *rsa.PrivateKey, challenge []byte, digest [
 func TestUpgradeRoundTrip(t *testing.T) {
 	k, err := NewKeys("server secret", testSyntheticKey)
 	require.NoError(t, err)
-	key, err := rsa.GenerateKey(rand.Reader, 2048) // #nosec G403 -- test speed; the route accepts only RSA-4096.
+	key, err := rsa.GenerateKey(rand.Reader, 4096)
 	require.NoError(t, err)
 	digest := TicketDigest([]byte("ticket"))
+	short, err := rsa.GenerateKey(rand.Reader, 2048) // #nosec G403 -- the size that Challenge must refuse.
+	require.NoError(t, err)
+	for _, bad := range []*rsa.PublicKey{nil, {}, &short.PublicKey} {
+		_, err = k.Challenge(bad, digest)
+		require.ErrorIs(t, err, ErrInvalid)
+	}
 	challenge, err := k.Challenge(&key.PublicKey, digest)
 	require.NoError(t, err)
 	secret := openChallenge(t, key, challenge, digest)
@@ -275,6 +282,13 @@ func TestNewKeys(t *testing.T) {
 		_, err = NewKeys("server secret", key)
 		require.ErrorIs(t, err, ErrInvalid)
 	}
-	_, err = NewKeys("", testSyntheticKey)
+	k, err = NewKeys("", testSyntheticKey)
 	require.ErrorIs(t, err, ErrInvalid)
+
+	// Keys that hold no key make no value at all.
+	require.Equal(t, Keys{}, k)
+	require.Panics(t, func() { k.VerifyUpgradeProof(nil, [32]byte{}, [32]byte{}) })
+	require.Panics(t, func() { k.ReplayMarker([32]byte{}) })
+	require.Panics(t, func() { k.SyntheticLegacySalt("a@example.invalid") })
+	require.Panics(t, func() { k.SyntheticDescriptor("", "a@example.invalid") })
 }
