@@ -17,11 +17,13 @@ import (
 	"time"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/accountguard"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/accountrecovery"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/auth"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/backuphash"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/credepoch"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/devicerecovery"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/email"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/loginfamily"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/middleware"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/securityevent"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/stepup"
@@ -173,24 +175,34 @@ type PermissionChangeNotifier interface {
 	NotifyPermissionsChanged(ctx context.Context, userID string)
 }
 
+// TokenPairIssuer mints the post-rotation continuation token pair after a
+// primary email change rotates credential_epoch. Implemented by *auth.Handler.
+type TokenPairIssuer interface {
+	IssueTokenPair(c *gin.Context, userID, expectedEpoch string) (accessToken, refreshToken, sessionID string, err error)
+}
+
 // Handler implements MFA API endpoints and the Verifier interface.
 type Handler struct {
-	phone              *PhoneOperations
-	db                 *sql.DB
-	redis              *redis.Client
-	log                *logger.Logger
-	keyring            *Keyring // versioned AES keys for TOTP secret encryption (#2307)
-	jwtSecret          string
-	webauthn           *WebAuthnService
-	loginCompleter     LoginCompleter
-	recoveryCompleter  RecoveryCompleter
-	emailSvc           *email.Service
-	environment        string // "development", "staging", "production"
-	securityEvents     securityevent.Emitter
-	permissions        PermissionInvalidator
-	permNotifier       PermissionChangeNotifier
-	credFence          *credepoch.Fence
-	requireMFAAtSignup bool
+	phone               *PhoneOperations
+	db                  *sql.DB
+	redis               *redis.Client
+	log                 *logger.Logger
+	keyring             *Keyring // versioned AES keys for TOTP secret encryption (#2307)
+	jwtSecret           string
+	webauthn            *WebAuthnService
+	loginCompleter      LoginCompleter
+	recoveryCompleter   RecoveryCompleter
+	emailSvc            *email.Service
+	environment         string // "development", "staging", "production"
+	securityEvents      securityevent.Emitter
+	permissions         PermissionInvalidator
+	permNotifier        PermissionChangeNotifier
+	credFence           *credepoch.Fence
+	requireMFAAtSignup  bool
+	acctRecovery        *accountrecovery.Service
+	tokenPairs          TokenPairIssuer
+	sessionDisconnector loginfamily.FamilyCloser
+	instanceType        string
 }
 
 // Ensure Handler implements Verifier at compile time.
@@ -292,6 +304,35 @@ func (h *Handler) HasPermissionChangeNotifier() bool {
 	return h.permNotifier != nil
 }
 
+// SetAccountRecovery injects the account recovery service for cooldown checks,
+// snapshot capture, secondary-MFA challenges, and post-commit notices.
+func (h *Handler) SetAccountRecovery(svc *accountrecovery.Service) {
+	h.acctRecovery = svc
+}
+
+// HasAccountRecovery reports whether SetAccountRecovery ran with a non-nil value.
+func (h *Handler) HasAccountRecovery() bool {
+	return h.acctRecovery != nil
+}
+
+// SetTokenPairIssuer injects the continuation token-pair issuer used after
+// primary email change rotates credential_epoch.
+func (h *Handler) SetTokenPairIssuer(issuer TokenPairIssuer) {
+	h.tokenPairs = issuer
+}
+
+// SetSessionDisconnector injects the transport closer used to fence
+// terminalized login families after primary email change commits.
+func (h *Handler) SetSessionDisconnector(closer loginfamily.FamilyCloser) {
+	h.sessionDisconnector = closer
+}
+
+// SetInstanceType sets the deployment instance mode ("saas" / "self-hosted")
+// used to apply auth.EffectivePasswordLoginDisabled on primary email change.
+func (h *Handler) SetInstanceType(instanceType string) {
+	h.instanceType = instanceType
+}
+
 // invalidatePermissionState bumps userID's permission generation after a
 // committed change to their inline factors (spec §6), then tells the user's own
 // clients to re-read their permissions (#3456). Call it only after the commit:
@@ -387,6 +428,92 @@ func (h *Handler) VerifyCodeTx(ctx context.Context, tx *sql.Tx, userID string, p
 		return false, errInvalidStepUpPurpose
 	}
 	return h.verifyCode(ctx, tx, userID, purpose, code)
+}
+
+// VerifyCodeWithMethodTx verifies code on tx and returns the server-observed
+// factor name ("webauthn", "totp", or "backup_code") alongside the result.
+func (h *Handler) VerifyCodeWithMethodTx(ctx context.Context, tx *sql.Tx, userID string, purpose stepup.Purpose, code string) (verified bool, method string, err error) {
+	if tx == nil {
+		return false, "", fmt.Errorf("MFA verification transaction is required")
+	}
+	if !purpose.Valid() {
+		return false, "", errInvalidStepUpPurpose
+	}
+	return h.verifyCodeMatchedMethod(ctx, tx, userID, purpose, code)
+}
+
+// CheckPhoneSecondaryMFA verifies a phone code for a secondary_mfa challenge
+// outside any database transaction.
+func (h *Handler) CheckPhoneSecondaryMFA(ctx context.Context, userID, challengeID, credEpoch, code string) (bool, error) {
+	if h.phone == nil || !h.phone.PhoneAvailable() {
+		return false, ErrPhoneMFAUnavailable
+	}
+	_, err := h.phone.CheckChallenge(ctx, PhoneChallengeCheck{
+		UserID:          userID,
+		ChallengeJTI:    challengeID,
+		CredentialEpoch: credEpoch,
+		Code:            code,
+		Purpose:         PhonePurposeSecondaryMFA,
+	})
+	if errors.Is(err, ErrPhoneMFAInvalid) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// PhoneSecondaryOffer returns the active masked phone offer and consented
+// routes for a secondary MFA challenge when phone MFA is available and the
+// user has an enabled eligible factor, or (nil, nil) otherwise.
+func (h *Handler) PhoneSecondaryOffer(ctx context.Context, userID string) (*auth.PhoneMFAOffer, error) {
+	p := h.phone
+	if !p.PhoneAvailable() {
+		return nil, nil
+	}
+	var factorID, destinationDigest string
+	var ciphertext, nonce []byte
+	var version int
+	var grants []string
+	err := p.db.QueryRowContext(ctx, `SELECT f.factor_id::text, f.destination_digest, f.phone_ciphertext,
+		f.phone_nonce, f.encryption_key_version, ARRAY(
+			SELECT DISTINCT c.route FROM phone_mfa_consent_events c
+			WHERE c.factor_id=f.factor_id AND c.user_id=f.user_id
+				AND c.action='grant' AND c.retained_until IS NULL AND c.consent_version=f.consent_version)
+		FROM user_mfa_phone_factors f JOIN users u ON u.id=f.user_id
+		WHERE f.user_id=$1 AND f.enabled AND f.consent_version=$2
+			AND EXISTS (SELECT 1 FROM phone_mfa_deployment_state s
+				JOIN phone_mfa_provider_generations g ON g.generation_id=s.generation_id
+				WHERE s.singleton AND g.generation_id=$3::uuid AND g.provider_service_sid=$4 AND g.state='active')`,
+		userID, p.phone.ConsentVersion, p.generationID, p.phone.ServiceSID).
+		Scan(&factorID, &destinationDigest, &ciphertext, &nonce, &version, pq.Array(&grants))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read secondary phone offer: %w", err)
+	}
+	var routes []string
+	for _, route := range p.phone.Routes {
+		name := string(route)
+		if slices.Contains(grants, name) && !slices.Contains(routes, name) &&
+			p.allowsPhoneOffer(ctx, userID, PhonePurposeSecondaryMFA, destinationDigest, route) {
+			routes = append(routes, name)
+		}
+	}
+	if len(routes) == 0 {
+		return nil, nil
+	}
+	phone, err := p.keyring.openPhone(userID, factorID, false, ciphertext, nonce, version)
+	if err != nil {
+		return nil, fmt.Errorf("read secondary phone mask: %w", err)
+	}
+	mask := phoneMaskE164(phone)
+	if mask == "" {
+		return nil, ErrPhoneMFAUnavailable
+	}
+	return &auth.PhoneMFAOffer{MaskedDestination: mask, Routes: routes}, nil
 }
 
 func (h *Handler) verifyCode(ctx context.Context, store codeVerificationStore, userID string, purpose stepup.Purpose, code string) (bool, error) {
@@ -4351,6 +4478,8 @@ var (
 		"Enter your password to turn off email verification. If you aren't asked for it, update Concord Voice.")
 	backupEmailStepUp = newSettingsStepUp(stepup.PurposeBackupEmailSet, "Changing your backup email",
 		"Enter your password to change your backup email. If you aren't asked for it, update Concord Voice.")
+	primaryEmailChangeStepUp = newSettingsStepUp(stepup.PurposePrimaryEmailChange, "Changing your primary email",
+		"Enter your password to change your primary email.")
 	recoveryKeyReplaceStepUp = newSettingsStepUp(stepup.PurposeRecoveryKeyReplace, "Replacing your recovery key",
 		"Enter your password to replace your recovery key.")
 	recoveryKeyRemoveStepUp = newSettingsStepUp(stepup.PurposeRecoveryKeyRemove, "Removing your recovery key",
@@ -4644,6 +4773,13 @@ func (h *Handler) SetBackupEmail(c *gin.Context) {
 	}
 	defer h.endMFASettingsTx(tx, attempt)
 	ctx := c.Request.Context()
+	if err := accountrecovery.EnforceChangeAllowedTx(ctx, tx, userID, true); err != nil {
+		if !h.handleRecoveryStateErr(c, err) {
+			h.log.Error(errMsgFailedUpdateBackupEmail, "error", err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedUpdateBackupEmail})
+		}
+		return
+	}
 	// Gated on the requested action, set or clear alike; the prior value is
 	// never read.
 	if e, stage := h.verifyMFASettingsStepUpTx(ctx, tx, userID, subj, req.mfaStepUpCredentials, backupEmailStepUp, stepUpCharge{attempt, charged}); e != nil {

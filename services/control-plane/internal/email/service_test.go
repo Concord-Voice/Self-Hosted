@@ -318,6 +318,7 @@ func TestTemplatesLoad(t *testing.T) {
 	assert.NotNil(t, recoveryTmpl)
 	assert.NotNil(t, ownershipTransferTmpl)
 	assert.NotNil(t, accountErasureConfirmationTmpl)
+	assert.NotNil(t, accountChangeRecoveryNoticeTmpl)
 }
 
 // ── Production Path Tests (mock SMTP) ───────────────────────────────────────
@@ -584,4 +585,73 @@ func TestSendRecoveryKeyProd(t *testing.T) {
 	msg := capture.last()
 	assert.Contains(t, msg, "Zm9vYmFyYmF6cXV4")
 	assert.Contains(t, msg, "Your Concord account recovery key")
+}
+
+func TestSendAccountChangeRecoveryNoticeDevModeFailsClosed(t *testing.T) {
+	svc := newDevService()
+	err := svc.SendAccountChangeRecoveryNotice(testUserEmail, "email", "https://concordvoice.chat/recovery")
+	require.ErrorIs(t, err, ErrDeliveryNotConfigured)
+}
+
+func TestSendAccountChangeRecoveryNoticeProd(t *testing.T) {
+	addr, capture := startMockSMTP(t, mockSMTPOpts{advertiseSTARTTLS: true})
+	svc := newProdService(addr)
+
+	t.Run("email change with portal URL", func(t *testing.T) {
+		portal := "https://concordvoice.chat/recovery"
+		require.NoError(t, svc.SendAccountChangeRecoveryNotice(testUserEmail, "email", portal))
+		msg := capture.last()
+		assert.Contains(t, msg, "Subject: Security alert: your Concord Voice email was changed")
+		assert.Contains(t, msg, "primary email address")
+		assert.Contains(t, msg, "24 hours")
+		assert.Contains(t, msg, "compromised")
+		assert.Contains(t, msg, "different trusted device and network")
+		assert.Contains(t, msg, `href="`+portal+`"`)
+		assert.Contains(t, msg, "concordvoice.chat")
+		assert.NotContains(t, msg, portal+"?")
+		assert.NotContains(t, msg, "token=")
+	})
+
+	t.Run("password change with portal URL", func(t *testing.T) {
+		portal := "https://concordvoice.chat/recovery"
+		require.NoError(t, svc.SendAccountChangeRecoveryNotice(testUserEmail, "password", portal))
+		msg := capture.last()
+		assert.Contains(t, msg, "Subject: Security alert: your Concord Voice password was changed")
+		assert.Contains(t, msg, "Your account password was changed")
+		assert.Contains(t, msg, "24 hours")
+		assert.Contains(t, msg, `href="`+portal+`"`)
+	})
+
+	t.Run("empty portal URL omits link and instructs to open app", func(t *testing.T) {
+		require.NoError(t, svc.SendAccountChangeRecoveryNotice(testUserEmail, "email", ""))
+		msg := capture.last()
+		assert.Contains(t, msg, "Open the Concord Voice app and start the Recovery flow")
+		assert.NotContains(t, msg, "Open Recovery Portal")
+		assert.NotContains(t, msg, `href=""`)
+	})
+}
+
+func TestSendAccountChangeRecoveryNoticeValidation(t *testing.T) {
+	addr, capture := startMockSMTP(t, mockSMTPOpts{advertiseSTARTTLS: true})
+	svc := newProdService(addr)
+
+	for _, kind := range []string{"", "username", "email\r\n", "EMAIL", "phone"} {
+		require.ErrorContains(t, svc.SendAccountChangeRecoveryNotice(testUserEmail, kind, "https://concordvoice.chat/recovery"), "invalid account change kind", kind)
+	}
+
+	for name, portal := range map[string]string{ //nolint:gosec // negative test cases for rejected URL shapes
+		"http scheme":   "http://concordvoice.chat/recovery",
+		"javascript":    "javascript:alert(1)",
+		"missing host":  "https:///recovery",
+		"with query":    "https://concordvoice.chat/recovery?token=secret",
+		"force query":   "https://concordvoice.chat/recovery?",
+		"with fragment": "https://concordvoice.chat/recovery#x",
+		"with userinfo": "https://user:pass@concordvoice.chat/recovery",
+		"crlf":          "https://concordvoice.chat/recovery\r\n",
+	} {
+		require.ErrorContains(t, svc.SendAccountChangeRecoveryNotice(testUserEmail, "email", portal), "invalid recovery portal URL", name)
+	}
+
+	require.ErrorContains(t, svc.SendAccountChangeRecoveryNotice("victim@example.com\r\nBcc: evil@example.com", "email", "https://concordvoice.chat/recovery"), "invalid to address")
+	assert.Empty(t, capture.last(), "rejected calls must not send email")
 }

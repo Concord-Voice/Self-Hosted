@@ -19,10 +19,12 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/redis/go-redis/v9"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/accountrecovery"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/auth"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/keystatus"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/loginfamily"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/middleware"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/securityevent"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/serviceinvites"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 )
@@ -55,6 +57,12 @@ type HandlerDeps struct {
 	// ServiceInvites enforces one-time admission invites on self-hosted SSO
 	// creation ceremonies (Self-Hosted#115). Nil on SaaS deployments.
 	ServiceInvites *serviceinvites.Service
+	// AccountRecovery supplies the shared recovery service for SSO re-auth
+	// endpoints (#936). Optional for backwards compatibility with existing
+	// oauth.NewHandler call sites.
+	AccountRecovery *accountrecovery.Service
+	// SecurityEvents emits closed-enum security telemetry when configured.
+	SecurityEvents securityevent.Emitter
 }
 
 // AuthAdapter is the subset of internal/auth.Handler methods this package needs.
@@ -134,6 +142,16 @@ type Handler struct {
 // NewHandler constructs a Handler from its dependencies.
 func NewHandler(deps HandlerDeps) *Handler { return &Handler{deps: deps} }
 
+// SetAccountRecovery attaches the shared account recovery service after construction.
+func (h *Handler) SetAccountRecovery(svc *accountrecovery.Service) {
+	h.deps.AccountRecovery = svc
+}
+
+// SetSecurityEvents attaches the security event emitter after construction.
+func (h *Handler) SetSecurityEvents(emitter securityevent.Emitter) {
+	h.deps.SecurityEvents = emitter
+}
+
 const (
 	// stateKeyPrefix namespaces the per-attempt OAuth state record in Redis.
 	stateKeyPrefix = "sso_state:"
@@ -202,6 +220,10 @@ type ssoStateRecord struct {
 	Intent                 string    `json:"intent,omitempty"`
 	ReservationID          string    `json:"reservation_id,omitempty"`
 	ReservationOwnerDigest []byte    `json:"reservation_owner_digest,omitempty"`
+	ReauthUserID           string    `json:"reauth_user_id,omitempty"`
+	ReauthPurpose          string    `json:"reauth_purpose,omitempty"`
+	ReauthEpoch            string    `json:"reauth_epoch,omitempty"`
+	ReauthFamilyID         string    `json:"reauth_family_id,omitempty"`
 }
 
 const clientBindingHeader = "X-Concord-SSO-Client-Binding"

@@ -329,6 +329,7 @@ services:
       SMTP_USERNAME: ${SMTP_USERNAME:-resend}
       SMTP_PASSWORD: ${RESEND_API_KEY:-${SMTP_PASSWORD:-}}
       SMTP_FROM: ${SMTP_FROM:-noreply@concordvoice.chat}
+      RECOVERY_PORTAL_URL: "${RECOVERY_PORTAL_URL:-}"
       WEBAUTHN_RP_ID: ${WEBAUTHN_RP_ID:-localhost}
       WEBAUTHN_RP_ORIGINS: ${WEBAUTHN_RP_ORIGINS:-http://localhost:3001}
       # Object storage (#1611): control-plane client config uses STORAGE_*;

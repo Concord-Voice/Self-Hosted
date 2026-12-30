@@ -47,6 +47,9 @@ const (
 	PhonePurposeLogin PhoneOperationPurpose = "login"
 	// PhonePurposeRecovery is available only after a verified recovery email.
 	PhonePurposeRecovery PhoneOperationPurpose = "recovery_challenge"
+	// PhonePurposeSecondaryMFA covers risky-device secondary MFA challenges for
+	// primary email and password changes.
+	PhonePurposeSecondaryMFA PhoneOperationPurpose = "secondary_mfa"
 )
 
 // PhoneOperations owns account-bound reservations and their Verify requests.

@@ -218,6 +218,10 @@ func TestInlinePurpose_EveryOtherConsumerPurpose(t *testing.T) {
 		verify  entry
 	}{
 		{stepup.PurposePasswordChange, "VerifyCodeTx (users.ChangePassword via verifyStepUpWithLockedUser)", poolTx},
+		{stepup.PurposePasswordChangeSecondary, "VerifyCodeWithMethodTx (users.ChangePassword secondary MFA)", poolTx},
+		{stepup.PurposePasswordForgotSupplemental, "VerifyCodeWithMethodTx (users.ChangePassword forgot_password supplemental MFA)", poolTx},
+		{stepup.PurposePrimaryEmailChange, "stepup.VerifyMFAFactorTx (mfa.ChangePrimaryEmailBegin primary MFA)", factorTx},
+		{stepup.PurposePrimaryEmailChangeSecondary, "VerifyCodeWithMethodTx (mfa.ChangePrimaryEmailBegin secondary MFA)", poolTx},
 		{stepup.PurposeE2EEKeyReset, "VerifyCodeTx (users.ReplaceMyKeys via verifyStepUpWithLockedUser)", poolTx},
 		{stepup.PurposePurgeFenceDisable, "stepup.VerifyMFAFactorTx (users.gatePurgeFenceDisable)", factorTx},
 		{stepup.PurposeSessionRevoke, "VerifyCode (sessions.authenticateForRevoke)", pool},
@@ -286,7 +290,7 @@ func TestInlinePurpose_EveryOtherConsumerPurpose(t *testing.T) {
 // route passing another route's purpose: that is pinned at the handler, as in
 // internal/users/key_reset_inline_purpose_test.go.
 func TestInlinePurpose_TablesCoverTheClosedSet(t *testing.T) {
-	require.Len(t, stepup.Purposes(), 17+48)
+	require.Len(t, stepup.Purposes(), 17+52)
 }
 
 // TestInlinePurpose_ProductionVerifierCallerCensus makes a new verifier caller
@@ -356,8 +360,11 @@ func TestInlinePurpose_ProductionVerifierCallerCensus(t *testing.T) {
 		"stepup/stepup.go:VerifyMFAFactorTx:VerifyCodeTx":                             {seam: "the in-transaction factor seam; each VerifyMFAFactorTx caller is censused"},
 		"users/delete_account.go:verifyErasureStepUpTx:VerifyMFAFactorTx":             {owners: []string{"EraseAccount"}, ownerDir: "privacy"},
 		"users/handlers.go:gatePurgeFenceDisable:VerifyMFAFactorTx":                   {owners: []string{"UpdatePrivacySettings"}},
-		"users/handlers.go:verifyMFAWithLockedUser:VerifyCodeTx":                      {owners: []string{"ChangePassword", "ReplaceMyKeys"}},
-		"users/handlers.go:verifySSOStepUpLockedTx:VerifyMFAFactorTx":                 {owners: []string{"PatchSecurity", "DeleteSSOIdentity"}},
+		"users/handlers.go:verifyMFAWithLockedUser:VerifyCodeTx":                                   {owners: []string{"ReplaceMyKeys"}},
+		"users/handlers.go:verifySSOStepUpLockedTx:VerifyMFAFactorTx":                              {owners: []string{"PatchSecurity", "DeleteSSOIdentity"}},
+		"users/password_change_hardened.go:handleRiskyDeviceSecondaryMFATx:VerifyCodeTx":           {owners: []string{"ChangePassword"}},
+		"users/password_change_hardened.go:verifyPrimaryMFACodeWithMethodTx:VerifyCodeTx":          {owners: []string{"ChangePassword"}},
+		"users/password_change_hardened.go:verifySupplementalMFATx:VerifyCodeTx":                 {owners: []string{"ChangePassword"}},
 	}
 
 	gotSites := make([]string, 0, len(sites))

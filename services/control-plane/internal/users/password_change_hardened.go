@@ -1,0 +1,1528 @@
+package users
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"database/sql"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"math/big"
+	"net/http"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/accountrecovery"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/auth"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/keystatus"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/loginfamily"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/presencehistory"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/securityevent"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/stepup"
+	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
+	"github.com/lib/pq"
+)
+
+// SecondaryMFAChecker is the secondary-factor surface this package needs
+// without importing internal/mfa. *mfa.Handler satisfies this interface.
+type SecondaryMFAChecker interface {
+	VerifyCodeWithMethodTx(ctx context.Context, tx *sql.Tx, userID string, purpose stepup.Purpose, code string) (verified bool, method string, err error)
+	CheckPhoneSecondaryMFA(ctx context.Context, userID, challengeID, credEpoch, code string) (bool, error)
+	PhoneSecondaryOffer(ctx context.Context, userID string) (*auth.PhoneMFAOffer, error)
+}
+
+// VerificationMailer sends 6-digit verification codes by email.
+// Satisfied by *email.Service.
+type VerificationMailer interface {
+	SendVerificationCode(to, code string) error
+}
+
+// SetAccountRecovery wires the account recovery state machine and notice sender.
+func (h *Handler) SetAccountRecovery(svc *accountrecovery.Service) {
+	h.accountRecovery = svc
+}
+
+// HasAccountRecovery reports whether account recovery enforcement is wired.
+func (h *Handler) HasAccountRecovery() bool {
+	return h.accountRecovery != nil
+}
+
+// SetSecondaryMFAChecker wires secondary MFA verification without importing internal/mfa.
+func (h *Handler) SetSecondaryMFAChecker(c SecondaryMFAChecker) {
+	h.secondaryMFA = c
+}
+
+// SetEmailService wires verification-code email delivery.
+func (h *Handler) SetEmailService(svc VerificationMailer) {
+	h.emailService = svc
+}
+
+// SetSecurityEvents wires the structured security event emitter.
+func (h *Handler) SetSecurityEvents(e securityevent.Emitter) {
+	h.securityEvents = e
+}
+
+func (h *Handler) emitSecurityEvent(ctx context.Context, ev securityevent.Event) {
+	if h.securityEvents != nil {
+		h.securityEvents.Emit(ctx, ev)
+		return
+	}
+	if h.accountRecovery != nil && h.accountRecovery.Events() != nil {
+		h.accountRecovery.Events().Emit(ctx, ev)
+	}
+}
+
+// SupplementalMFACredential carries the out-of-band proof required for
+// in-session forgot-password flows (forgot_password: true).
+type SupplementalMFACredential struct {
+	Method         string `json:"method"`
+	Code           string `json:"code"`
+	ChallengeID    string `json:"challenge_id"`
+	SSOReauthToken string `json:"sso_reauth_token"`
+}
+
+// SecondaryMFACredential carries the secondary factor required on risky devices.
+type SecondaryMFACredential struct {
+	Method string `json:"method"`
+	Code   string `json:"code"`
+}
+
+const (
+	forgotPasswordEmailMaxPerWindow = 5
+	forgotPasswordEmailWindow       = 15 * time.Minute
+	forgotPasswordEmailTTL          = 10 * time.Minute
+
+	errCodePostRecoveryCooldown     = "post_recovery_cooldown"
+	errCodeAccountRecoveryInProg    = "account_recovery_in_progress"
+	errCodeSecondaryMFARequired     = "secondary_mfa_required"
+	errMsgPasswordChangeUnavailable = "Password change is temporarily unavailable"
+)
+
+type recoveryStateError struct {
+	cause error
+}
+
+func (e *recoveryStateError) Error() string { return e.cause.Error() }
+func (e *recoveryStateError) Unwrap() error { return e.cause }
+
+func (h *Handler) respondRecoveryStateError(c *gin.Context, err error, route securityevent.RouteTemplate) bool {
+	var cooldownErr *accountrecovery.PostRecoveryCooldownError
+	if errors.As(err, &cooldownErr) {
+		h.emitSecurityEvent(c.Request.Context(), securityevent.Event{
+			EventType:     securityevent.EventSecurityControl,
+			Outcome:       securityevent.OutcomeDenied,
+			Severity:      securityevent.SeverityMedium,
+			ReasonCode:    securityevent.ReasonPostRecoveryCooldownEnforced,
+			AuthMethod:    securityevent.AuthPassword,
+			RouteTemplate: route,
+		})
+		c.JSON(http.StatusForbidden, gin.H{
+			"code":           errCodePostRecoveryCooldown,
+			"error":          "Account changes are temporarily blocked following a recent account recovery.",
+			"cooldown_until": cooldownErr.Until.UTC().Format(time.RFC3339),
+		})
+		return true
+	}
+	if errors.Is(err, accountrecovery.ErrRecoveryInProgress) {
+		c.JSON(http.StatusConflict, gin.H{
+			"code":  errCodeAccountRecoveryInProg,
+			"error": "Account recovery is currently in progress. Please finish recovery before making changes.",
+		})
+		return true
+	}
+	return false
+}
+
+// validateChangePasswordRequest validates mode-specific fields across all three
+// POST /api/v1/users/me/password modes.
+func validateChangePasswordRequest(req *ChangePasswordRequest) (int, string) {
+	if !req.ForgotPassword {
+		if req.CurrentPassword == "" {
+			return http.StatusBadRequest, "Current password, new password, and re-wrapped keys are required"
+		}
+		if req.E2EEReset {
+			return http.StatusBadRequest, "e2ee_reset is only allowed when forgot_password is true"
+		}
+	} else {
+		if req.CurrentPassword != "" {
+			return http.StatusBadRequest, "current_password must not be provided when forgot_password is true"
+		}
+		if req.E2EEReset {
+			if !req.AcknowledgeDataLoss {
+				return http.StatusBadRequest, "acknowledge_data_loss must be true when e2ee_reset is true"
+			}
+			if strings.TrimSpace(req.PublicKey) == "" {
+				return http.StatusBadRequest, "public_key is required when e2ee_reset is true"
+			}
+		}
+		if req.SupplementalMFA == nil {
+			return http.StatusBadRequest, "supplemental_mfa is required when forgot_password is true"
+		}
+		if status, msg := validateSupplementalMFACredential(req.SupplementalMFA); status != 0 {
+			return status, msg
+		}
+	}
+
+	if req.SecondaryMFA != nil {
+		method := normalizeFactorMethod(req.SecondaryMFA.Method)
+		switch method {
+		case "totp", "webauthn", "backup_email", "phone":
+		default:
+			return http.StatusBadRequest, "Invalid secondary_mfa.method"
+		}
+		if strings.TrimSpace(req.SecondaryMFA.Code) == "" {
+			return http.StatusBadRequest, "secondary_mfa.code is required"
+		}
+		if strings.TrimSpace(req.SecondaryChallengeID) == "" {
+			return http.StatusBadRequest, "secondary_challenge_id is required with secondary_mfa"
+		}
+	}
+
+	return 0, ""
+}
+
+func validateSupplementalMFACredential(s *SupplementalMFACredential) (int, string) {
+	method := normalizeFactorMethod(s.Method)
+	switch method {
+	case "sso_reauth":
+		if strings.TrimSpace(s.SSOReauthToken) == "" {
+			return http.StatusBadRequest, "supplemental_mfa.sso_reauth_token is required for sso_reauth"
+		}
+	case "email_code":
+		if strings.TrimSpace(s.ChallengeID) == "" || strings.TrimSpace(s.Code) == "" {
+			return http.StatusBadRequest, "supplemental_mfa.challenge_id and code are required for email_code"
+		}
+	case "totp", "webauthn", "phone":
+		if strings.TrimSpace(s.Code) == "" {
+			return http.StatusBadRequest, "supplemental_mfa.code is required"
+		}
+	default:
+		return http.StatusBadRequest, "Invalid supplemental_mfa.method"
+	}
+	return 0, ""
+}
+
+func normalizeFactorMethod(raw string) string {
+	return strings.ToLower(strings.TrimSpace(raw))
+}
+
+// canonicalFactorFamily collapses backup_code into the totp family so a user
+// cannot satisfy two distinct steps with the same authenticator enrollment.
+func canonicalFactorFamily(raw string) string {
+	m := normalizeFactorMethod(raw)
+	if m == "backup_code" {
+		return "totp"
+	}
+	return m
+}
+
+func maskEmailAddress(email string) string {
+	trimmed := strings.TrimSpace(email)
+	at := strings.IndexByte(trimmed, '@')
+	if at <= 0 || at >= len(trimmed)-1 {
+		return "***"
+	}
+	local := trimmed[:at]
+	domain := trimmed[at+1:]
+	if len(local) == 1 {
+		return "***@" + domain
+	}
+	return local[:1] + "***@" + domain
+}
+
+func generateSixDigitCode() (string, error) {
+	n, err := rand.Int(rand.Reader, big.NewInt(1_000_000))
+	if err != nil {
+		return "", fmt.Errorf("generate verification code: %w", err)
+	}
+	return fmt.Sprintf("%06d", n.Int64()), nil
+}
+
+func forgotPasswordEmailBudgetKey(userID string) string {
+	return "account_recovery:pwd_forgot_email:" + userID
+}
+
+// chargeForgotPasswordEmailBudget enforces a fail-closed per-user cap of 5
+// forgot-password email OTP sends per 15-minute window.
+func (h *Handler) chargeForgotPasswordEmailBudget(ctx context.Context, userID string) (int, string) {
+	if h.redis == nil {
+		return http.StatusServiceUnavailable, errMsgPasswordChangeUnavailable
+	}
+	key := forgotPasswordEmailBudgetKey(userID)
+	count, err := h.redis.Incr(ctx, key).Result()
+	if err != nil {
+		h.log.Error("Forgot-password email budget check failed", "error_class", "redis_unavailable")
+		return http.StatusServiceUnavailable, errMsgPasswordChangeUnavailable
+	}
+	if count == 1 {
+		if expErr := h.redis.Expire(ctx, key, forgotPasswordEmailWindow).Err(); expErr != nil {
+			h.log.Error("Forgot-password email budget TTL set failed", "error_class", "redis_unavailable")
+			_ = h.redis.Del(ctx, key).Err()
+			return http.StatusServiceUnavailable, errMsgPasswordChangeUnavailable
+		}
+	}
+	if count > forgotPasswordEmailMaxPerWindow {
+		_ = h.redis.Decr(ctx, key).Err()
+		return http.StatusTooManyRequests, "Too many verification codes requested. Please try again later."
+	}
+	return 0, ""
+}
+
+func (h *Handler) refundForgotPasswordEmailBudget(ctx context.Context, userID string) {
+	if h.redis == nil {
+		return
+	}
+	refundCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer cancel()
+	_ = h.redis.Decr(refundCtx, forgotPasswordEmailBudgetKey(userID)).Err()
+}
+
+func (h *Handler) resolveLoginFamilyID(ctx context.Context, c *gin.Context, userID uuid.UUID) string {
+	if fid := strings.TrimSpace(c.GetString("login_family_id")); fid != "" {
+		return fid
+	}
+	var sessionID string
+	if identity, ok := loginfamily.AccessIdentityFromContext(ctx); ok {
+		sessionID = identity.SID.String()
+	} else {
+		sessionID = strings.TrimSpace(c.GetString("session_id"))
+	}
+	if sessionID != "" && h.db != nil {
+		var familyID sql.NullString
+		err := h.db.QueryRowContext(ctx,
+			`SELECT family_id FROM refresh_tokens WHERE id = $1 AND user_id = $2`,
+			sessionID, userID,
+		).Scan(&familyID)
+		if err == nil && strings.TrimSpace(familyID.String) != "" {
+			return strings.TrimSpace(familyID.String)
+		}
+	}
+	return sessionID
+}
+
+// SendForgotPasswordEmailCode sends a 6-digit OTP to the authenticated user's
+// current primary email for the inline forgot-password flow.
+// POST /api/v1/users/me/password/forgot/send-code
+func (h *Handler) SendForgotPasswordEmailCode(c *gin.Context) {
+	userID, exists := c.Get("user_id")
+	if !exists {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": errMsgUnauthorized})
+		return
+	}
+	parsedUID, err := uuid.Parse(fmt.Sprint(userID))
+	if err != nil {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": errMsgUnauthorized})
+		return
+	}
+	ctx := c.Request.Context()
+
+	if status, msg := h.chargeForgotPasswordEmailBudget(ctx, parsedUID.String()); status != 0 {
+		c.JSON(status, gin.H{"error": msg})
+		return
+	}
+
+	code, err := generateSixDigitCode()
+	if err != nil {
+		h.refundForgotPasswordEmailBudget(ctx, parsedUID.String())
+		h.log.Error("Failed to generate forgot-password email code", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgPasswordChangeUnavailable})
+		return
+	}
+	codeHash := sha256.Sum256([]byte(code))
+	familyID := h.resolveLoginFamilyID(ctx, c, parsedUID)
+
+	tx, err := h.db.BeginTx(ctx, nil)
+	if err != nil {
+		h.refundForgotPasswordEmailBudget(ctx, parsedUID.String())
+		h.log.Error("Failed to begin forgot-password email challenge tx", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgPasswordChangeUnavailable})
+		return
+	}
+	defer func() {
+		if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) {
+			h.log.Error("Failed to rollback forgot-password email challenge tx", "error", rbErr)
+		}
+	}()
+
+	if _, err := lockCredentialUserTx(ctx, tx, parsedUID); err != nil {
+		h.refundForgotPasswordEmailBudget(ctx, parsedUID.String())
+		h.respondChangePasswordError(c, err)
+		return
+	}
+	if err := accountrecovery.EnforceChangeAllowedTx(ctx, tx, parsedUID.String(), true); err != nil {
+		h.refundForgotPasswordEmailBudget(ctx, parsedUID.String())
+		if h.respondRecoveryStateError(c, err, securityevent.RouteUserPasswordChange) {
+			return
+		}
+		h.log.Error("Failed to check account recovery state", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgPasswordChangeUnavailable})
+		return
+	}
+
+	var primaryEmail, epoch string
+	err = tx.QueryRowContext(ctx,
+		`SELECT email, COALESCE(credential_epoch, '') FROM users WHERE id = $1`,
+		parsedUID,
+	).Scan(&primaryEmail, &epoch)
+	if err != nil {
+		h.refundForgotPasswordEmailBudget(ctx, parsedUID.String())
+		h.log.Error("Failed to read primary email for forgot-password code", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgPasswordChangeUnavailable})
+		return
+	}
+	if strings.TrimSpace(primaryEmail) == "" {
+		h.refundForgotPasswordEmailBudget(ctx, parsedUID.String())
+		c.JSON(http.StatusBadRequest, gin.H{"error": "No primary email address is configured on this account"})
+		return
+	}
+
+	ch, err := accountrecovery.CreateChallengeTx(ctx, tx, accountrecovery.CreateChallengeInput{
+		UserID:          parsedUID.String(),
+		ActionKind:      accountrecovery.ActionPasswordForgotEmail,
+		CredentialEpoch: epoch,
+		LoginFamilyID:   familyID,
+		CodeHash:        codeHash[:],
+		DeliveryChannel: "primary_email",
+		SendCount:       1,
+		TTL:             forgotPasswordEmailTTL,
+	})
+	if err != nil {
+		h.refundForgotPasswordEmailBudget(ctx, parsedUID.String())
+		h.log.Error("Failed to create forgot-password email challenge", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgPasswordChangeUnavailable})
+		return
+	}
+	if err := tx.Commit(); err != nil {
+		h.refundForgotPasswordEmailBudget(ctx, parsedUID.String())
+		h.log.Error("Failed to commit forgot-password email challenge", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgPasswordChangeUnavailable})
+		return
+	}
+
+	// Deliver SMTP outside the SQL transaction.
+	if h.emailService == nil {
+		h.refundForgotPasswordEmailBudget(ctx, parsedUID.String())
+		h.log.Error("Email service not configured for forgot-password code")
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": errMsgPasswordChangeUnavailable})
+		return
+	}
+	if err := h.emailService.SendVerificationCode(primaryEmail, code); err != nil {
+		h.refundForgotPasswordEmailBudget(ctx, parsedUID.String())
+		h.log.Warn("Forgot-password email code delivery failed", "error_class", "smtp_send_failed")
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "Failed to send verification code email"})
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"challenge_id": ch.ID,
+		"masked_email": maskEmailAddress(primaryEmail),
+		"expires_at":   ch.ExpiresAt.UTC().Format(time.RFC3339),
+	})
+}
+
+type maskedBackupEmailOffer struct {
+	ID          string `json:"id"`
+	MaskedEmail string `json:"masked_email"`
+}
+
+func (h *Handler) loadEnrolledFactorsTx(ctx context.Context, tx *sql.Tx, userID string) (accountrecovery.EnrolledFactors, []maskedBackupEmailOffer, error) {
+	var factors accountrecovery.EnrolledFactors
+	if err := tx.QueryRowContext(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM user_mfa_totp WHERE user_id = $1 AND enabled AND confirmed
+		), EXISTS (
+			SELECT 1 FROM user_mfa_webauthn WHERE user_id = $1
+		)
+	`, userID).Scan(&factors.TOTPConfirmed, &factors.WebAuthn); err != nil {
+		return factors, nil, fmt.Errorf("load primary mfa factors: %w", err)
+	}
+
+	rows, err := tx.QueryContext(ctx, `
+		SELECT id::text, email
+		FROM user_backup_emails
+		WHERE user_id = $1
+		  AND verified_at IS NOT NULL
+		  AND maturity_contested_at IS NULL
+		  AND matures_at <= NOW()
+		ORDER BY created_at ASC
+	`, userID)
+	if err != nil {
+		return factors, nil, fmt.Errorf("load backup emails: %w", err)
+	}
+	defer rows.Close() //nolint:errcheck
+
+	var offers []maskedBackupEmailOffer
+	for rows.Next() {
+		var id, addr string
+		if err := rows.Scan(&id, &addr); err != nil {
+			return factors, nil, fmt.Errorf("scan backup email: %w", err)
+		}
+		offers = append(offers, maskedBackupEmailOffer{ID: id, MaskedEmail: maskEmailAddress(addr)})
+	}
+	if err := rows.Err(); err != nil {
+		return factors, nil, fmt.Errorf("iterate backup emails: %w", err)
+	}
+	if h.emailService != nil && len(offers) > 0 {
+		factors.BackupEmail = true
+	}
+
+	if h.secondaryMFA != nil {
+		var hasPhone bool
+		if err := tx.QueryRowContext(ctx,
+			`SELECT EXISTS (SELECT 1 FROM user_mfa_phone_factors WHERE user_id = $1 AND enabled)`,
+			userID,
+		).Scan(&hasPhone); err != nil {
+			return factors, nil, fmt.Errorf("load phone mfa factors: %w", err)
+		}
+		factors.Phone = hasPhone
+	}
+	return factors, offers, nil
+}
+
+// enrichSecondaryMFAPhoneOffer populates phone_mfa on a secondary_mfa_required
+// response strictly after the SQL transaction has committed so PhoneSecondaryOffer
+// never runs inside a transaction.
+func (h *Handler) enrichSecondaryMFAPhoneOffer(ctx context.Context, userID string, body gin.H) {
+	if h.secondaryMFA == nil || body == nil {
+		return
+	}
+	methods, ok := body["secondary_methods"].([]string)
+	if !ok || !slices.Contains(methods, "phone") {
+		return
+	}
+	phoneOffer, err := h.secondaryMFA.PhoneSecondaryOffer(ctx, userID)
+	if err != nil {
+		h.log.Warn("Failed to load phone secondary MFA offer", "error", err)
+		return
+	}
+	body["phone_mfa"] = phoneOffer
+}
+
+// verifyStepUpWithMethodLockedUser mirrors verifyStepUpWithLockedUser while
+// also returning the actual verified primary MFA method reported by
+// SecondaryMFAChecker.VerifyCodeWithMethodTx.
+func (h *Handler) verifyStepUpWithMethodLockedUser(
+	ctx context.Context,
+	tx *sql.Tx,
+	userID uuid.UUID,
+	purpose stepup.Purpose,
+	currentPassword, mfaCode string,
+	mfaCharged bool,
+) (bool, string, error) {
+	var passwordHash string
+	err := tx.QueryRowContext(ctx,
+		`SELECT password_hash FROM users WHERE id = $1 FOR NO KEY UPDATE`,
+		userID,
+	).Scan(&passwordHash)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, "", &stepUpReauthenticationError{
+			status: http.StatusNotFound,
+			body:   gin.H{"error": errMsgUserNotFound},
+		}
+	}
+	if err != nil {
+		return false, "", fmt.Errorf("lock user for reauthentication: %w", err)
+	}
+
+	match, err := auth.VerifyPassword(currentPassword, passwordHash)
+	if err != nil {
+		return false, "", fmt.Errorf("verify locked password: %w", err)
+	}
+	if !match {
+		return false, "", &stepUpReauthenticationError{
+			status: http.StatusUnauthorized,
+			body:   gin.H{"error": errMsgCurrentPasswordIncorrect},
+		}
+	}
+
+	mfaVerified, method, status, body, cause := h.verifyPrimaryMFACodeWithMethodTx(
+		ctx, tx, userID.String(), purpose, mfaCode, mfaCharged,
+	)
+	if status != 0 {
+		return false, "", &stepUpReauthenticationError{status: status, body: body, cause: cause}
+	}
+	return mfaVerified, method, nil
+}
+
+func (h *Handler) assessPasswordChangeRisk(c *gin.Context, userID uuid.UUID) (accountrecovery.DeviceRiskResult, error) {
+	if h.accountRecovery == nil {
+		return accountrecovery.DeviceRiskResult{Risky: false}, nil
+	}
+	sig := accountrecovery.DeviceSignal{
+		UserID:        userID.String(),
+		LoginFamilyID: h.resolveLoginFamilyID(c.Request.Context(), c, userID),
+		MachineID:     strings.TrimSpace(c.GetHeader("X-Machine-ID")),
+		IPAddress:     c.ClientIP(),
+		UserAgent:     c.Request.UserAgent(),
+	}
+	if identity, ok := loginfamily.AccessIdentityFromContext(c.Request.Context()); ok {
+		sig.RefreshTokenID = identity.SID.String()
+	} else {
+		sig.RefreshTokenID = strings.TrimSpace(c.GetString("session_id"))
+	}
+	return accountrecovery.AssessDeviceRisk(c.Request.Context(), h.db, sig)
+}
+
+func (h *Handler) chargeAnyMFACode(c *gin.Context, userID string, codes ...string) (stepup.Charged, bool) {
+	for _, code := range codes {
+		if strings.TrimSpace(code) != "" {
+			return h.chargeDangerousMFA(c, userID, code)
+		}
+	}
+	return stepup.Charged{}, true
+}
+
+func (h *Handler) verifyPrimaryMFACodeWithMethodTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	userID string,
+	purpose stepup.Purpose,
+	mfaCode string,
+	mfaCharged bool,
+) (bool, string, int, gin.H, error) {
+	var enabled bool
+	var methods []string
+	if err := tx.QueryRowContext(ctx,
+		`SELECT mfa_enabled, mfa_methods FROM users WHERE id = $1`,
+		userID,
+	).Scan(&enabled, pq.Array(&methods)); err != nil {
+		h.log.Error("MFA state query failed during reauthentication", "error", err)
+		return false, "", http.StatusInternalServerError, gin.H{"error": errMsgMFAVerificationFailed}, nil
+	}
+	if !enabled {
+		return false, "", 0, nil, nil
+	}
+	if mfaCode == "" {
+		return false, "", http.StatusForbidden, gin.H{
+			"error":   "mfa_required",
+			"message": mfaRequiredMessage(purpose),
+			"methods": methods,
+		}, nil
+	}
+	if !mfaCharged {
+		if status, body := h.refuseUnchargedInlineFactorTx(ctx, tx, userID); status != 0 {
+			return false, "", status, body, nil
+		}
+	}
+	if h.secondaryMFA != nil {
+		valid, method, err := h.secondaryMFA.VerifyCodeWithMethodTx(ctx, tx, userID, purpose, mfaCode)
+		if err != nil {
+			if stepup.IsBusy(err) {
+				busy := stepup.BusyError(err)
+				return false, "", busy.Status, busy.Body, err
+			}
+			h.log.Error("MFA verification error during reauthentication", "error", err)
+			return false, "", http.StatusInternalServerError, gin.H{"error": errMsgMFAVerificationFailed}, nil
+		}
+		if !valid {
+			return false, "", http.StatusForbidden, gin.H{"error": "Invalid MFA code"}, nil
+		}
+		return true, method, 0, nil, nil
+	}
+	if h.mfaVerifier == nil {
+		h.log.Error("MFA verifier is not configured for MFA-enabled user")
+		return false, "", http.StatusInternalServerError, gin.H{"error": errMsgMFAVerificationFailed}, nil
+	}
+	valid, err := h.mfaVerifier.VerifyCodeTx(ctx, tx, userID, purpose, mfaCode)
+	if err != nil {
+		if stepup.IsBusy(err) {
+			busy := stepup.BusyError(err)
+			return false, "", busy.Status, busy.Body, err
+		}
+		h.log.Error("MFA verification error during reauthentication", "error", err)
+		return false, "", http.StatusInternalServerError, gin.H{"error": errMsgMFAVerificationFailed}, nil
+	}
+	if !valid {
+		return false, "", http.StatusForbidden, gin.H{"error": "Invalid MFA code"}, nil
+	}
+	return true, "", 0, nil, nil
+}
+
+func (h *Handler) verifySupplementalMFATx(
+	ctx context.Context,
+	tx *sql.Tx,
+	userID uuid.UUID,
+	epoch, familyID string,
+	primaryMethod string,
+	supp *SupplementalMFACredential,
+	phoneVerified bool,
+) (string, int, gin.H, error) {
+	if supp == nil {
+		return "", http.StatusBadRequest, gin.H{"error": "supplemental_mfa is required"}, nil
+	}
+	method := normalizeFactorMethod(supp.Method)
+	primaryFam := canonicalFactorFamily(primaryMethod)
+
+	switch method {
+	case "totp", "webauthn":
+		if primaryFam != "" && canonicalFactorFamily(method) == primaryFam {
+			return "", http.StatusForbidden, gin.H{
+				"error": "Supplemental MFA must use a different factor family than primary MFA",
+			}, nil
+		}
+		if h.secondaryMFA != nil {
+			valid, usedMethod, err := h.secondaryMFA.VerifyCodeWithMethodTx(
+				ctx, tx, userID.String(), stepup.PurposePasswordForgotSupplemental, supp.Code,
+			)
+			if err != nil {
+				if stepup.IsBusy(err) {
+					busy := stepup.BusyError(err)
+					return "", busy.Status, busy.Body, err
+				}
+				h.log.Error("Supplemental MFA verification failed", "error", err)
+				return "", http.StatusInternalServerError, gin.H{"error": errMsgMFAVerificationFailed}, nil
+			}
+			if !valid {
+				return "", http.StatusForbidden, gin.H{"error": "Invalid supplemental MFA code"}, nil
+			}
+			if primaryFam != "" && canonicalFactorFamily(usedMethod) == primaryFam {
+				return "", http.StatusForbidden, gin.H{
+					"error": "Supplemental MFA must use a different factor family than primary MFA",
+				}, nil
+			}
+			return usedMethod, 0, nil, nil
+		}
+		if h.mfaVerifier == nil {
+			return "", http.StatusInternalServerError, gin.H{"error": errMsgMFAVerificationFailed}, nil
+		}
+		valid, err := h.mfaVerifier.VerifyCodeTx(
+			ctx, tx, userID.String(), stepup.PurposePasswordForgotSupplemental, supp.Code,
+		)
+		if err != nil {
+			if stepup.IsBusy(err) {
+				busy := stepup.BusyError(err)
+				return "", busy.Status, busy.Body, err
+			}
+			return "", http.StatusInternalServerError, gin.H{"error": errMsgMFAVerificationFailed}, nil
+		}
+		if !valid {
+			return "", http.StatusForbidden, gin.H{"error": "Invalid supplemental MFA code"}, nil
+		}
+		return method, 0, nil, nil
+
+	case "phone":
+		if !phoneVerified {
+			return "", http.StatusForbidden, gin.H{"error": "Invalid phone verification code"}, nil
+		}
+		if err := accountrecovery.ConsumeChallengeTx(
+			ctx, tx, supp.ChallengeID, userID.String(), accountrecovery.ActionPasswordForgotSecondary,
+		); err != nil {
+			switch {
+			case errors.Is(err, accountrecovery.ErrChallengeNotFound),
+				errors.Is(err, accountrecovery.ErrChallengeExpired),
+				errors.Is(err, accountrecovery.ErrChallengeConsumed),
+				errors.Is(err, accountrecovery.ErrInvalidInput):
+				return "", http.StatusForbidden, gin.H{"error": "Invalid or expired phone challenge"}, err
+			default:
+				h.log.Error("Phone supplemental challenge consume failed", "error", err)
+				return "", http.StatusInternalServerError, gin.H{"error": errMsgMFAVerificationFailed}, err
+			}
+		}
+		return "phone", 0, nil, nil
+
+	case "email_code":
+		if _, err := uuid.Parse(supp.ChallengeID); err != nil {
+			return "", http.StatusForbidden, gin.H{"error": "Invalid or expired verification code"}, err
+		}
+		ch, err := accountrecovery.LoadChallengeForUpdateTx(
+			ctx, tx, supp.ChallengeID, userID.String(), accountrecovery.ActionPasswordForgotEmail,
+		)
+		if err != nil {
+			if errors.Is(err, accountrecovery.ErrChallengeNotFound) || errors.Is(err, accountrecovery.ErrInvalidInput) {
+				return "", http.StatusForbidden, gin.H{"error": "Invalid or expired verification code"}, err
+			}
+			h.log.Error("Email supplemental challenge load failed", "error", err)
+			return "", http.StatusInternalServerError, gin.H{"error": errMsgMFAVerificationFailed}, err
+		}
+		if ch.ConsumedAt.Valid || ch.Expired ||
+			subtle.ConstantTimeCompare([]byte(ch.CredentialEpoch), []byte(epoch)) != 1 ||
+			subtle.ConstantTimeCompare([]byte(ch.LoginFamilyID), []byte(familyID)) != 1 {
+			return "", http.StatusForbidden, gin.H{"error": "Invalid or expired verification code"}, nil
+		}
+		sum := sha256.Sum256([]byte(strings.TrimSpace(supp.Code)))
+		if err := accountrecovery.VerifyAndConsumeChallengeTx(
+			ctx, tx, supp.ChallengeID, userID.String(), accountrecovery.ActionPasswordForgotEmail, sum[:],
+		); err != nil {
+			switch {
+			case errors.Is(err, accountrecovery.ErrChallengeNotFound),
+				errors.Is(err, accountrecovery.ErrChallengeExpired),
+				errors.Is(err, accountrecovery.ErrChallengeConsumed),
+				errors.Is(err, accountrecovery.ErrChallengeExhausted),
+				errors.Is(err, accountrecovery.ErrChallengeInvalidCode):
+				return "", http.StatusForbidden, gin.H{"error": "Invalid or expired verification code"}, err
+			default:
+				h.log.Error("Email supplemental challenge verification failed", "error", err)
+				return "", http.StatusInternalServerError, gin.H{"error": errMsgMFAVerificationFailed}, err
+			}
+		}
+		return "email_code", 0, nil, nil
+
+	case "sso_reauth":
+		provider, ok, err := accountrecovery.SpendSSOReauthProofTx(ctx, tx, accountrecovery.SpendSSOReauthInput{
+			Token:           supp.SSOReauthToken,
+			UserID:          userID.String(),
+			Purpose:         accountrecovery.SSOReauthPurposePasswordChange,
+			CredentialEpoch: epoch,
+			LoginFamilyID:   familyID,
+		})
+		if err != nil {
+			h.log.Error("SSO reauth proof check failed", "error", err)
+			return "", http.StatusInternalServerError, gin.H{"error": errMsgMFAVerificationFailed}, nil
+		}
+		if !ok {
+			return "", http.StatusForbidden, gin.H{"error": "Invalid or expired SSO re-authentication proof"}, nil
+		}
+		return "sso_reauth:" + provider, 0, nil, nil
+
+	default:
+		return "", http.StatusBadRequest, gin.H{"error": "Invalid supplemental_mfa.method"}, nil
+	}
+}
+
+func (h *Handler) handleRiskyDeviceSecondaryMFATx(
+	ctx context.Context,
+	tx *sql.Tx,
+	userID uuid.UUID,
+	epoch, familyID string,
+	action accountrecovery.ActionKind,
+	consumed []string,
+	secondaryChallengeID string,
+	secondaryMFA *SecondaryMFACredential,
+	phoneVerified bool,
+) (int, gin.H, error) {
+	if secondaryMFA != nil && strings.TrimSpace(secondaryChallengeID) != "" {
+		method := normalizeFactorMethod(secondaryMFA.Method)
+		switch method {
+		case "backup_email", "phone", "totp", "webauthn":
+		default:
+			return http.StatusBadRequest, gin.H{"error": "Invalid secondary_mfa.method"}, nil
+		}
+		if _, err := uuid.Parse(secondaryChallengeID); err != nil {
+			return http.StatusForbidden, gin.H{"error": "Invalid or expired secondary challenge"}, err
+		}
+		ch, err := accountrecovery.LoadChallengeForUpdateTx(ctx, tx, secondaryChallengeID, userID.String(), action)
+		if err != nil {
+			if errors.Is(err, accountrecovery.ErrChallengeNotFound) || errors.Is(err, accountrecovery.ErrInvalidInput) {
+				return http.StatusForbidden, gin.H{"error": "Invalid or expired secondary challenge"}, err
+			}
+			h.log.Error("Secondary MFA challenge load failed", "error", err)
+			return http.StatusInternalServerError, gin.H{"error": errMsgMFAVerificationFailed}, err
+		}
+		if ch.ConsumedAt.Valid || ch.Expired ||
+			subtle.ConstantTimeCompare([]byte(ch.CredentialEpoch), []byte(epoch)) != 1 ||
+			subtle.ConstantTimeCompare([]byte(ch.LoginFamilyID), []byte(familyID)) != 1 ||
+			!slices.Contains(ch.AllowedSecondaryMethods, method) {
+			return http.StatusForbidden, gin.H{"error": "Invalid or expired secondary challenge"}, nil
+		}
+
+		switch method {
+		case "backup_email":
+			sum := sha256.Sum256([]byte(strings.TrimSpace(secondaryMFA.Code)))
+			if err := accountrecovery.VerifyAndConsumeChallengeTx(ctx, tx, secondaryChallengeID, userID.String(), action, sum[:]); err != nil {
+				switch {
+				case errors.Is(err, accountrecovery.ErrChallengeNotFound),
+					errors.Is(err, accountrecovery.ErrChallengeExpired),
+					errors.Is(err, accountrecovery.ErrChallengeConsumed),
+					errors.Is(err, accountrecovery.ErrChallengeExhausted),
+					errors.Is(err, accountrecovery.ErrChallengeInvalidCode):
+					return http.StatusForbidden, gin.H{"error": "Invalid or expired secondary verification code"}, err
+				default:
+					h.log.Error("Secondary backup email challenge verification failed", "error", err)
+					return http.StatusInternalServerError, gin.H{"error": errMsgMFAVerificationFailed}, err
+				}
+			}
+			return 0, nil, nil
+		case "phone":
+			if !phoneVerified {
+				return http.StatusForbidden, gin.H{"error": "Invalid phone verification code"}, nil
+			}
+			if err := accountrecovery.ConsumeChallengeTx(ctx, tx, secondaryChallengeID, userID.String(), action); err != nil {
+				switch {
+				case errors.Is(err, accountrecovery.ErrChallengeNotFound),
+					errors.Is(err, accountrecovery.ErrChallengeExpired),
+					errors.Is(err, accountrecovery.ErrChallengeConsumed),
+					errors.Is(err, accountrecovery.ErrInvalidInput):
+					return http.StatusForbidden, gin.H{"error": "Invalid or expired secondary challenge"}, err
+				default:
+					h.log.Error("Secondary phone challenge consume failed", "error", err)
+					return http.StatusInternalServerError, gin.H{"error": errMsgMFAVerificationFailed}, err
+				}
+			}
+			return 0, nil, nil
+		case "totp", "webauthn":
+			if h.secondaryMFA != nil {
+				valid, usedMethod, err := h.secondaryMFA.VerifyCodeWithMethodTx(
+					ctx, tx, userID.String(), stepup.PurposePasswordChangeSecondary, secondaryMFA.Code,
+				)
+				if err != nil {
+					if stepup.IsBusy(err) {
+						busy := stepup.BusyError(err)
+						return busy.Status, busy.Body, err
+					}
+					return http.StatusInternalServerError, gin.H{"error": errMsgMFAVerificationFailed}, err
+				}
+				if !valid {
+					return http.StatusForbidden, gin.H{"error": "Invalid secondary MFA code"}, nil
+				}
+				for _, c := range consumed {
+					if canonicalFactorFamily(c) == canonicalFactorFamily(usedMethod) {
+						return http.StatusForbidden, gin.H{"error": "Secondary MFA must use a distinct factor family"}, nil
+					}
+				}
+			} else if h.mfaVerifier != nil {
+				valid, err := h.mfaVerifier.VerifyCodeTx(
+					ctx, tx, userID.String(), stepup.PurposePasswordChangeSecondary, secondaryMFA.Code,
+				)
+				if err != nil {
+					if stepup.IsBusy(err) {
+						busy := stepup.BusyError(err)
+						return busy.Status, busy.Body, err
+					}
+					return http.StatusInternalServerError, gin.H{"error": errMsgMFAVerificationFailed}, err
+				}
+				if !valid {
+					return http.StatusForbidden, gin.H{"error": "Invalid secondary MFA code"}, nil
+				}
+			} else {
+				return http.StatusInternalServerError, gin.H{"error": errMsgMFAVerificationFailed}, nil
+			}
+			if err := accountrecovery.ConsumeChallengeTx(ctx, tx, secondaryChallengeID, userID.String(), action); err != nil {
+				switch {
+				case errors.Is(err, accountrecovery.ErrChallengeNotFound),
+					errors.Is(err, accountrecovery.ErrChallengeExpired),
+					errors.Is(err, accountrecovery.ErrChallengeConsumed),
+					errors.Is(err, accountrecovery.ErrInvalidInput):
+					return http.StatusForbidden, gin.H{"error": "Invalid or expired secondary challenge"}, err
+				default:
+					h.log.Error("Secondary MFA challenge consume failed", "error", err)
+					return http.StatusInternalServerError, gin.H{"error": errMsgMFAVerificationFailed}, err
+				}
+			}
+			return 0, nil, nil
+		}
+	}
+
+	factors, backupOffers, err := h.loadEnrolledFactorsTx(ctx, tx, userID.String())
+	if err != nil {
+		h.log.Error("Failed to load enrolled factors for risky-device check", "error", err)
+		return http.StatusInternalServerError, gin.H{"error": errMsgMFAVerificationFailed}, nil
+	}
+	available := accountrecovery.ComputeUnusedSecondaryMethods(factors, consumed)
+	if len(available) == 0 {
+		h.emitSecurityEvent(ctx, securityevent.Event{
+			EventType:     securityevent.EventSecurityControl,
+			Outcome:       securityevent.OutcomeDegraded,
+			Severity:      securityevent.SeverityMedium,
+			ReasonCode:    securityevent.ReasonRiskyDeviceSecondaryMFAExhausted,
+			AuthMethod:    securityevent.AuthPassword,
+			RouteTemplate: securityevent.RouteUserPasswordChange,
+		})
+		return 0, nil, nil
+	}
+
+	primaryUsed := ""
+	if len(consumed) > 0 {
+		primaryUsed = consumed[0]
+	}
+	ch, err := accountrecovery.CreateChallengeTx(ctx, tx, accountrecovery.CreateChallengeInput{
+		UserID:                  userID.String(),
+		ActionKind:              action,
+		CredentialEpoch:         epoch,
+		LoginFamilyID:           familyID,
+		PrimaryMethod:           primaryUsed,
+		AllowedSecondaryMethods: available,
+		PrimaryVerified:         primaryUsed != "",
+		TTL:                     accountrecovery.DefaultChallengeTTL,
+	})
+	if err != nil {
+		h.log.Error("Failed to create secondary MFA challenge", "error", err)
+		return http.StatusInternalServerError, gin.H{"error": errMsgMFAVerificationFailed}, nil
+	}
+
+	h.emitSecurityEvent(ctx, securityevent.Event{
+		EventType:     securityevent.EventSecurityControl,
+		Outcome:       securityevent.OutcomeDenied,
+		Severity:      securityevent.SeverityMedium,
+		ReasonCode:    securityevent.ReasonRiskyDeviceSecondaryMFATriggered,
+		AuthMethod:    securityevent.AuthPassword,
+		RouteTemplate: securityevent.RouteUserPasswordChange,
+	})
+
+	body := gin.H{
+		"code":                   errCodeSecondaryMFARequired,
+		"error":                  "Additional verification is required on this device.",
+		"secondary_challenge_id": ch.ID,
+		"secondary_methods":      available,
+		"webauthn_purpose":       string(stepup.PurposePasswordChangeSecondary),
+		"backup_emails":          backupOffers,
+		"phone_mfa":              nil,
+	}
+	return http.StatusForbidden, body, nil
+}
+
+// handleForgotPasswordChange executes Mode 2 (forgot_password: true, e2ee_reset: false)
+// and Mode 3 (forgot_password: true, e2ee_reset: true).
+func (h *Handler) handleForgotPasswordChange(
+	c *gin.Context,
+	parsedUID uuid.UUID,
+	req ChangePasswordRequest,
+	wrappedKeyBytes, saltBytes []byte,
+) {
+	ctx := c.Request.Context()
+
+	var publicKeyBytes []byte
+	if req.E2EEReset {
+		var err error
+		publicKeyBytes, err = base64.StdEncoding.DecodeString(req.PublicKey)
+		if err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid public_key format"})
+			return
+		}
+		if err := auth.ValidateE2EEPublicKey(publicKeyBytes); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+		// Pre-check authority binding before spending any factor (matches ReplaceMyKeys).
+		if errors.Is(preCheckBinding(ctx, h.db, parsedUID.String()), keystatus.ErrBound) {
+			c.JSON(http.StatusConflict, gin.H{"error": errMsgAuthorityKeyBound, "code": errCodeAuthorityKeyBound})
+			return
+		}
+	}
+
+	if err := auth.ValidatePasswordStrength(req.NewPassword); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	newHash, err := auth.HashPassword(req.NewPassword)
+	if err != nil {
+		h.log.Error("Failed to hash new password", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedChangePassword})
+		return
+	}
+
+	suppCode := ""
+	if req.SupplementalMFA != nil {
+		suppCode = req.SupplementalMFA.Code
+	}
+	secCode := ""
+	if req.SecondaryMFA != nil {
+		secCode = req.SecondaryMFA.Code
+	}
+	charge, ok := h.chargeAnyMFACode(c, parsedUID.String(), req.MFACode, suppCode, secCode)
+	mfaCharged := charge.Made()
+	if !ok {
+		return
+	}
+
+	// Pre-tx phone verification outside any SQL transaction (never Twilio I/O inside tx).
+	var suppPhoneVerified, secPhoneVerified bool
+	var currentEpoch string
+	if h.secondaryMFA != nil {
+		if req.SupplementalMFA != nil && normalizeFactorMethod(req.SupplementalMFA.Method) == "phone" {
+			_ = h.db.QueryRowContext(ctx, `SELECT COALESCE(credential_epoch, '') FROM users WHERE id = $1`, parsedUID).Scan(&currentEpoch)
+			v, pErr := h.secondaryMFA.CheckPhoneSecondaryMFA(ctx, parsedUID.String(), req.SupplementalMFA.ChallengeID, currentEpoch, req.SupplementalMFA.Code)
+			if pErr != nil {
+				h.log.Error("Phone supplemental verification failed", "error", pErr)
+				c.JSON(http.StatusServiceUnavailable, gin.H{"error": errMsgMFAVerificationFailed})
+				return
+			}
+			suppPhoneVerified = v
+		}
+		if req.SecondaryMFA != nil && normalizeFactorMethod(req.SecondaryMFA.Method) == "phone" {
+			if currentEpoch == "" {
+				_ = h.db.QueryRowContext(ctx, `SELECT COALESCE(credential_epoch, '') FROM users WHERE id = $1`, parsedUID).Scan(&currentEpoch)
+			}
+			v, pErr := h.secondaryMFA.CheckPhoneSecondaryMFA(ctx, parsedUID.String(), req.SecondaryChallengeID, currentEpoch, req.SecondaryMFA.Code)
+			if pErr != nil {
+				h.log.Error("Phone secondary verification failed", "error", pErr)
+				c.JSON(http.StatusServiceUnavailable, gin.H{"error": errMsgMFAVerificationFailed})
+				return
+			}
+			secPhoneVerified = v
+		}
+	}
+
+	risk, riskErr := h.assessPasswordChangeRisk(c, parsedUID)
+	if riskErr != nil {
+		h.log.Warn("Device risk check failed closed", "error_class", "risk_db_error")
+		risk = accountrecovery.DeviceRiskResult{Risky: true, Reason: accountrecovery.RiskReasonDBError}
+	}
+
+	kdAlg := req.KeyDerivationAlg
+	if kdAlg == "" {
+		kdAlg = "argon2id"
+	}
+
+	if req.E2EEReset {
+		if h.presenceHistory == nil {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": errMsgFailedChangePassword})
+			return
+		}
+		err := h.presenceHistory.WithReadySenderMode(ctx, parsedUID, presencehistory.ForcedSecurityClear, func() error {
+			h.executeForgotPasswordResetCoordinated(
+				c, parsedUID, req, newHash, wrappedKeyBytes, saltBytes, kdAlg, publicKeyBytes,
+				charge, mfaCharged, suppPhoneVerified, secPhoneVerified, risk,
+			)
+			return nil
+		})
+		if err != nil && !c.Writer.Written() {
+			h.respondPresenceWriterFailure(c, errMsgFailedChangePassword, err)
+		}
+		return
+	}
+
+	h.executeForgotPasswordRewrap(
+		c, parsedUID, req, newHash, wrappedKeyBytes, saltBytes, kdAlg,
+		charge, mfaCharged, suppPhoneVerified, secPhoneVerified, risk,
+	)
+}
+
+func (h *Handler) executeForgotPasswordRewrap(
+	c *gin.Context,
+	parsedUID uuid.UUID,
+	req ChangePasswordRequest,
+	newHash string,
+	wrappedKeyBytes, saltBytes []byte,
+	kdAlg string,
+	charge stepup.Charged,
+	mfaCharged, suppPhoneVerified, secPhoneVerified bool,
+	risk accountrecovery.DeviceRiskResult,
+) {
+	ctx := c.Request.Context()
+	fenceOp, fenceOK := h.beginCredentialFence(c, parsedUID.String(), errMsgFailedChangePassword)
+	if !fenceOK {
+		return
+	}
+	familyID := h.resolveLoginFamilyID(ctx, c, parsedUID)
+
+	tx, err := h.db.BeginTx(ctx, nil)
+	if err != nil {
+		fenceOp.Rollback(ctx)
+		h.log.Error("Failed to begin forgot-password tx", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedChangePassword})
+		return
+	}
+	defer func() {
+		if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) {
+			h.log.Error("Failed to rollback forgot-password tx", "error", rbErr)
+		}
+	}()
+
+	userAuthority, err := lockCredentialUserTx(ctx, tx, parsedUID)
+	if err != nil {
+		fenceOp.Rollback(ctx)
+		h.respondChangePasswordError(c, err)
+		return
+	}
+	if h.accountRecovery != nil {
+		if err := accountrecovery.EnforceChangeAllowedTx(ctx, tx, parsedUID.String(), true); err != nil {
+			fenceOp.Rollback(ctx)
+			if h.respondRecoveryStateError(c, err, securityevent.RouteUserPasswordChange) {
+				return
+			}
+			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedChangePassword})
+			return
+		}
+	}
+
+	var epoch string
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(credential_epoch, '') FROM users WHERE id = $1`, parsedUID).Scan(&epoch); err != nil {
+		fenceOp.Rollback(ctx)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedChangePassword})
+		return
+	}
+
+	mfaVerified, primaryMethod, status, body, cause := h.verifyPrimaryMFACodeWithMethodTx(
+		ctx, tx, parsedUID.String(), stepup.PurposePasswordChange, req.MFACode, mfaCharged,
+	)
+	if status != 0 {
+		fenceOp.Rollback(ctx)
+		if h.answerBusyStepUp(c, cause, charge) {
+			return
+		}
+		c.JSON(status, body)
+		return
+	}
+
+	suppMethod, status, body, cause := h.verifySupplementalMFATx(
+		ctx, tx, parsedUID, epoch, familyID, primaryMethod, req.SupplementalMFA, suppPhoneVerified,
+	)
+	if status != 0 {
+		fenceOp.Rollback(ctx)
+		if h.answerBusyStepUp(c, cause, charge) {
+			return
+		}
+		c.JSON(status, body)
+		return
+	}
+
+	consumed := make([]string, 0, 2)
+	if primaryMethod != "" {
+		consumed = append(consumed, primaryMethod)
+	}
+	if suppMethod != "" {
+		consumed = append(consumed, suppMethod)
+	}
+
+	if risk.Risky {
+		status, body, cause := h.handleRiskyDeviceSecondaryMFATx(
+			ctx, tx, parsedUID, epoch, familyID, accountrecovery.ActionPasswordForgotSecondary,
+			consumed, req.SecondaryChallengeID, req.SecondaryMFA, secPhoneVerified,
+		)
+		if status != 0 {
+			// If a new secondary challenge was issued, commit it so the client can use it.
+			if body["code"] == errCodeSecondaryMFARequired {
+				fenceOp.Rollback(ctx)
+				if commitErr := tx.Commit(); commitErr != nil {
+					h.log.Error("Failed to commit secondary MFA challenge", "error", commitErr)
+					c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedChangePassword})
+					return
+				}
+				h.enrichSecondaryMFAPhoneOffer(ctx, parsedUID.String(), body)
+				c.JSON(status, body)
+				return
+			}
+			fenceOp.Rollback(ctx)
+			if h.answerBusyStepUp(c, cause, charge) {
+				return
+			}
+			c.JSON(status, body)
+			return
+		}
+	}
+
+	owners, err := rotateCredentialFamiliesTx(ctx, tx, parsedUID, userAuthority, fenceOp)
+	if err != nil {
+		fenceOp.Rollback(ctx)
+		h.respondChangePasswordError(c, err)
+		return
+	}
+
+	domainVersions, err := rotateAllPasswordSyncDomains(ctx, tx, parsedUID, req.SyncDomains)
+	if err != nil {
+		fenceOp.Rollback(ctx)
+		h.respondChangePasswordError(c, err)
+		return
+	}
+	presenceOverrideVersion, err := rotatePasswordPresenceOverride(ctx, tx, parsedUID, req.PresenceOverride)
+	if err != nil {
+		fenceOp.Rollback(ctx)
+		h.respondChangePasswordError(c, err)
+		return
+	}
+	if err := rotateLinkPreviewPolicy(ctx, tx, parsedUID, req.SyncDomains, domainVersions); err != nil {
+		fenceOp.Rollback(ctx)
+		h.respondChangePasswordError(c, err)
+		return
+	}
+
+	var recoveryRes accountrecovery.OpenWindowResult
+	if h.accountRecovery != nil {
+		recoveryRes, err = accountrecovery.OpenRecoveryWindowTx(ctx, tx, accountrecovery.OpenWindowInput{
+			UserID:          parsedUID.String(),
+			TriggerKind:     accountrecovery.TriggerForgotPasswordChange,
+			NewPasswordHash: newHash,
+		})
+		if err != nil {
+			fenceOp.Rollback(ctx)
+			h.log.Error("Failed to open recovery window on forgot-password change", "error", err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedChangePassword})
+			return
+		}
+	}
+
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE users SET password_hash = $1, updated_at = NOW() WHERE id = $2`,
+		newHash, parsedUID,
+	); err != nil {
+		fenceOp.Rollback(ctx)
+		h.log.Error("Failed to update password", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedChangePassword})
+		return
+	}
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE user_keys SET wrapped_private_key = $1, key_derivation_salt = $2,
+		 key_derivation_alg = $3, updated_at = NOW() WHERE user_id = $4`,
+		wrappedKeyBytes, saltBytes, kdAlg, parsedUID,
+	); err != nil {
+		fenceOp.Rollback(ctx)
+		h.log.Error("Failed to update E2EE keys", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedChangePassword})
+		return
+	}
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE refresh_tokens SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL`,
+		parsedUID,
+	); err != nil {
+		fenceOp.Rollback(ctx)
+		h.log.Error("Failed to revoke refresh tokens", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedChangePassword})
+		return
+	}
+
+	if commitErr := tx.Commit(); commitErr != nil {
+		detachCtx := context.WithoutCancel(ctx)
+		settleCredentialFence(detachCtx, fenceOp, errors.Join(errCommitAmbiguous, commitErr))
+		h.closeCredentialFamilies(detachCtx, owners)
+		h.log.Error("Forgot-password rewrap commit failed", "error", commitErr)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedChangePassword})
+		return
+	}
+	detachCtx := context.WithoutCancel(ctx)
+	settleCredentialFence(detachCtx, fenceOp, nil)
+	h.closeCredentialFamilies(detachCtx, owners)
+
+	if mfaVerified {
+		h.clearDangerousMFA(c, parsedUID.String())
+	}
+	if h.accountRecovery != nil {
+		h.emitSecurityEvent(ctx, securityevent.Event{
+			EventType:     securityevent.EventSecurityControl,
+			Outcome:       securityevent.OutcomeSuccess,
+			Severity:      securityevent.SeverityMedium,
+			ReasonCode:    securityevent.ReasonRecoveryEligibleOpened,
+			AuthMethod:    securityevent.AuthPassword,
+			RouteTemplate: securityevent.RouteUserPasswordChange,
+		})
+		h.accountRecovery.NotifyRecoveryWindowOpened(ctx, accountrecovery.NoticeInput{
+			Recipients: recoveryRes.NoticeRecipients,
+			ChangeKind: "password",
+		})
+	}
+
+	resp := gin.H{
+		"message":                   "Password changed successfully",
+		"presence_override_version": presenceOverrideVersion,
+	}
+	if req.SyncDomains != nil {
+		resp["sync_domain_versions"] = domainVersions
+	}
+	h.appendContinuationPair(c, resp, parsedUID.String(), fenceOp.NewEpochValue())
+	c.JSON(http.StatusOK, resp)
+}
+
+func (h *Handler) executeForgotPasswordResetCoordinated(
+	c *gin.Context,
+	parsedUID uuid.UUID,
+	req ChangePasswordRequest,
+	newHash string,
+	wrappedKeyBytes, saltBytes []byte,
+	kdAlg string,
+	publicKeyBytes []byte,
+	charge stepup.Charged,
+	mfaCharged, suppPhoneVerified, secPhoneVerified bool,
+	risk accountrecovery.DeviceRiskResult,
+) {
+	ctx := c.Request.Context()
+	fenceOp, fenceOK := h.beginCredentialFence(c, parsedUID.String(), errMsgFailedChangePassword)
+	if !fenceOK {
+		return
+	}
+	familyID := h.resolveLoginFamilyID(ctx, c, parsedUID)
+
+	tx, err := h.presenceHistory.BeginTx(ctx, nil)
+	if err != nil || tx == nil {
+		fenceOp.Rollback(ctx)
+		h.log.Error("Failed to begin forgot-password reset tx", "error_class", "begin")
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedChangePassword})
+		return
+	}
+	defer tx.Rollback() //nolint:errcheck
+	defer h.rollbackKeyReplacement(tx)
+
+	userAuthority, err := lockCredentialUserTx(ctx, tx, parsedUID)
+	if err != nil {
+		fenceOp.Rollback(ctx)
+		h.respondKeyReplacementReauthenticationFailure(c, err)
+		return
+	}
+	if err := keystatus.RefuseIfBoundTx(ctx, tx, parsedUID.String()); err != nil {
+		fenceOp.Rollback(ctx)
+		if errors.Is(err, keystatus.ErrBound) {
+			c.JSON(http.StatusConflict, gin.H{"error": errMsgAuthorityKeyBound, "code": errCodeAuthorityKeyBound})
+			return
+		}
+		h.log.Error("Failed to read key binding before forgot-password reset", "error_class", "key_binding")
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedChangePassword})
+		return
+	}
+	if h.accountRecovery != nil {
+		if err := accountrecovery.EnforceChangeAllowedTx(ctx, tx, parsedUID.String(), true); err != nil {
+			fenceOp.Rollback(ctx)
+			if h.respondRecoveryStateError(c, err, securityevent.RouteUserPasswordChange) {
+				return
+			}
+			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedChangePassword})
+			return
+		}
+	}
+
+	var epoch string
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(credential_epoch, '') FROM users WHERE id = $1`, parsedUID).Scan(&epoch); err != nil {
+		fenceOp.Rollback(ctx)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedChangePassword})
+		return
+	}
+
+	mfaVerified, primaryMethod, status, body, cause := h.verifyPrimaryMFACodeWithMethodTx(
+		ctx, tx, parsedUID.String(), stepup.PurposePasswordChange, req.MFACode, mfaCharged,
+	)
+	if status != 0 {
+		fenceOp.Rollback(ctx)
+		if h.answerBusyStepUp(c, cause, charge) {
+			return
+		}
+		c.JSON(status, body)
+		return
+	}
+
+	suppMethod, status, body, cause := h.verifySupplementalMFATx(
+		ctx, tx, parsedUID, epoch, familyID, primaryMethod, req.SupplementalMFA, suppPhoneVerified,
+	)
+	if status != 0 {
+		fenceOp.Rollback(ctx)
+		if h.answerBusyStepUp(c, cause, charge) {
+			return
+		}
+		c.JSON(status, body)
+		return
+	}
+
+	consumed := make([]string, 0, 2)
+	if primaryMethod != "" {
+		consumed = append(consumed, primaryMethod)
+	}
+	if suppMethod != "" {
+		consumed = append(consumed, suppMethod)
+	}
+
+	if risk.Risky {
+		status, body, cause := h.handleRiskyDeviceSecondaryMFATx(
+			ctx, tx, parsedUID, epoch, familyID, accountrecovery.ActionPasswordForgotSecondary,
+			consumed, req.SecondaryChallengeID, req.SecondaryMFA, secPhoneVerified,
+		)
+		if status != 0 {
+			if body["code"] == errCodeSecondaryMFARequired {
+				fenceOp.Rollback(ctx)
+				if commitErr := tx.Commit(); commitErr != nil {
+					h.log.Error("Failed to commit secondary MFA challenge", "error", commitErr)
+					c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedChangePassword})
+					return
+				}
+				h.enrichSecondaryMFAPhoneOffer(ctx, parsedUID.String(), body)
+				c.JSON(status, body)
+				return
+			}
+			fenceOp.Rollback(ctx)
+			if h.answerBusyStepUp(c, cause, charge) {
+				return
+			}
+			c.JSON(status, body)
+			return
+		}
+	}
+
+	owners, err := rotateCredentialFamiliesTx(ctx, tx, parsedUID, userAuthority, fenceOp)
+	if err != nil {
+		fenceOp.Rollback(ctx)
+		h.respondKeyReplacementReauthenticationFailure(c, err)
+		return
+	}
+
+	forcedClear, err := h.presenceHistory.BeginForcedSecurityClear(ctx, tx, parsedUID)
+	if err != nil {
+		fenceOp.Rollback(ctx)
+		h.log.Error("Failed to prepare forced Custom Status clear", "error_class", "prepare")
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedChangePassword})
+		return
+	}
+
+	if err := replaceKeyMaterialTx(tx, parsedUID.String(), wrappedKeyBytes, saltBytes, kdAlg, publicKeyBytes); err != nil {
+		fenceOp.Rollback(ctx)
+		h.log.Error("Failed to replace E2EE key material on forgot-password reset", "error_class", "key_material")
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedChangePassword})
+		return
+	}
+
+	// Delete stale password-derived sync domain rows that cannot be decrypted after E2EE reset.
+	for _, stmt := range []string{
+		`DELETE FROM user_preferences WHERE user_id = $1`,
+		`DELETE FROM saved_gifs WHERE user_id = $1`,
+		`DELETE FROM friend_organization WHERE user_id = $1`,
+		`DELETE FROM link_preview_policies WHERE user_id = $1`,
+	} {
+		if _, err := tx.ExecContext(ctx, stmt, parsedUID); err != nil {
+			fenceOp.Rollback(ctx)
+			h.log.Error("Failed to clear stale password-derived sync domain", "error_class", "sync_domain_clear")
+			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedChangePassword})
+			return
+		}
+	}
+
+	var recoveryRes accountrecovery.OpenWindowResult
+	if h.accountRecovery != nil {
+		recoveryRes, err = accountrecovery.OpenRecoveryWindowTx(ctx, tx, accountrecovery.OpenWindowInput{
+			UserID:          parsedUID.String(),
+			TriggerKind:     accountrecovery.TriggerForgotPasswordReset,
+			NewPasswordHash: newHash,
+		})
+		if err != nil {
+			fenceOp.Rollback(ctx)
+			h.log.Error("Failed to open recovery window on forgot-password reset", "error", err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedChangePassword})
+			return
+		}
+	}
+
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE users SET password_hash = $1, updated_at = NOW() WHERE id = $2`,
+		newHash, parsedUID,
+	); err != nil {
+		fenceOp.Rollback(ctx)
+		h.log.Error("Failed to update password on forgot-password reset", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedChangePassword})
+		return
+	}
+
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE refresh_tokens SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL`,
+		parsedUID,
+	); err != nil {
+		fenceOp.Rollback(ctx)
+		h.log.Error("Failed to revoke refresh tokens on forgot-password reset", "error_class", "revoke")
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedChangePassword})
+		return
+	}
+
+	if !h.completeKeyReplacementClear(c, tx, forcedClear, fenceOp, owners) {
+		return
+	}
+
+	if mfaVerified {
+		h.clearDangerousMFA(c, parsedUID.String())
+	}
+	if h.accountRecovery != nil {
+		h.emitSecurityEvent(ctx, securityevent.Event{
+			EventType:     securityevent.EventSecurityControl,
+			Outcome:       securityevent.OutcomeSuccess,
+			Severity:      securityevent.SeverityMedium,
+			ReasonCode:    securityevent.ReasonRecoveryEligibleOpened,
+			AuthMethod:    securityevent.AuthPassword,
+			RouteTemplate: securityevent.RouteUserPasswordChange,
+		})
+		h.accountRecovery.NotifyRecoveryWindowOpened(ctx, accountrecovery.NoticeInput{
+			Recipients: recoveryRes.NoticeRecipients,
+			ChangeKind: "password",
+		})
+	}
+
+	response := gin.H{
+		"message": "Password changed and encryption keys reset. Encrypted message history was reset.",
+	}
+	h.appendContinuationPair(c, response, parsedUID.String(), fenceOp.NewEpochValue())
+	c.JSON(http.StatusOK, response)
+}

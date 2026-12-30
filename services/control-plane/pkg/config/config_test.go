@@ -2060,3 +2060,52 @@ func TestUploadMaxSize(t *testing.T) {
 	assert.Zero(t, (&Config{UploadMaxSize: 1 << 20}).InstanceUploadLimit())
 	assert.Zero(t, (*Config)(nil).InstanceUploadLimit())
 }
+
+func TestRecoveryPortalURL(t *testing.T) {
+	t.Setenv("ENVIRONMENT", "development")
+
+	t.Run("saas default", func(t *testing.T) {
+		t.Setenv("INSTANCE_TYPE", "saas")
+		t.Setenv("RECOVERY_PORTAL_URL", "")
+		cfg, err := Load()
+		require.NoError(t, err)
+		assert.Equal(t, "https://concordvoice.chat/recovery", cfg.RecoveryPortalURL)
+	})
+
+	t.Run("self-hosted default is empty", func(t *testing.T) {
+		t.Setenv("INSTANCE_TYPE", "self-hosted")
+		t.Setenv("RECOVERY_PORTAL_URL", "")
+		cfg, err := Load()
+		require.NoError(t, err)
+		assert.Empty(t, cfg.RecoveryPortalURL)
+	})
+
+	t.Run("custom valid https URL is trimmed", func(t *testing.T) {
+		t.Setenv("INSTANCE_TYPE", "self-hosted")
+		t.Setenv("RECOVERY_PORTAL_URL", "  https://recovery.example.org/account  ")
+		cfg, err := Load()
+		require.NoError(t, err)
+		assert.Equal(t, "https://recovery.example.org/account", cfg.RecoveryPortalURL)
+	})
+
+	for name, raw := range map[string]string{ //nolint:gosec // negative test cases for rejected URL shapes
+		"http scheme":    "http://concordvoice.chat/recovery",
+		"javascript":     "javascript:alert(1)",
+		"missing host":   "https:///recovery",
+		"with query":     "https://concordvoice.chat/recovery?token=abc",
+		"force query":    "https://concordvoice.chat/recovery?",
+		"with fragment":  "https://concordvoice.chat/recovery#section",
+		"with userinfo":  "https://user:pass@concordvoice.chat/recovery",
+		"malformed url":  "https://[::1",
+	} {
+		t.Run("rejects "+name, func(t *testing.T) {
+			t.Setenv("INSTANCE_TYPE", "saas")
+			t.Setenv("RECOVERY_PORTAL_URL", raw)
+			_, err := Load()
+			require.ErrorContains(t, err, "RECOVERY_PORTAL_URL")
+
+			cfg := &Config{Environment: "development", RecoveryPortalURL: raw}
+			require.ErrorContains(t, cfg.validate(), "RECOVERY_PORTAL_URL")
+		})
+	}
+}

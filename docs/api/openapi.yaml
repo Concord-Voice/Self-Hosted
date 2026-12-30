@@ -2895,6 +2895,203 @@ paths:
                 $ref: '#/components/schemas/SSOError'
         '429':
           $ref: '#/components/responses/RateLimited'
+  /auth/sso/{provider}/reauth/begin:
+    post:
+      tags:
+      - Auth
+      summary: Initiate fresh SSO re-authentication for a sensitive account action
+      description: 'Starts a fresh, client-bound SSO re-authentication ceremony for an already-authenticated
+        user whose account has `provider` linked (`google` or `apple`). For Google, the returned
+        authorization URL sets `prompt=login` and `max_age=0`. The `X-Concord-SSO-Client-Binding`
+        header must match on `/reauth/complete`. Never auto-links by email (preserving Apple
+        privaterelay rules).'
+      operationId: ssoReauthBegin
+      security:
+      - BearerAuth: []
+      parameters:
+      - name: provider
+        in: path
+        required: true
+        schema:
+          type: string
+          enum:
+          - google
+          - apple
+        description: SSO provider name
+      - name: X-Concord-SSO-Client-Binding
+        in: header
+        required: true
+        schema:
+          type: string
+          minLength: 43
+          maxLength: 43
+        description: Canonical unpadded base64url encoding of 32 random bytes, generated and held by the client.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+              - purpose
+              - redirect_uri
+              - code_challenge
+              properties:
+                purpose:
+                  type: string
+                  enum:
+                  - email_change
+                  - password_change
+                redirect_uri:
+                  type: string
+                  description: RFC 8252 loopback redirect URI
+                code_challenge:
+                  type: string
+                  minLength: 43
+                  maxLength: 128
+                  description: PKCE S256 challenge
+      responses:
+        '200':
+          description: Re-authentication authorization URL and state issued
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - auth_url
+                - state
+                - nonce
+                properties:
+                  auth_url:
+                    type: string
+                  state:
+                    type: string
+                  nonce:
+                    type: string
+        '400':
+          description: Invalid request, purpose, redirect URI, PKCE challenge, or client binding (`invalid_request`, `invalid_purpose`, `invalid_redirect_uri`, `code_challenge_required`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SSOError'
+        '401':
+          description: Unauthorized (`unauthorized`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SSOError'
+        '404':
+          description: Unknown provider (`unknown_provider`) or provider not linked to this account (`sso_provider_not_linked`)
+        '413':
+          description: Request body exceeds 128 KiB (`request_too_large`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SSOError'
+        '500':
+          description: Database or state store unavailable (`db_unavailable` / `redis_unavailable`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SSOError'
+  /auth/sso/{provider}/reauth/complete:
+    post:
+      tags:
+      - Auth
+      summary: Complete fresh SSO re-authentication and mint a single-use proof
+      description: 'Atomically consumes the single-use re-auth state record, verifies
+        `X-Concord-SSO-Client-Binding`, caller identity, login family, credential epoch,
+        OIDC `id_token` signature/claims/nonce, freshness (`iat` within 5 minutes), and
+        strict `(user_id, provider, provider_user_id)` ownership (never auto-linking by
+        email). Mints a single-use `sso_reauth_token` proof bound to the caller, purpose,
+        login family, and credential epoch.'
+      operationId: ssoReauthComplete
+      security:
+      - BearerAuth: []
+      parameters:
+      - name: provider
+        in: path
+        required: true
+        schema:
+          type: string
+          enum:
+          - google
+          - apple
+        description: SSO provider name
+      - name: X-Concord-SSO-Client-Binding
+        in: header
+        required: true
+        schema:
+          type: string
+          minLength: 43
+          maxLength: 43
+        description: Exact canonical binding value used on `/reauth/begin`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+              - id_token
+              - state
+              properties:
+                id_token:
+                  type: string
+                  description: Provider id_token obtained from the fresh code exchange
+                state:
+                  type: string
+                  description: Single-use state value returned by `/reauth/begin`
+      responses:
+        '200':
+          description: Single-use SSO re-authentication proof issued
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - sso_reauth_token
+                - provider
+                - expires_in
+                properties:
+                  sso_reauth_token:
+                    type: string
+                  provider:
+                    type: string
+                    enum:
+                    - google
+                    - apple
+                  expires_in:
+                    type: integer
+                    description: Proof lifetime in seconds
+        '400':
+          description: Invalid body or oversized state (`invalid_request`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SSOError'
+        '401':
+          description: Unauthorized, invalid/mismatched state (`invalid_state`), invalid id_token (`invalid_id_token`), or stale id_token (`reauth_not_fresh`)
+        '403':
+          description: Provider reports unverified email (`oauth_email_unverified`) or identity does not match the linked account (`sso_identity_mismatch`)
+        '404':
+          description: Unknown provider (`unknown_provider`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SSOError'
+        '413':
+          description: Request body exceeds 128 KiB (`request_too_large`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SSOError'
+        '500':
+          description: Database unavailable or proof mint failed (`db_unavailable` / `reauth_proof_failed`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SSOError'
   /auth/sso/{provider}/session:
     post:
       tags:
@@ -14170,26 +14367,222 @@ paths:
       responses:
         '200':
           description: Backup email removed
+  /users/me/account-change/secondary-mfa/send:
+    post:
+      tags:
+      - Users
+      summary: Send a secondary verification code for a risky-device account change
+      description: 'Dispatches a secondary verification code (`backup_email` or `phone`)
+        for an active `account_change_challenges` row issued during primary email or
+        password change on a risky device.'
+      security:
+      - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+              - challenge_id
+              - method
+              properties:
+                challenge_id:
+                  type: string
+                  format: uuid
+                method:
+                  type: string
+                  enum:
+                  - backup_email
+                  - phone
+                backup_email_id:
+                  type: string
+                  format: uuid
+                  description: Required when `method` is `backup_email`
+                route:
+                  type: string
+                  description: Optional phone delivery route (`sms` or `call`) when `method` is `phone`
+      responses:
+        '200':
+          description: Secondary verification code sent
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - sent
+                - method
+                - expires_at
+                - retry_after
+                properties:
+                  sent:
+                    type: boolean
+                  method:
+                    type: string
+                    enum:
+                    - backup_email
+                    - phone
+                  expires_at:
+                    type: string
+                    format: date-time
+                  retry_after:
+                    type: string
+                    format: date-time
+        '400':
+          description: Invalid request, challenge ID, backup email ID, or method
+        '403':
+          description: Challenge expired, consumed, or bound to a different session/epoch
+        '404':
+          description: Challenge or eligible backup email not found
+        '429':
+          description: Challenge send limit or cooldown reached
+        '503':
+          description: Email or phone verification delivery unavailable
   /users/me/email/begin:
     post:
       tags:
       - Users
       summary: Begin primary email change (requires step-up)
+      description: 'Verifies step-up credentials (or a single-use `sso_reauth_token` for
+        SSO-only accounts), enforces post-recovery cooldown and active recovery locks,
+        runs risky-device secondary-MFA checks, reserves the target address for 10 minutes,
+        and emails a 6-digit verification code to the new address.'
       security:
       - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+              - new_email
+              properties:
+                new_email:
+                  type: string
+                  format: email
+                password:
+                  type: string
+                mfa_code:
+                  type: string
+                sso_reauth_token:
+                  type: string
+                  description: Single-use SSO re-authentication proof for SSO-only accounts
+                secondary_challenge_id:
+                  type: string
+                  format: uuid
+                  description: Active secondary MFA challenge ID returned on a risky-device `403 secondary_mfa_required`
+                secondary_mfa:
+                  type: object
+                  properties:
+                    method:
+                      type: string
+                      enum:
+                      - totp
+                      - webauthn
+                      - backup_email
+                      - phone
+                    code:
+                      type: string
       responses:
         '200':
           description: Verification code sent to new primary email
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - change_id
+                - email
+                - expires_at
+                properties:
+                  change_id:
+                    type: string
+                    format: uuid
+                  email:
+                    type: string
+                    format: email
+                  expires_at:
+                    type: string
+                    format: date-time
+        '400':
+          description: Invalid request, email address, or secondary challenge/method
+        '401':
+          description: Authentication required
+        '403':
+          description: 'Step-up or policy denied: `secondary_mfa_required` (includes `secondary_challenge_id`, `secondary_methods`, `webauthn_purpose`, `backup_emails`, `phone_mfa`), `post_recovery_cooldown` (includes `cooldown_until`), `sso_reauth_required`, `sso_reauth_invalid`, `secondary_mfa_invalid`, or invalid MFA code.'
+        '409':
+          description: Account recovery is in progress (`account_recovery_in_progress`) or email address is already in use
+        '423':
+          description: Account locked after repeated failed password attempts
+        '429':
+          description: Rate limit, step-up budget, or per-address issuance budget exhausted (5 requests per 15 minutes)
+        '503':
+          description: Verification or phone service unavailable
   /users/me/email/confirm:
     post:
       tags:
       - Users
       summary: Confirm primary email change and rotate credential epoch
+      description: 'Validates the 6-digit verification code, opens a 24-hour recovery window
+        with a pre-change snapshot, reserves the displaced primary address for 72 hours,
+        updates the primary email, rotates the credential epoch while revoking prior
+        sessions, sends a tokenless recovery notice, and optionally returns best-effort
+        continuation tokens.'
       security:
       - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+              - change_id
+              - code
+              properties:
+                change_id:
+                  type: string
+                  format: uuid
+                code:
+                  type: string
+                  description: 6-digit verification code sent to the new primary email
       responses:
         '200':
           description: Primary email updated
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - message
+                - email
+                properties:
+                  message:
+                    type: string
+                  email:
+                    type: string
+                    format: email
+                  access_token:
+                    type: string
+                    description: Optional best-effort continuation access token under the new credential epoch
+                  refresh_token:
+                    type: string
+                    description: Optional best-effort continuation refresh token under the new credential epoch
+                  session_id:
+                    type: string
+                    format: uuid
+                    description: Optional best-effort continuation session ID
+        '400':
+          description: Invalid request, change ID, or expired/missing verification code
+        '401':
+          description: Incorrect verification code or authentication required
+        '403':
+          description: Post-recovery cooldown active (`post_recovery_cooldown`)
+        '409':
+          description: Account recovery is in progress (`account_recovery_in_progress`) or email address is already in use
+        '503':
+          description: Verification or credential fence unavailable
   /mfa/backup-emails:
     get:
       tags:
@@ -24416,9 +24809,12 @@ paths:
       tags:
       - Users
       summary: Change password
-      description: 'Change password, re-wrap the E2EE private key, and compare-and-swap
-        any existing Custom Status exception ciphertext atomically. A presence-override
-        version conflict rolls the complete password/key transaction back.
+      description: 'Change password, re-wrap (or, in `forgot_password` + `e2ee_reset` mode,
+        reset) the E2EE private key, and compare-and-swap any existing Custom Status
+        exception ciphertext and password-derived sync domains atomically. A presence-override
+        or sync-domain version conflict rolls the complete password/key transaction back.
+        Supports optional `forgot_password` / `e2ee_reset` modes with `supplemental_mfa`
+        and risky-device secondary MFA (`secondary_challenge_id` + `secondary_mfa`).
 
         Rate limit: 5 requests per minute.
 
@@ -24446,6 +24842,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '403':
+          description: 'Additional verification or recovery policy denied: `secondary_mfa_required` (includes `secondary_challenge_id` and `secondary_methods`), `post_recovery_cooldown` (includes `cooldown_until`), `mfa_required`, or invalid MFA/supplemental/secondary proof. When all available secondary factors were already consumed in primary/supplemental verification, the endpoint emits `risky_device_secondary_mfa_exhausted` and fails open.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '423':
           description: The account is locked after repeated wrong passwords (here, at `/auth/login`, the step-up mint or key reveal). No change is made, even for the correct password.
           content:
@@ -24453,9 +24855,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '409':
-          description: Version conflict on a password-derived domain (presence
-            exception or a sync domain); the whole password/key transaction is
-            rolled back and nothing changed
+          description: Account recovery is in progress (`account_recovery_in_progress`), the E2EE key is authority-bound (`authority_key_bound`), or a password-derived domain version conflict occurred (presence exception, sync domain, or `client_update_required`); the whole password/key transaction is rolled back and nothing changed
           content:
             application/json:
               schema:
@@ -24473,6 +24873,49 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+  /users/me/password/forgot/send-code:
+    post:
+      tags:
+      - Users
+      summary: Send a 6-digit email OTP for the inline forgot-password flow
+      description: 'Creates a `password_forgot_email` challenge bound to the caller,
+        credential epoch, and login family, then emails a 6-digit verification code to
+        the account primary email address (outside the SQL transaction). Budget: 5 sends
+        per 15 minutes per user (fail-closed).'
+      security:
+      - BearerAuth: []
+      responses:
+        '200':
+          description: Forgot-password verification code sent
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - challenge_id
+                - masked_email
+                - expires_at
+                properties:
+                  challenge_id:
+                    type: string
+                    format: uuid
+                  masked_email:
+                    type: string
+                  expires_at:
+                    type: string
+                    format: date-time
+        '400':
+          description: No primary email address configured on this account
+        '401':
+          description: Unauthorized
+        '403':
+          description: Post-recovery cooldown active (`post_recovery_cooldown`)
+        '409':
+          description: Account recovery is in progress (`account_recovery_in_progress`)
+        '429':
+          description: Per-user forgot-password email budget exhausted (5 requests per 15 minutes)
+        '503':
+          description: Budget store or email service unavailable
   /users/me/friend-organization:
     get:
       tags:
@@ -29701,13 +30144,13 @@ components:
     ChangePasswordRequest:
       type: object
       required:
-      - current_password
       - new_password
       - wrapped_private_key
       - key_derivation_salt
       properties:
         current_password:
           type: string
+          description: Required when `forgot_password` is false or omitted; must be omitted when `forgot_password` is true.
         new_password:
           type: string
           minLength: 12
@@ -29726,6 +30169,59 @@ components:
         mfa_code:
           type: string
           description: Required when MFA is enabled. A TOTP code, a backup code, or a WebAuthn inline token minted with purpose `account.password_change`; a token minted for any other purpose is refused as an invalid code.
+        forgot_password:
+          type: boolean
+          description: Use inline forgot-password verification (`supplemental_mfa` required; `current_password` forbidden).
+        e2ee_reset:
+          type: boolean
+          description: Reset E2EE key material and clear stale password-derived sync domains. Allowed only when `forgot_password` is true.
+        public_key:
+          type: string
+          description: Base64-encoded replacement E2EE public key. Required when `e2ee_reset` is true.
+        acknowledge_data_loss:
+          type: boolean
+          description: Must be true when `e2ee_reset` is true.
+        supplemental_mfa:
+          type: object
+          description: Out-of-band proof required when `forgot_password` is true.
+          required:
+          - method
+          properties:
+            method:
+              type: string
+              enum:
+              - sso_reauth
+              - email_code
+              - totp
+              - webauthn
+              - phone
+            code:
+              type: string
+            challenge_id:
+              type: string
+              format: uuid
+            sso_reauth_token:
+              type: string
+        secondary_challenge_id:
+          type: string
+          format: uuid
+          description: Active secondary MFA challenge ID returned on a risky-device `403 secondary_mfa_required`.
+        secondary_mfa:
+          type: object
+          description: Secondary factor required on risky devices.
+          required:
+          - method
+          - code
+          properties:
+            method:
+              type: string
+              enum:
+              - totp
+              - webauthn
+              - backup_email
+              - phone
+            code:
+              type: string
         presence_override:
           description: 'Required when a Custom Status exception preference exists.
             Omitting this property asserts that no preference row exists; if one does,

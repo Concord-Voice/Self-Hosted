@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/accountrecovery"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/age"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/auth"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/credepoch"
@@ -129,6 +130,14 @@ type Handler struct {
 
 	// authorityEnroller backs the key enrollment routes. Nil answers 404.
 	authorityEnroller AuthorityEnroller
+
+	// accountRecovery backs the 24-hour recovery window, cooldown checks,
+	// risky-device challenges, and post-commit notices. Nil preserves legacy
+	// behavior in tests that do not wire recovery.
+	accountRecovery *accountrecovery.Service
+	secondaryMFA    SecondaryMFAChecker
+	emailService    VerificationMailer
+	securityEvents  securityevent.Emitter
 }
 
 // NewHandler creates a new user handler.
@@ -1729,14 +1738,21 @@ type changePasswordPresenceOverride struct {
 
 // ChangePasswordRequest represents a request to change password.
 type ChangePasswordRequest struct {
-	CurrentPassword   string                          `json:"current_password" binding:"required"`
-	NewPassword       string                          `json:"new_password" binding:"required"`
-	WrappedPrivateKey string                          `json:"wrapped_private_key" binding:"required"`
-	KeyDerivationSalt string                          `json:"key_derivation_salt" binding:"required"`
-	KeyDerivationAlg  string                          `json:"key_derivation_alg"` // "pbkdf2" or "argon2id"
-	MFACode           string                          `json:"mfa_code"`           // Required when MFA is enabled
-	PresenceOverride  *changePasswordPresenceOverride `json:"presence_override"`
-	SyncDomains       *changePasswordSyncDomains      `json:"sync_domains"`
+	CurrentPassword      string                          `json:"current_password"`
+	NewPassword          string                          `json:"new_password" binding:"required"`
+	WrappedPrivateKey    string                          `json:"wrapped_private_key" binding:"required"`
+	KeyDerivationSalt    string                          `json:"key_derivation_salt" binding:"required"`
+	KeyDerivationAlg     string                          `json:"key_derivation_alg"` // "pbkdf2" or "argon2id"
+	MFACode              string                          `json:"mfa_code"`           // Required when MFA is enabled
+	PresenceOverride     *changePasswordPresenceOverride `json:"presence_override"`
+	SyncDomains          *changePasswordSyncDomains      `json:"sync_domains"`
+	ForgotPassword       bool                            `json:"forgot_password"`
+	E2EEReset            bool                            `json:"e2ee_reset"`
+	PublicKey            string                          `json:"public_key"`
+	AcknowledgeDataLoss  bool                            `json:"acknowledge_data_loss"`
+	SupplementalMFA      *SupplementalMFACredential      `json:"supplemental_mfa"`
+	SecondaryChallengeID string                          `json:"secondary_challenge_id"`
+	SecondaryMFA         *SecondaryMFACredential         `json:"secondary_mfa"`
 }
 
 // changePasswordDomainRotation is one password-derived sync domain's CAS
@@ -2249,16 +2265,21 @@ func rotateLinkPreviewPolicy(ctx context.Context, tx *sql.Tx, userID uuid.UUID, 
 }
 
 type passwordChangeExecution struct {
-	userID          uuid.UUID
-	currentPassword string
-	mfaCode         string
-	mfaCharged      bool
-	newHash         string
-	wrappedKey      []byte
-	salt            []byte
-	kdAlg           string
-	rotation        *changePasswordPresenceOverride
-	domains         *changePasswordSyncDomains
+	userID               uuid.UUID
+	currentPassword      string
+	mfaCode              string
+	mfaCharged           bool
+	newHash              string
+	wrappedKey           []byte
+	salt                 []byte
+	kdAlg                string
+	rotation             *changePasswordPresenceOverride
+	domains              *changePasswordSyncDomains
+	familyID             string
+	risky                bool
+	secondaryChallengeID string
+	secondaryMFA         *SecondaryMFACredential
+	phoneVerified        bool
 }
 
 // errCommitAmbiguous marks a password-change failure where tx.Commit itself
@@ -2271,8 +2292,10 @@ type passwordChangeOutcome struct {
 	presenceOverrideVersion int
 	domainVersions          map[string]int // nil when domains == nil (legacy request)
 	// owners is set even on an ambiguous commit so the caller can still fence.
-	owners      []loginfamily.DeliveryOwner
-	mfaVerified bool
+	owners             []loginfamily.DeliveryOwner
+	mfaVerified        bool
+	recoveryOpened     bool
+	recoveryRecipients []string
 }
 
 // closeCredentialFamilies synchronously fences the families a credential
@@ -2348,14 +2371,51 @@ func (h *Handler) executePasswordChange(ctx context.Context, change passwordChan
 	if err != nil {
 		return outcome, err
 	}
+	if h.accountRecovery != nil {
+		if err := accountrecovery.EnforceChangeAllowedTx(ctx, tx, change.userID.String(), true); err != nil {
+			return outcome, &recoveryStateError{cause: err}
+		}
+	}
 	// Keep transactional factor consumption ahead of family capture.
-	mfaVerified, err := h.verifyStepUpWithLockedUser(
+	mfaVerified, primaryMethod, err := h.verifyStepUpWithMethodLockedUser(
 		ctx, tx, change.userID, stepup.PurposePasswordChange, change.currentPassword, change.mfaCode, change.mfaCharged,
 	)
 	if err != nil {
 		return outcome, err
 	}
 	outcome.mfaVerified = mfaVerified
+
+	if h.accountRecovery != nil && change.risky {
+		var epoch string
+		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(credential_epoch, '') FROM users WHERE id = $1`, change.userID).Scan(&epoch); err != nil {
+			return outcome, fmt.Errorf("read credential epoch: %w", err)
+		}
+		var consumed []string
+		if mfaVerified {
+			if primaryMethod != "" {
+				consumed = append(consumed, primaryMethod)
+			} else if h.secondaryMFA == nil {
+				var methods []string
+				if err := tx.QueryRowContext(ctx, `SELECT mfa_methods FROM users WHERE id = $1`, change.userID).Scan(pq.Array(&methods)); err == nil && len(methods) > 0 {
+					consumed = append(consumed, methods[0])
+				}
+			}
+		}
+		status, body, cause := h.handleRiskyDeviceSecondaryMFATx(
+			ctx, tx, change.userID, epoch, change.familyID,
+			accountrecovery.ActionPasswordChangeSecondary, consumed,
+			change.secondaryChallengeID, change.secondaryMFA, change.phoneVerified,
+		)
+		if status != 0 {
+			if body["code"] == errCodeSecondaryMFARequired {
+				if commitErr := tx.Commit(); commitErr != nil {
+					return outcome, fmt.Errorf("commit secondary MFA challenge: %w", commitErr)
+				}
+				h.enrichSecondaryMFAPhoneOffer(ctx, change.userID.String(), body)
+			}
+			return outcome, &stepUpReauthenticationError{status: status, body: body, cause: cause}
+		}
+	}
 
 	// Capture families before any domain mutation; the epoch parent owns them.
 	owners, err := rotateCredentialFamiliesTx(ctx, tx, change.userID, userAuthority, fenceOp)
@@ -2378,6 +2438,18 @@ func (h *Handler) executePasswordChange(ctx context.Context, change passwordChan
 	outcome.presenceOverrideVersion = presenceOverrideVersion
 	if err := rotateLinkPreviewPolicy(ctx, tx, change.userID, change.domains, domainVersions); err != nil {
 		return passwordChangeOutcome{}, err
+	}
+	if h.accountRecovery != nil {
+		recoveryRes, err := accountrecovery.OpenRecoveryWindowTx(ctx, tx, accountrecovery.OpenWindowInput{
+			UserID:          change.userID.String(),
+			TriggerKind:     accountrecovery.TriggerPasswordChange,
+			NewPasswordHash: change.newHash,
+		})
+		if err != nil {
+			return passwordChangeOutcome{}, fmt.Errorf("open recovery window: %w", err)
+		}
+		outcome.recoveryOpened = true
+		outcome.recoveryRecipients = recoveryRes.NoticeRecipients
 	}
 	if _, err := tx.ExecContext(
 		ctx,
@@ -2410,6 +2482,12 @@ func (h *Handler) executePasswordChange(ctx context.Context, change passwordChan
 // respondChangePasswordError maps executePasswordChange failures onto their
 // stable HTTP shapes (step-up reauth, presence conflict, domain conflict, 500).
 func (h *Handler) respondChangePasswordError(c *gin.Context, err error) {
+	var recErr *recoveryStateError
+	if errors.As(err, &recErr) {
+		if h.respondRecoveryStateError(c, recErr.cause, securityevent.RouteUserPasswordChange) {
+			return
+		}
+	}
 	var reauthErr *stepUpReauthenticationError
 	if errors.As(err, &reauthErr) {
 		c.JSON(reauthErr.status, reauthErr.body)
@@ -2460,6 +2538,10 @@ func (h *Handler) ChangePassword(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Current password, new password, and re-wrapped keys are required"})
 		return
 	}
+	if status, msg := validateChangePasswordRequest(&req); status != 0 {
+		c.JSON(status, gin.H{"error": msg})
+		return
+	}
 	if err := validateChangePasswordPresenceOverride(req.PresenceOverride); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid presence_override"})
 		return
@@ -2480,27 +2562,61 @@ func (h *Handler) ChangePassword(c *gin.Context) {
 		return
 	}
 
-	passwordHash, status, msg := h.verifyCurrentPassword(userID, req.CurrentPassword, errMsgFailedChangePassword)
-	if status != 0 {
-		c.JSON(status, gin.H{"error": msg})
-		return
-	}
-
 	uid := userID.(string)
 	parsedUID, parseErr := uuid.Parse(uid)
 	if parseErr != nil {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": errMsgUnauthorized})
 		return
 	}
+
+	if req.ForgotPassword {
+		h.handleForgotPasswordChange(c, parsedUID, req, wrappedKeyBytes, saltBytes)
+		return
+	}
+
+	passwordHash, status, msg := h.verifyCurrentPassword(userID, req.CurrentPassword, errMsgFailedChangePassword)
+	if status != 0 {
+		c.JSON(status, gin.H{"error": msg})
+		return
+	}
+
 	newHash, status, msg := h.validateNewPassword(req.NewPassword, passwordHash)
 	if status != 0 {
 		c.JSON(status, gin.H{"error": msg})
 		return
 	}
-	charge, ok := h.chargeDangerousMFA(c, parsedUID.String(), req.MFACode)
+	secCode := ""
+	if req.SecondaryMFA != nil {
+		secCode = req.SecondaryMFA.Code
+	}
+	charge, ok := h.chargeAnyMFACode(c, parsedUID.String(), req.MFACode, secCode)
 	mfaCharged := charge.Made()
 	if !ok {
 		return
+	}
+
+	var secPhoneVerified bool
+	if h.accountRecovery != nil && h.secondaryMFA != nil && req.SecondaryMFA != nil && normalizeFactorMethod(req.SecondaryMFA.Method) == "phone" {
+		var currentEpoch string
+		_ = h.db.QueryRowContext(c.Request.Context(), `SELECT COALESCE(credential_epoch, '') FROM users WHERE id = $1`, parsedUID).Scan(&currentEpoch)
+		v, pErr := h.secondaryMFA.CheckPhoneSecondaryMFA(c.Request.Context(), parsedUID.String(), req.SecondaryChallengeID, currentEpoch, req.SecondaryMFA.Code)
+		if pErr != nil {
+			h.log.Error("Phone secondary verification failed", "error", pErr)
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": errMsgMFAVerificationFailed})
+			return
+		}
+		secPhoneVerified = v
+	}
+
+	var risk accountrecovery.DeviceRiskResult
+	if h.accountRecovery != nil {
+		riskResult, riskErr := h.assessPasswordChangeRisk(c, parsedUID)
+		if riskErr != nil {
+			h.log.Warn("Device risk check failed closed", "error_class", "risk_db_error")
+			risk = accountrecovery.DeviceRiskResult{Risky: true, Reason: accountrecovery.RiskReasonDBError}
+		} else {
+			risk = riskResult
+		}
 	}
 
 	kdAlg := req.KeyDerivationAlg
@@ -2521,16 +2637,21 @@ func (h *Handler) ChangePassword(c *gin.Context) {
 	}
 
 	outcome, err := h.executePasswordChange(c.Request.Context(), passwordChangeExecution{
-		userID:          parsedUID,
-		currentPassword: req.CurrentPassword,
-		mfaCode:         req.MFACode,
-		mfaCharged:      mfaCharged,
-		newHash:         newHash,
-		wrappedKey:      wrappedKeyBytes,
-		salt:            saltBytes,
-		kdAlg:           kdAlg,
-		rotation:        req.PresenceOverride,
-		domains:         req.SyncDomains,
+		userID:               parsedUID,
+		currentPassword:      req.CurrentPassword,
+		mfaCode:              req.MFACode,
+		mfaCharged:           mfaCharged,
+		newHash:              newHash,
+		wrappedKey:           wrappedKeyBytes,
+		salt:                 saltBytes,
+		kdAlg:                kdAlg,
+		rotation:             req.PresenceOverride,
+		domains:              req.SyncDomains,
+		familyID:             h.resolveLoginFamilyID(c.Request.Context(), c, parsedUID),
+		risky:                risk.Risky,
+		secondaryChallengeID: req.SecondaryChallengeID,
+		secondaryMFA:         req.SecondaryMFA,
+		phoneVerified:        secPhoneVerified,
 	}, fenceOp)
 	settleCredentialFence(c.Request.Context(), fenceOp, err)
 	if err == nil || errors.Is(err, errCommitAmbiguous) {
@@ -2546,6 +2667,20 @@ func (h *Handler) ChangePassword(c *gin.Context) {
 	}
 	if outcome.mfaVerified {
 		h.clearDangerousMFA(c, parsedUID.String())
+	}
+	if outcome.recoveryOpened && h.accountRecovery != nil {
+		h.emitSecurityEvent(c.Request.Context(), securityevent.Event{
+			EventType:     securityevent.EventSecurityControl,
+			Outcome:       securityevent.OutcomeSuccess,
+			Severity:      securityevent.SeverityMedium,
+			ReasonCode:    securityevent.ReasonRecoveryEligibleOpened,
+			AuthMethod:    securityevent.AuthPassword,
+			RouteTemplate: securityevent.RouteUserPasswordChange,
+		})
+		h.accountRecovery.NotifyRecoveryWindowOpened(c.Request.Context(), accountrecovery.NoticeInput{
+			Recipients: outcome.recoveryRecipients,
+			ChangeKind: "password",
+		})
 	}
 
 	// No domain broadcasts: old-key clients reauthenticate through terminal

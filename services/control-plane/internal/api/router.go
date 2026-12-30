@@ -12,6 +12,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/accountrecovery"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/activepresence"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/admin"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/auth"
@@ -43,6 +44,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/mfa"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/middleware"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/notifications"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/oauth"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/opsmetrics"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/ownership"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/phoneverify"
@@ -849,6 +851,59 @@ func requireAuditWriterWired(log *logger.Logger, membersH *members.Handler, voic
 	}
 }
 
+type accountRecoveryWiring struct {
+	db             *sql.DB
+	redis          *redis.Client
+	emailSvc       *email.Service
+	cfg            *config.Config
+	securityEvents securityevent.Emitter
+	log            *logger.Logger
+	mfaHandler     *mfa.Handler
+	usersHandler   *users.Handler
+	oauthHandler   *oauth.Handler
+	authHandler    *auth.Handler
+	hub            *websocket.Hub
+}
+
+// wireAccountRecovery constructs the shared accountrecovery.Service and wires
+// it into the MFA, users, and OAuth handlers. Extracted from NewRouter to keep
+// its cognitive complexity within bounds.
+func wireAccountRecovery(w accountRecoveryWiring) {
+	acctRecovery := accountrecovery.NewService(
+		w.db,
+		w.redis,
+		w.emailSvc,
+		w.cfg.RecoveryPortalURL,
+		w.securityEvents,
+		w.log,
+	)
+
+	w.mfaHandler.SetAccountRecovery(acctRecovery)
+	w.mfaHandler.SetTokenPairIssuer(w.authHandler)
+	w.mfaHandler.SetSessionDisconnector(w.hub)
+	w.mfaHandler.SetInstanceType(w.cfg.InstanceType)
+
+	w.usersHandler.SetAccountRecovery(acctRecovery)
+	w.usersHandler.SetSecondaryMFAChecker(w.mfaHandler)
+	w.usersHandler.SetEmailService(w.emailSvc)
+	w.usersHandler.SetSecurityEvents(w.securityEvents)
+
+	w.oauthHandler.SetAccountRecovery(acctRecovery)
+	w.oauthHandler.SetSecurityEvents(w.securityEvents)
+}
+
+// requireAccountRecoveryWired fatal-exits when the MFA or users handler lacks
+// the account recovery service. Both fail closed at runtime, so surfacing an
+// unwired handler at boot prevents silent breakage on account changes.
+func requireAccountRecoveryWired(log *logger.Logger, mfaH *mfa.Handler, usersH *users.Handler) {
+	if mfaH == nil || !mfaH.HasAccountRecovery() {
+		log.Fatal("MFA handler has no account recovery service: primary email change routes require account recovery wiring")
+	}
+	if usersH == nil || !usersH.HasAccountRecovery() {
+		log.Fatal("users handler has no account recovery service: password change routes require account recovery wiring")
+	}
+}
+
 // authorityRelayHandler serves the cancel relay, or 404 when there is none.
 func authorityRelayHandler(relay http.Handler) gin.HandlerFunc {
 	if relay == nil {
@@ -1632,6 +1687,20 @@ func NewRouter(
 		})
 	oauthHandler := buildOAuthHandler(db, redis, cfg, authHandler, dependencies.AuthorityConfigured, log)
 	oauthHandler.SetServiceInvites(serviceInvitesSvc)
+	wireAccountRecovery(accountRecoveryWiring{
+		db:             db,
+		redis:          redis,
+		emailSvc:       emailSvc,
+		cfg:            cfg,
+		securityEvents: securityEvents,
+		log:            log,
+		mfaHandler:     mfaHandler,
+		usersHandler:   usersHandler,
+		oauthHandler:   oauthHandler,
+		authHandler:    authHandler,
+		hub:            hub,
+	})
+	requireAccountRecoveryWired(log, mfaHandler, usersHandler)
 
 	// Client attestation (#677, ADR-0010). When REQUIRE_CLIENT_ATTESTATION=false
 	// (self-hosted default), we still wire the surface so the verify endpoint
@@ -2666,6 +2735,17 @@ func NewRouter(
 				)
 			}
 
+			// Authenticated SSO re-authentication routes for sensitive account changes.
+			ssoReauthRoutes := protected.Group("/auth/sso/:provider")
+			ssoReauthRoutes.Use(
+				requireSSODeployment(cfg),
+				middleware.RateLimitByUserFailClosed(redis, 10, 15*time.Minute),
+			)
+			{
+				ssoReauthRoutes.POST("/reauth/begin", oauthHandler.ReauthBegin)
+				ssoReauthRoutes.POST("/reauth/complete", oauthHandler.ReauthComplete)
+			}
+
 			// User routes (GET /users/me is in the pendingOK group above)
 			userRoutes := protected.Group("/users")
 			{
@@ -2683,6 +2763,14 @@ func NewRouter(
 				userRoutes.POST("/me/email/confirm",
 					middleware.RateLimitByUser(redis, 10, 1*time.Minute),
 					mfaHandler.ChangePrimaryEmailConfirm,
+				)
+				userRoutes.POST("/me/account-change/secondary-mfa/send",
+					middleware.RateLimitByUserFailClosed(redis, 5, 15*time.Minute),
+					mfaHandler.SendAccountChangeSecondaryMFA,
+				)
+				userRoutes.POST("/me/password/forgot/send-code",
+					middleware.RateLimitByUserFailClosed(redis, 3, 15*time.Minute),
+					usersHandler.SendForgotPasswordEmailCode,
 				)
 
 				// Get E2EE keys (for password change re-wrapping)
@@ -4165,6 +4253,9 @@ var nightwatchFallbackEvents = map[securityevent.RouteTemplate]securityevent.Eve
 	securityevent.RouteRecoveryVerifyCode:        {EventType: securityevent.EventAuthentication, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonInvalidCredentials, AuthMethod: securityevent.AuthRecovery, RouteTemplate: securityevent.RouteRecoveryVerifyCode},
 	securityevent.RouteRecoveryResetPassword:     {EventType: securityevent.EventAuthentication, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonInvalidCredentials, AuthMethod: securityevent.AuthRecovery, RouteTemplate: securityevent.RouteRecoveryResetPassword},
 	securityevent.RouteRecoveryResetAccount:      {EventType: securityevent.EventAuthentication, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonInvalidCredentials, AuthMethod: securityevent.AuthRecovery, RouteTemplate: securityevent.RouteRecoveryResetAccount},
+	securityevent.RouteUserEmailBegin:            {EventType: securityevent.EventAuthentication, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonInvalidCredentials, RouteTemplate: securityevent.RouteUserEmailBegin},
+	securityevent.RouteUserEmailConfirm:          {EventType: securityevent.EventAuthentication, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonChallengeInvalid, RouteTemplate: securityevent.RouteUserEmailConfirm},
+	securityevent.RouteUserPasswordChange:        {EventType: securityevent.EventAuthentication, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonInvalidCredentials, RouteTemplate: securityevent.RouteUserPasswordChange},
 	securityevent.RouteServerMemberPatch:         {EventType: securityevent.EventPrivilegedAction, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonPrivilegedRouteDenied, RouteTemplate: securityevent.RouteServerMemberPatch},
 	securityevent.RouteServerMemberDelete:        {EventType: securityevent.EventPrivilegedAction, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonPrivilegedRouteDenied, RouteTemplate: securityevent.RouteServerMemberDelete},
 	securityevent.RouteServerBanCreate:           {EventType: securityevent.EventPrivilegedAction, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonPrivilegedRouteDenied, RouteTemplate: securityevent.RouteServerBanCreate},
@@ -4187,6 +4278,8 @@ var nightwatchRoutes = map[string]securityevent.RouteTemplate{
 	"POST /api/v1/auth/logout": securityevent.RouteAuthLogout, "POST /api/v1/auth/mfa/verify": securityevent.RouteAuthMFAVerify,
 	"POST /api/v1/auth/recovery/verify-code": securityevent.RouteRecoveryVerifyCode, "POST /api/v1/auth/recovery/reset-password": securityevent.RouteRecoveryResetPassword,
 	"POST /api/v1/auth/recovery/reset-account": securityevent.RouteRecoveryResetAccount, "DELETE /api/v1/sessions/:id": securityevent.RouteSessionDelete,
+	"POST /api/v1/users/me/email/begin": securityevent.RouteUserEmailBegin, "POST /api/v1/users/me/email/confirm": securityevent.RouteUserEmailConfirm,
+	"POST /api/v1/users/me/password": securityevent.RouteUserPasswordChange,
 	"POST /api/v1/sessions/revoke-all": securityevent.RouteSessionsRevokeAll, "PUT /api/v1/sessions/revocation-mode": securityevent.RouteSessionsRevocationMode,
 	"PATCH /api/v1/servers/:id/members/:user_id": securityevent.RouteServerMemberPatch, "DELETE /api/v1/servers/:id/members/:user_id": securityevent.RouteServerMemberDelete,
 	"POST /api/v1/servers/:id/bans/:user_id": securityevent.RouteServerBanCreate, "DELETE /api/v1/servers/:id/bans/:user_id": securityevent.RouteServerBanDelete,

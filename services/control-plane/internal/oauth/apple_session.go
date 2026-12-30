@@ -81,6 +81,10 @@ func (h *Handler) ProviderSession(c *gin.Context) {
 	if !ok {
 		return
 	}
+	if rec.Intent == ssoIntentReauth {
+		c.JSON(http.StatusUnauthorized, gin.H{"error_code": "invalid_state"})
+		return
+	}
 
 	// Per-provider id_token verification via concrete type-assertion.
 	// This avoids adding Exchange (or a new interface method) for what is

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/auth"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/credepoch"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/email"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/middleware"
 	dbtest "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
@@ -86,7 +87,7 @@ func TestBackupEmailsInternalClosedDBAndHelperErrors(t *testing.T) {
 
 	// Close a separate handle to trigger BeginTx/QueryContext errors.
 	require.NoError(t, db.Close())
-	h := &Handler{db: db, redis: rdb, log: logger.New("error")}
+	h := &Handler{db: db, redis: rdb, credFence: credepoch.New(db, rdb, logger.New("error")), log: logger.New("error")}
 	r := newBackupEmailInternalRouter(h, userID, "")
 
 	assert.Equal(t, http.StatusInternalServerError, doInternalReq(r, http.MethodGet, "/backup-emails", "").Code)
@@ -103,7 +104,7 @@ func TestBackupEmailsInternalClosedDBAndHelperErrors(t *testing.T) {
 	cid := uuid.NewString()
 	require.NoError(t, rdb.Set(context.Background(), redisKeyPrimaryEmailChangePfx+cid,
 		fmt.Sprintf("%s:new@b.test:%s", userID, hashCodeSHA256("123456")), time.Minute).Err())
-	assert.Equal(t, http.StatusInternalServerError, doInternalReq(r, http.MethodPost, "/email/confirm", `{"change_id":"`+cid+`","code":"123456"}`).Code)
+	assert.Equal(t, http.StatusServiceUnavailable, doInternalReq(r, http.MethodPost, "/email/confirm", `{"change_id":"`+cid+`","code":"123456"}`).Code)
 
 	// Closed DB with non-nil credFence hits beginEmailChangeFence -> 503.
 	hNilRedis := &Handler{log: logger.New("error")}
@@ -146,7 +147,7 @@ func TestBackupEmailsInternalRedisAndValidationEdges(t *testing.T) {
 	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
 	defer func() { _ = rdb.Close() }()
 
-	h := &Handler{db: db, redis: rdb, log: logger.New("error")}
+	h := &Handler{db: db, redis: rdb, credFence: credepoch.New(db, rdb, logger.New("error")), log: logger.New("error")}
 	r := newBackupEmailInternalRouter(h, userID, "")
 
 	// VerifyBackupEmail: malformed stored string and wrong userID prefix -> 400.
@@ -184,7 +185,7 @@ func TestBackupEmailsInternalRedisAndValidationEdges(t *testing.T) {
 	require.NoError(t, rdb.Set(ctx, lockKey, userID+":third@y.test:"+hashCodeSHA256("123456"), time.Minute).Err())
 	assert.Equal(t, http.StatusConflict, doInternalReq(r, http.MethodPost, "/backup-emails/"+bid+"/verify", `{"code":"123456"}`).Code)
 
-	// ChangePrimaryEmailConfirm with nil credFence: happy path + address taken race.
+	// ChangePrimaryEmailConfirm with real credFence: happy path + address taken race.
 	cidTaken := uuid.NewString()
 	require.NoError(t, rdb.Set(ctx, redisKeyPrimaryEmailChangePfx+cidTaken, userID+":"+otherEmail+":"+hashCodeSHA256("123456"), time.Minute).Err())
 	assert.Equal(t, http.StatusConflict, doInternalReq(r, http.MethodPost, "/email/confirm", `{"change_id":"`+cidTaken+`","code":"123456"}`).Code)

@@ -28,6 +28,7 @@ var recoveryTmpl = template.Must(template.ParseFS(templateFS, "templates/recover
 var recoveryKeyTmpl = template.Must(template.ParseFS(templateFS, "templates/recovery_key.html"))
 var ownershipTransferTmpl = template.Must(template.ParseFS(templateFS, "templates/ownership_transfer.html"))
 var accountErasureConfirmationTmpl = template.Must(template.ParseFS(templateFS, "templates/account_erasure_confirmation.html"))
+var accountChangeRecoveryNoticeTmpl = template.Must(template.ParseFS(templateFS, "templates/account_change_recovery_notice.html"))
 
 const (
 	errInvalidFromAddr = "invalid from address: %w"
@@ -183,6 +184,53 @@ func (s *Service) SendAccountErasureConfirmation(to, confirmationURL string) err
 	return s.sendTemplatedEmail(to, "Confirm your Concord account erasure", accountErasureConfirmationTmpl, struct {
 		ConfirmationURL template.URL
 	}{ConfirmationURL: safeURL})
+}
+
+// SendAccountChangeRecoveryNotice sends a tokenless security notice informing
+// the user that their primary email or password was changed and that they have
+// 24 hours to enter Recovery Mode if unauthorized. changeKind must be "email"
+// or "password". portalURL, when non-empty, must be a static HTTPS URL with no
+// userinfo, query parameters, or fragment.
+func (s *Service) SendAccountChangeRecoveryNotice(to, changeKind, portalURL string) error {
+	if s.devMode {
+		return ErrDeliveryNotConfigured
+	}
+	var changeLabel, subject string
+	switch changeKind {
+	case "email":
+		changeLabel = "primary email address"
+		subject = "Security alert: your Concord Voice email was changed"
+	case "password":
+		changeLabel = "password"
+		subject = "Security alert: your Concord Voice password was changed"
+	default:
+		return errors.New("invalid account change kind")
+	}
+	if err := validateRecoveryPortalURL(portalURL); err != nil {
+		return err
+	}
+	return s.sendTemplatedEmail(to, subject, accountChangeRecoveryNoticeTmpl, struct {
+		ChangeLabel string
+		PortalURL   string
+	}{
+		ChangeLabel: changeLabel,
+		PortalURL:   portalURL,
+	})
+}
+
+func validateRecoveryPortalURL(raw string) error {
+	if raw == "" {
+		return nil
+	}
+	if strings.ContainsAny(raw, "\x00\r\n") {
+		return errors.New("invalid recovery portal URL")
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Scheme != "https" || parsed.Host == "" ||
+		parsed.User != nil || parsed.RawQuery != "" || parsed.ForceQuery || parsed.Fragment != "" {
+		return errors.New("invalid recovery portal URL")
+	}
+	return nil
 }
 
 // accountErasureConfirmationURL validates the only custom-protocol link this

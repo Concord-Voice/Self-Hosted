@@ -152,6 +152,39 @@ func TestWriterAcceptsAuthorityEnrollReasons(t *testing.T) {
 	})
 }
 
+func TestWriterAcceptsAccountChangeRecoveryReasonsAndRoutes(t *testing.T) {
+	cases := []struct {
+		reason ReasonCode
+		wire   string
+		route  RouteTemplate
+	}{
+		{ReasonRecoveryEligibleOpened, "recovery_eligible_opened", RouteUserEmailConfirm},
+		{ReasonRiskyDeviceSecondaryMFATriggered, "risky_device_secondary_mfa_triggered", RouteUserEmailBegin},
+		{ReasonRiskyDeviceSecondaryMFAExhausted, "risky_device_secondary_mfa_exhausted", RouteUserPasswordChange},
+		{ReasonPostRecoveryCooldownEnforced, "post_recovery_cooldown_enforced", RouteUserPasswordChange},
+	}
+	for _, tc := range cases {
+		t.Run(tc.wire, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "events.jsonl")
+			clock := newFakeClock(time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC))
+			w := newWriter(path, ServiceControlPlane, nil, clock.Now, newUUIDv4)
+			w.Emit(context.Background(), Event{
+				EventType:     EventSecurityControl,
+				Outcome:       OutcomeSuccess,
+				Severity:      SeverityMedium,
+				ReasonCode:    tc.reason,
+				RouteTemplate: tc.route,
+			})
+			clock.Advance(time.Second)
+			require.NoError(t, w.Close())
+			require.Zero(t, w.Health().ValidationFailures)
+			line := readOneJSONLine(t, path)
+			require.Equal(t, tc.wire, line["reason_code"])
+			require.Equal(t, string(tc.route), line["route_template"])
+		})
+	}
+}
+
 func TestWriterRejectsUnknownEnumAndEvidence(t *testing.T) {
 	w := newWriter(filepath.Join(t.TempDir(), "events.jsonl"), ServiceControlPlane, nil, time.Now, newUUIDv4)
 	w.Emit(context.Background(), Event{EventType: EventType("unknown")})

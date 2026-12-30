@@ -18,6 +18,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/accountrecovery"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/activepresence"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/admin"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/api"
@@ -1363,7 +1364,13 @@ func runCleanupWithLoginFamilySweep(ctx context.Context, db *sql.DB, redisClient
 		log.Info("Cleanup: purged expired phone MFA artifacts", logKeyCount, phoneResult.Total())
 	}
 
-	// Task 8: Retire eligible login-family evidence on its own bounded budget.
+	// Task 8: Sweep expired account recovery artifacts without aborting the
+	// remaining cleanup steps on error.
+	if err := accountrecovery.SweepExpired(taskCtx, db); err != nil {
+		log.Error("Cleanup: failed to sweep expired account recovery artifacts", "failure_class", "account_recovery_sweep_failed")
+	}
+
+	// Task 9: Retire eligible login-family evidence on its own bounded budget.
 	// The adapter owns bounded pages and complete-unit commits.
 	familyCtx, familyCancel := context.WithTimeout(ctx, loginFamilySweepBudget)
 	result, sweepErr := sweep(familyCtx, db, 100)
