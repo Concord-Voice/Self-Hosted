@@ -302,8 +302,6 @@ const matchLeaseSQL = `SELECT o.obligation_id
           AND g.storage_key=$10 AND g.immutable_generation=$11 AND g.upload_id IS NOT DISTINCT FROM $12::text
           AND g.completion_revoked_at IS NOT NULL`
 
-const lockLeaseSQL = matchLeaseSQL + ` FOR UPDATE OF o,g,r`
-
 func (l Lease) matchArgs(state string) []any {
 	g := l.Generation
 	return []any{l.ObligationID, l.Owner, l.Token, l.OperationID, g.GenerationID, g.FileID, g.ArtifactKind,
@@ -312,14 +310,22 @@ func (l Lease) matchArgs(state string) []any {
 
 // lockExactLease locks the file before its reclaim rows, in the order that
 // StageLastLink uses. The file row can be gone already: deleting its parent
-// does not end the obligation to remove the object.
+// does not end the obligation to remove the object. The lease is checked in a
+// later statement, so it is read as it stands once the locks are held.
 func lockExactLease(ctx context.Context, tx *sql.Tx, lease Lease, state string) error {
 	var id uuid.UUID
 	err := tx.QueryRowContext(ctx, `SELECT id FROM media_files WHERE id=$1 FOR UPDATE`, lease.Generation.FileID).Scan(&id)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return fmt.Errorf("lock erasure media file: %w", err)
 	}
-	return leaseResult(tx.QueryRowContext(ctx, lockLeaseSQL, lease.matchArgs(state)...))
+	if _, err := tx.ExecContext(ctx, `SELECT o.obligation_id
+        FROM erasure_media_reclaim_obligations o
+        JOIN erasure_media_generation_registry g ON g.generation_id=o.generation_id
+        JOIN erasure_media_reclaim_states r ON r.file_id=g.file_id AND r.operation_id=o.operation_id
+        WHERE o.obligation_id=$1 FOR UPDATE OF o,g,r`, lease.ObligationID); err != nil {
+		return fmt.Errorf("lock erasure media lease: %w", err)
+	}
+	return leaseResult(tx.QueryRowContext(ctx, matchLeaseSQL, lease.matchArgs(state)...))
 }
 
 func leaseResult(row *sql.Row) error {

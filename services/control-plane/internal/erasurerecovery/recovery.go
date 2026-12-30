@@ -279,7 +279,7 @@ func validateEvents(events []erasurejournal.Event, binding Binding) error {
 		if !event.SupportedKind() {
 			return ErrUnsupportedEvent
 		}
-		if !event.WellFormed() || (event.Kind == "disposal" && !validateDisposal(event, disposals)) {
+		if !event.WellFormed() || !validateDisposal(event, disposals) {
 			return ErrCoverage
 		}
 		if seen[event.ID] || !follows(event, last[event.OperationID]) {
@@ -309,10 +309,11 @@ func follows(event, prior erasurejournal.Event) bool {
 }
 
 // validateDisposal checks a well-formed disposal against earlier attempts.
+// Other kinds have nothing to check here.
 func validateDisposal(event erasurejournal.Event, disposals map[uuid.UUID]erasurejournal.Event) bool {
 	// A fenced abort consumes only the stream position. It cannot change
 	// the last committed attempt or authorize a provider operation.
-	if event.Aborted {
+	if event.Kind != "disposal" || event.Aborted {
 		return true
 	}
 	prior, found := disposals[event.ObligationID]
