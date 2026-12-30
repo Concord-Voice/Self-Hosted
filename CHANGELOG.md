@@ -74,7 +74,7 @@ A new account can enroll its E2EE key with the account authority, and the server
 
 ### Fixed
 
-- **Accounts:** Confirming a new primary email no longer signs you out of the app you used. The server now returns new session tokens with the confirmation, as it does for a password change; your other sessions still end. Apps must store the new tokens to benefit.
+- **Accounts:** Confirming a new primary email no longer signs you out of the app you used. The server now returns new session tokens with the confirmation, as it does for a password change; you still sign in again in your other apps. If you turn on multi-factor authentication after you start an email change, start the change again. Apps must store the new tokens to benefit.
 - **Host Agent** can start its audit log on Ubuntu systems where the syslog group can write to `/var/log`. Existing trusted audit records and the backup interval survive upgrades.
 - **Phone verification:** When the phone routes' provider refuses to send a code, the number is no longer reserved for 24 hours. The response now has a `code` that says whether to use another number, use another route, wait, or opt in again.
 - **Feedback:** The hosted service now refuses a bug report screenshot only when its main disk is 90% full, not 75%.

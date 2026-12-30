@@ -1,7 +1,9 @@
 /**
  * The post-rotation continuation token pair (#2201 / PR #2397), appended
- * best-effort by the server to a committed ChangePassword or ReplaceMyKeys
- * response (`internal/users/handlers.go:1630`).
+ * best-effort by the server to a committed ChangePassword, ReplaceMyKeys or
+ * ChangePrimaryEmailConfirm response (`appendContinuationPair` in
+ * `internal/users/handlers.go`, `appendEmailChangeContinuation` in
+ * `internal/mfa/backup_emails.go`).
  *
  * ABSENCE IS A SECURITY OUTCOME, NOT AN ERROR. The server omits the fields when
  * a concurrent destructive flow advanced the credential epoch in the post-commit
@@ -22,7 +24,7 @@ function nonEmptyString(value: unknown): value is string {
 }
 
 /**
- * All-or-nothing. `appendContinuationPair` sets all three fields or none, so a
+ * All-or-nothing. The server sets all three fields or none, so a
  * partial set means a proxy stripped a field or the server is version-skewed —
  * both fail closed.
  *

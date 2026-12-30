@@ -70,11 +70,12 @@ type ssoLinkProof struct{ verifiedMethod string }
 // but we re-read in case the user later flips a flag via a recovery flow.
 // #2450: the locked read and the refresh INSERT run in ONE transaction holding
 // the users row FOR NO KEY UPDATE — the same lock the four destructive resets
-// take (ChangePassword / ReplaceMyKeys / RecoveryResetPassword /
-// RecoveryResetAccount). The unbound provider-assertion path relies on that
-// lock to order itself with resets. CompleteLink captures the password's
-// verified epoch and uses IssueAccessAndRefreshBound to compare it inside this
-// same transaction before minting.
+// (ChangePassword / ReplaceMyKeys / RecoveryResetPassword /
+// RecoveryResetAccount) and a primary email change take. The unbound
+// provider-assertion path relies on that lock to order itself with resets.
+// CompleteLink captures the password's verified epoch and uses
+// IssueAccessAndRefreshBound to compare it inside this same transaction before
+// minting.
 //
 // Scope boundary: a lock only orders actors that take it. The standalone bulk
 // revocation flows in #2457 and #2460 now take this same user-row lock through

@@ -78,7 +78,7 @@ func TestBackupEmailsInternalClosedDBAndHelperErrors(t *testing.T) {
 	assert.Equal(t, http.StatusInternalServerError, status)
 	status, _ = validateMatureBackupTargetTx(context.Background(), tx, userID, uuid.NewString())
 	assert.Equal(t, http.StatusInternalServerError, status)
-	status, _ = applyPrimaryEmailChangeTx(context.Background(), tx, userID, "a@b.test", "", false, nil)
+	status, _ = applyPrimaryEmailChangeTx(context.Background(), tx, userID, "a@b.test", "", "", nil)
 	assert.Equal(t, http.StatusInternalServerError, status)
 
 	mr := miniredis.RunT(t)
