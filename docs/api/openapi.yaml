@@ -17284,6 +17284,7 @@ paths:
                   description: The step-up consumer route the token will be spent on (server enum `stepup.Purpose`, one value per route).
                   enum:
                   - mfa_settings.totp_setup
+                  - mfa_settings.totp_rotate
                   - mfa_settings.totp_disable
                   - mfa_settings.webauthn_register
                   - mfa_settings.webauthn_delete

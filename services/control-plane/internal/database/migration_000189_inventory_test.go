@@ -131,8 +131,10 @@ var agInventory = map[string]map[string]agColumn{
 		"enabled":           {Class: agMaterial, Change: `TRUE`},
 		"confirmed":         {Class: agMaterial, Change: `TRUE`},
 		"backup_codes_hash": {Class: agNonMaterial, Change: `ARRAY['h']`}, // H4-a: a backup set gets its own maturity in PR6's user_backup_code_sets
-		"backup_codes_used": {Class: agNonMaterial, Change: `ARRAY[TRUE]`},
-		"created_at":        {Class: agNonMaterial, Change: agEarlierT},
+		"backup_codes_used":  {Class: agNonMaterial, Change: `ARRAY[TRUE]`},
+		"authenticator_name": {Class: agNonMaterial, Change: `'Work App'`},
+		"last_used_at":       {Class: agNonMaterial, Change: `now()`},
+		"created_at":         {Class: agNonMaterial, Change: agEarlierT},
 		"verified_at":       {Class: agNonMaterial, Change: `now()`},
 		"confirmed_at":      {Class: agNonMaterial, Change: `now()`},
 		"updated_at":        {Class: agNonMaterial, Change: agEarlierT},

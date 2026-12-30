@@ -89,7 +89,7 @@ ALTER TABLE users ADD COLUMN status VARCHAR(20) DEFAULT 'active';
 ALTER TABLE users DROP COLUMN IF EXISTS status;
 ```
 
-## Existing Migrations (000001–000284)
+## Existing Migrations (000001–000286)
 
 Migrations 000243–000244 add custom vanity invite links (`server_vanity_invites`, `server_vanity_invite_holdbacks`, the `BEFORE DELETE ON servers` holdback trigger `record_deleted_server_vanity_holdback`, and the concurrent `idx_server_invites_lower_code` index). The 000243 down migration refuses while any active/in-grace slug or unexpired holdback remains.
 
@@ -98,6 +98,8 @@ Migrations 000243–000244 add custom vanity invite links (`server_vanity_invite
 
 | # | Name | Tables/Changes |
 | --- | --- | --- |
+| 000286 | validate_totp_name_check | Validates the `NOT VALID` `authenticator_name` CHECK constraint added in `000285`. Down migration is a no-op. |
+| 000285 | add_totp_name_and_last_used | Adds `authenticator_name` (`TEXT NOT NULL DEFAULT 'Authenticator App'`, `NOT VALID` 1–64 trimmed rune/no-control-char CHECK) and nullable `last_used_at TIMESTAMPTZ` to `user_mfa_totp`. |
 | 000284 | validate_service_admission_invite_fks | Validates all `NOT VALID` foreign-key constraints on `service_roles` and `service_invites` created in `000283` in a separate transaction (`SHARE UPDATE EXCLUSIVE`). Down migration is a no-op. |
 | 000283 | service_admission_invites | Adds dedicated `service_roles` and `service_invites` ledger (with inline 1:1 reservation state, terminal immutability trigger, `owner_bootstrap` CLI-only CHECK, single-owner/single-live-bootstrap partial unique indexes, and `000229`/`000230` runtime-role hardening revoking `DELETE`) for Self-Hosted#115. Guarded down migration locks both tables `ACCESS EXCLUSIVE` before verifying emptiness; force-recovery clean version is `283` (never `282`). |
 | 000282 | add_dm_expiration_backfill_author | Adds nullable `dm_conversations.expiration_backfill_author_id` so 1:1 DM retroactive expiration backfills remain scoped to the acting participant across resumed batches; guarded down refuses while any author-scoped marker is non-NULL. |
