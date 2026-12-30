@@ -1240,9 +1240,13 @@ control plane's record of an account's E2EE key enrollment with the account auth
 ## Split credential storage (migration 000261)
 
 000261 adds the storage for the split login credential of ADR-0051 (design:
-`docs/superpowers/specs/2026-12-24-split-credential-server-design.md` § 2). No route reads
-or writes the account columns yet.
+`docs/superpowers/specs/2026-12-24-split-credential-server-design.md` § 2).
 
+- **The one writer.** Only `splitcredential.WriteTx` changes the password hash of an existing
+  account. Password change, key replacement and both recovery resets call it under the users
+  row lock, before they write `public_keys`. A legacy account keeps its legacy write; a split
+  account needs a descriptor for the next generation and for the account key the client read.
+  Nothing moves a legacy account to the split credential yet.
 - **The `users` columns.** `credential_protocol` (`legacy` or `split-auth-wrap-v1`),
   `credential_descriptor` and `credential_generation`. A legacy account has no descriptor
   and generation 0; a split account has a descriptor and a generation from 1. The defaults
@@ -1282,6 +1286,23 @@ or writes the account columns yet.
   `migrate -command=force -force-version=260`, then migrate again. A refused or failed down
   leaves **260 dirty** with the schema still at 261: confirm that `server_identity` exists,
   then `migrate -command=force -force-version=261`, never 260.
+
+## Used authority realms (migration 000288)
+
+`authority_realms` records the account authority realms that must not be used again. Rows are
+only ever added: by the up (a server id that exists already), by
+the control plane at startup (the configured authority) and by
+`infrastructure/deploy/selfhost-authority.sh` (a new setup, before the authority starts, and
+every `concord-selfhost up` for the authority on that host).
+The setup takes `server_identity.credential_realm` while the table does not hold it, and a
+random realm after that, because a second authority has other root keys. **Never delete a
+row.** The runtime role set holds SELECT and INSERT only.
+
+- **Down.** It is unguarded. The next up records the server id as used, so a later setup
+  takes a new realm, never an old one with new keys.
+- **Recovery.** After a failed up, confirm that `authority_realms` is absent, run
+  `migrate -command=force -force-version=287`, then migrate again. A failed down leaves 287 dirty with the schema still at 288: confirm that
+  `authority_realms` exists, then `migrate -command=force -force-version=288`, never 287.
 
 ## Migration linting (squawk)
 
@@ -1399,5 +1420,6 @@ Never add a rule to `excluded_rules` to quiet one migration.
 - `accountguard_state` (migration 000189) — singleton activation marker for the account guard: one row, `activated_at` NULL until PR7b sets it; first reader is PR3's runner, which treats a missing row as an error. Guarded down; see "Account-guard maturity" above.
 - `account_key_bindings` (migration 000260) — one row per account: the registration marker, the key's enrollment status with the account authority, the submitted request's digests and the EK challenge. Cascades with the user; no runtime DELETE. Its fence trigger on `public_keys` refuses a key change while the binding is `pending`, `active` or `blocked`, and its transition trigger admits only the application's status moves. Guarded down; see "Account key bindings" above.
 - `server_identity` (migration 000261) — singleton: the server id that split credentials are tied to and the key for made-up credential settings. Inserted on the first start, never changed; the runtime has no UPDATE or DELETE. Guarded down; see "Split credential storage" above.
+- `authority_realms` (migration 000288) — insert-only: the account authority realms that must not be used again; see "Used authority realms" above
 - `credential_upgrade_tickets` (migration 000261) — digests of single-use credential upgrade tickets. Cascades with the user; same guarded down.
 - `phone_mfa_consent_events` (migrations 000222, 000287) — one row per consent or withdrawal and route. A `grant` holds the consented number, sealed with the phone key and bound to `consent_id` alone, so it opens after the account is gone; `mfa-rekey` must cover it. `client_application` and `client_version` are client claims, never authority. `grant_consent_id` is deliberately not a foreign key. A grant whose first send never started, or that the provider definitely refused, is deleted when that send is released. An uncertain send keeps it. Guarded down: roll forward once a consent is recorded; docs/runbooks/phone-mfa.md has the dirty-version steps.

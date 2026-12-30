@@ -112,8 +112,9 @@ After a successful restore, re-apply each such change that you know of, starting
    If the media-plane start times out, [check Docker state and media readiness](selfhost-quickstart.md#check-media-startup) before you retry. Keep the recovery checkpoint until all checks pass.
 
 6. Verify the recovered schema is clean and matches the expected release. Check the restored database records and object readback, healthy control and media planes, and TURN TLS. Verify that the restored voice transport matches the captured receipt and that an unexpired former access token and its refresh token are rejected. Verify a fresh sign-in separately.
+7. If you set up an account-key authority after this backup was made, record its realm before you run `authority init` or `authority upgrade` again. The new authority has other keys, and apps would read the old realm with new keys as an attack. Use the realm that the setup printed: `docker compose … exec -T postgres psql -U concord -d concord -c "INSERT INTO authority_realms (realm_id) VALUES ('REALM') ON CONFLICT DO NOTHING"`. `concord-selfhost up` records it for you only while the finished authority is still in its directory on this host. If you removed that directory, or moved to a new host, run the command yourself.
 
-A restore on an existing host also needs the broker state that matches the database snapshot. For a migration-bearing downgrade, restore into a fresh database with the matched role and broker setup above. A successful in-place import can leave newer schema objects behind, and a newer dependency can make `pg_restore --clean` fail.
+A restore on an existing host also needs step 7 if you removed the authority's directory, and the broker state that matches the database snapshot. For a migration-bearing downgrade, restore into a fresh database with the matched role and broker setup above. A successful in-place import can leave newer schema objects behind, and a newer dependency can make `pg_restore --clean` fail.
 
 ### When restore fails partway
 

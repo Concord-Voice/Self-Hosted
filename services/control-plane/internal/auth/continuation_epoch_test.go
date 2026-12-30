@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"database/sql"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -44,6 +45,27 @@ func TestIssueTokenPair_SkipsWhenEpochAdvanced(t *testing.T) {
 		var n int
 		require.NoError(t, rig.db.QueryRow(query, rig.user).Scan(&n))
 		assert.Zero(t, n, "no refresh or family authority may be minted when the epoch advanced: %s", query)
+	}
+}
+
+// Every mint outside registration must keep telling the clients and gates that a
+// no-email account has no email, or EMAIL_POLICY=optional locks it out.
+func TestContinuationAndSSOMints_NoEmailAccountCarriesHasEmailFalse(t *testing.T) {
+	rig := newFamilyTestRig(t)
+	_, err := rig.db.Exec(`UPDATE users SET email = NULL, email_verified = false WHERE id = $1`, rig.user)
+	require.NoError(t, err)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/", nil)
+
+	pair, _, _, err := rig.h.IssueTokenPair(c, rig.user, "")
+	require.NoError(t, err)
+	sso, _, _, err := rig.h.IssueAccessAndRefreshWithoutMFAWithHook(c.Request.Context(), rig.user, sql.NullTime{}, nil)
+	require.NoError(t, err)
+	for name, access := range map[string]string{"continuation": pair, "sso": sso} {
+		claims, err := ValidateAccessToken(access, familyTestSecret)
+		require.NoError(t, err, name)
+		require.NotNil(t, claims.HasEmail, name)
+		assert.False(t, *claims.HasEmail, name)
 	}
 }
 

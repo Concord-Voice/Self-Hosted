@@ -52,9 +52,9 @@ func TestRequireVerifiedEmailForPolicy(t *testing.T) {
 }
 
 func TestHasEmailFromClaims(t *testing.T) {
-	assert.True(t, hasEmailFromClaims(jwt.MapClaims{}), "absent has_email must fail closed as true")
-	assert.True(t, hasEmailFromClaims(jwt.MapClaims{"has_email": true}))
-	assert.False(t, hasEmailFromClaims(jwt.MapClaims{"has_email": false}))
+	assert.True(t, HasEmailFromClaims(jwt.MapClaims{}), "absent has_email must fail closed as true")
+	assert.True(t, HasEmailFromClaims(jwt.MapClaims{"has_email": true}))
+	assert.False(t, HasEmailFromClaims(jwt.MapClaims{"has_email": false}))
 }
 
 func boolPtr(v bool) *bool { return &v }

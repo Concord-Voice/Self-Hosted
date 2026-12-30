@@ -49,6 +49,7 @@ func TestHandleRoomEmpty_DMSummaryRespawnPublishesToHiddenParticipant(t *testing
 	row := waitForVoiceWireType(t, conn, "dm_call_event")
 	assert.Equal(t, convID, row.Data["conversation_id"])
 	assert.Equal(t, callID, row.Data["message_id"])
+	assert.Contains(t, row.Data, "expires_at")
 	payload, ok := row.Data["call_event_payload"].(map[string]any)
 	require.True(t, ok)
 	assert.Equal(t, "completed", payload["status"])

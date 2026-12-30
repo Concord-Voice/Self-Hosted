@@ -94,7 +94,7 @@ bound to those operation definitions rather than duplicating them here.
 
 A boolean `email_phone_hardened` in `GET /mfa/status` signals support for independent settings. Use `POST /mfa/email-sms/disable` with `method` set to `email` to keep the verified phone. Older servers can remove both. Use `PUT /mfa/recovery-hardened` with `scope` set to `email_phone` and the desired `enabled` value to pair or separate the factors. Both changes require the usual settings verification. Enabling pairing requires both factors to be eligible for sign-in, plus an authenticator app or security key that is not reserved for recovery, so that the user can still sign in when phone delivery is unavailable. Recovery also requires both while paired. Turning off pairing restores the independent recovery preference, even if delivery is unavailable. The `recovery_hardened` response reports the effective recovery requirement. It never implies paired sign-in.
 
-While paired, the server returns `409 Conflict` if you try to remove either method, reserve either for recovery only, lower the recovery requirement, or reserve or remove the last authenticator app or security key available for sign-in. Turn off pairing before making those changes.
+While paired, the server returns `409 Conflict` if you try to remove either method, reserve either for recovery only, lower the recovery requirement, or reserve or remove the last authenticator app or security key available for sign-in. Turn off pairing before making those changes. That still does not let you remove the account's only authenticator app or security key: the server always answers `409` with `inline_factor_required: true`, so add another one first.
 
 When the server offers `email_phone`, present one choice alongside the other offered methods. Request an email code at `POST /auth/mfa/email/send` and verify it at `POST /auth/mfa/verify` with method `email_phone`. The response `{"mfa_required":true,"next_method":"sms"}` means the challenge is still open. Keep its token, choose an offered route from `phone_mfa` and call `POST /auth/mfa/phone/send`. Verify the phone code with method `sms` and the same token. A different eligible method can still complete the challenge. Use `default_method` only when offered.
 
@@ -223,6 +223,7 @@ timestamp. These events are invalidation signals; clients refetch current data.
 | --- | --- |
 | Auth endpoints | 5–30 requests / 15 min |
 | Read operations | 30 requests / min |
+| `GET /users/{id}/public-key` and `GET /users/{id}/mutual-servers` | 75 requests / min per user, each |
 | DM-icon reads | 60 requests / min per IP, method, and route template (all conversation IDs share the bucket) |
 | Write operations | 10 requests / min |
 | Destructive operations | 5 requests / min |

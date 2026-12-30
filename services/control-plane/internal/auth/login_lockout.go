@@ -32,7 +32,6 @@ func CanonicalUserLockoutKey(userID string) string {
 const (
 	loginAttemptReserve = "reserve"
 	loginAttemptChecked = "checked"
-	loginAttemptFail    = "fail"
 	loginAttemptClear   = "clear"
 )
 
