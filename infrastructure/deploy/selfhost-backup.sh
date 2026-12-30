@@ -20,11 +20,11 @@ _backup_fail() { printf 'selfhost-backup: %s\n' "$1" >&2; return 1; }
 _backup_is_root() { [[ "$(id -u)" == 0 ]]; }  # seam the tests replace
 _backup_owner_uid() { stat -c %u -- "$1"; }   # seam the tests replace
 
-# The erasure journal has no production witness adapter yet. A local file is
-# deliberately only a one-way quarantine: its absence never proves a restore
-# safe. Direct database checks are required before every legacy capture or
-# opening, and an interrupted restore leaves this file behind so neither an
-# alternate startup nor a restart can reopen the stack.
+# The erasure journal has no production witness adapter yet, so a local marker
+# can only close a deployment. Its absence never proves a restore safe, and
+# every legacy capture or opening checks the database directly. The marker has
+# two forms: a pending restore, which any verified archive may finish, and a
+# permanent quarantine, which this wrapper never clears.
 _erasure_recovery_quarantine_path() { printf '%s/%s\n' "$PROJECT_ROOT" "$ERASURE_RECOVERY_QUARANTINE_NAME"; }
 
 _erasure_recovery_quarantine_present() {

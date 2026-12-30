@@ -167,7 +167,7 @@ owner_refusal_case 'an unreadable deploy directory owner' fail
 owner_refusal_case 'a deploy directory owner without a passwd entry' 4242424
 
 # ── erasure recovery gate ------------------------------------------------
-# The marker is only a one-way quarantine. A database with scoped mutations
+# The permanent quarantine is one-way. A database with scoped mutations
 # must fail capture and leave it behind; no local receipt can make that state
 # safe to reopen.
 fixture bundled
