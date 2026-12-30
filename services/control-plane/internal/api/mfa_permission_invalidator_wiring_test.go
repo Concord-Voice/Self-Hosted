@@ -31,8 +31,8 @@ const permissionInvalidatorGuardFatal = "MFA handler has no permission invalidat
 // requirePermissionInvalidatorWired's predicate must reflect WIRING (#3453).
 // The handler treats a nil invalidator as a no-op, so an unwired handler fails
 // OPEN: losing the last inline factor (D1 refuses that today) would leave the
-// member's cached dangerous permissions in place until the cache TTL. Same shape, and same reason for
-// asking the handler rather than the resolver, as
+// member's cached dangerous permissions in place until the cache TTL. Same
+// shape, and same reason for asking the handler rather than the resolver, as
 // TestPresenceRecheckGuardPredicate_ReflectsWiring.
 //
 // Kills: HasPermissionInvalidator hardcoded true (the unwired arm), and the

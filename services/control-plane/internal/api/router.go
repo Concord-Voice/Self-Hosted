@@ -773,8 +773,9 @@ func requireStepUpBudgetWired(log *logger.Logger, u *users.Handler) {
 // The handler treats a nil invalidator as a no-op, so an unwired one fails
 // OPEN, and silently: a member who lost their last inline factor (D1 refuses
 // that today) would keep their cached dangerous permissions on every enforcing
-// server until the cache TTL expires, and one who enrolls would stay masked. An unwired notifier is silent too: the desktop never learns to
-// re-read, so it shows controls the mask has removed until the user navigates.
+// server until the cache TTL expires, and one who enrolls would stay masked. An
+// unwired notifier is silent too: the desktop never learns to re-read, so it
+// shows controls the mask has removed until the user navigates.
 // Boot is where either should surface. It interrogates the HANDLER, never the
 // resolver or hub value, for the reason requirePresenceRecheckWired gives:
 // rbac.NewResolver never returns nil, so checking that value could not see a

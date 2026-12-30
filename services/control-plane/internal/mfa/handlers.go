@@ -1072,8 +1072,8 @@ func refuseUnprovedSetupTx(ctx context.Context, tx *sql.Tx, userID string, mfaPr
 // refuseLastInlineFactorTx enforces D1 after a factor delete, on the same
 // transaction: if the account had an inline factor (hadFactor: for TOTP, read
 // under the users-row lock before the delete; always true for a deleted
-// security key) and none remains, it writes the 409 and returns true (the caller returns; the deferred rollback undoes the delete).
-// Otherwise one enrolled factor would satisfy REQUIRE_MFA_AT_SIGNUP and could
+// security key) and none remains, it writes the 409 and returns true (the
+// caller returns; the deferred rollback undoes the delete). Otherwise one enrolled factor would satisfy REQUIRE_MFA_AT_SIGNUP and could
 // then be removed. A delete that takes no usable factor away, such as an
 // unconfirmed authenticator setup, passes. A read failure is a 500 with
 // failBody, and also returns true. While email and phone are paired, it also

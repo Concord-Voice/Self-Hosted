@@ -186,7 +186,7 @@ func TestNotifyPermissionsChanged_TOTPVerifySetup(t *testing.T) {
 
 // Kills: the notify call removed from TOTPDisable, moved above tx.Commit() (the
 // success arm observes the TOTP row still present), or moved into
-// verifyAndDeleteTOTPTx after the DELETE (the D1 arm, which rolls back, notifies).
+// deleteTOTPTx after the DELETE (the D1 arm, which rolls back, notifies).
 func TestNotifyPermissionsChanged_TOTPDisable(t *testing.T) {
 	db := iuNewTestDB(t)
 	h, hooks, observer, kr := newNotifierFixture(t, db, logger.New("test"))
@@ -207,7 +207,6 @@ func TestNotifyPermissionsChanged_TOTPDisable(t *testing.T) {
 		hooks.reset()
 		userID := iuCreateUser(t, db, iuPassword)
 		iuEnrollTOTP(t, db, kr, userID)
-		enableEmailFactor(t, h, userID)
 
 		code, body := runTOTPDisable(t, h, userID)
 		require.Equal(t, http.StatusConflict, code, i5BodyFmt, body)
@@ -240,7 +239,6 @@ func TestNotifyPermissionsChanged_WebAuthnDeleteCredential(t *testing.T) {
 		hooks.reset()
 		userID := iuCreateUser(t, db, iuPassword)
 		credentialID := insertWebAuthnCredential(t, db, userID)
-		enableEmailFactor(t, h, userID)
 
 		code, body := runWebAuthnDelete(t, h, userID, credentialID)
 		require.Equal(t, http.StatusConflict, code, i5BodyFmt, body)

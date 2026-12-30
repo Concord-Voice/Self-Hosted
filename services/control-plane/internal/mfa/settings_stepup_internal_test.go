@@ -1280,7 +1280,7 @@ func TestD1_LastInlineFactorCannotBeRemoved(t *testing.T) {
 		assert.Equal(t, 1, iuCountRows(t, db, "user_mfa_webauthn", userID))
 	})
 
-	t.Run("unreadable email/SMS state falls back to the row's listing: 409", func(t *testing.T) {
+	t.Run("an unreadable email/SMS state does not change the refusal: 409", func(t *testing.T) {
 		userID := iuCreateUser(t, db, iuPassword)
 		secret := iuEnrollTOTP(t, db, kr, userID)
 		iuSetFlags(t, db, userID, []string{"totp", "email"})
@@ -1339,34 +1339,44 @@ func TestD1_LastInlineFactorCannotBeRemoved(t *testing.T) {
 		require.Equal(t, http.StatusOK, code, body)
 	})
 
-	// The users row lock makes the two take turns, so the second one sees that
-	// no other factor is left.
+	// Both requests queue on the users row lock before either reads the remaining
+	// factors, so the second to get it must see what the first committed.
 	t.Run("two concurrent removals leave one factor", func(t *testing.T) {
-		for range 5 {
-			userID := iuCreateUser(t, db, iuPassword)
-			secret := iuEnrollTOTP(t, db, kr, userID)
-			iuAddWebAuthnCredential(t, db, userID)
-			iuSetFlags(t, db, userID, []string{"totp", "webauthn"})
-			h := iuHandler(db, iuNewTestRedis(t), kr)
-			credentialID := iuWebAuthnCredentialID(t, db, userID)
-			proof := mintWebAuthnDeleteProof(t, h, userID)
-			totpContext, totpResponse := iuGinContext(http.MethodPost, "/api/v1/mfa/totp/disable",
-				fmt.Sprintf(`{"password":%q,"code":%q}`, iuPassword, iuTOTPCode(t, secret)), userID, "")
-			keyContext, keyResponse := iuGinContext(http.MethodDelete, "/api/v1/mfa/webauthn/credentials/"+credentialID,
-				fmt.Sprintf(`{"password":%q,"mfa_code":%q}`, iuPassword, proof), userID, "")
-			keyContext.Params = gin.Params{{Key: "id", Value: credentialID}}
+		userID := iuCreateUser(t, db, iuPassword)
+		secret := iuEnrollTOTP(t, db, kr, userID)
+		iuAddWebAuthnCredential(t, db, userID)
+		iuSetFlags(t, db, userID, []string{"totp", "webauthn"})
+		h := iuHandler(db, iuNewTestRedis(t), kr)
+		credentialID := iuWebAuthnCredentialID(t, db, userID)
+		proof := mintWebAuthnDeleteProof(t, h, userID)
+		totpContext, totpResponse := iuGinContext(http.MethodPost, "/api/v1/mfa/totp/disable",
+			fmt.Sprintf(`{"password":%q,"code":%q}`, iuPassword, iuTOTPCode(t, secret)), userID, "")
+		keyContext, keyResponse := iuGinContext(http.MethodDelete, "/api/v1/mfa/webauthn/credentials/"+credentialID,
+			fmt.Sprintf(`{"password":%q,"mfa_code":%q}`, iuPassword, proof), userID, "")
+		keyContext.Params = gin.Params{{Key: "id", Value: credentialID}}
 
-			start := make(chan struct{})
-			var wg sync.WaitGroup
-			wg.Go(func() { <-start; h.TOTPDisable(totpContext) })
-			wg.Go(func() { <-start; h.WebAuthnDeleteCredential(keyContext) })
-			close(start)
-			wg.Wait()
+		holder, err := db.BeginTx(ctx, nil)
+		require.NoError(t, err)
+		defer func() { _ = holder.Rollback() }()
+		_, err = holder.ExecContext(ctx, `SELECT 1 FROM users WHERE id = $1 FOR UPDATE`, userID)
+		require.NoError(t, err)
 
-			assert.ElementsMatch(t, []int{http.StatusOK, http.StatusConflict}, []int{totpResponse.Code, keyResponse.Code},
-				"totp: %s key: %s", totpResponse.Body, keyResponse.Body)
-			assert.Equal(t, 1, iuCountRows(t, db, "user_mfa_totp", userID)+iuCountRows(t, db, "user_mfa_webauthn", userID))
-		}
+		var wg sync.WaitGroup
+		wg.Go(func() { h.TOTPDisable(totpContext) })
+		wg.Go(func() { h.WebAuthnDeleteCredential(keyContext) })
+		bothQueued := assert.Eventually(t, func() bool {
+			var waiting int
+			err := db.QueryRowContext(ctx, `SELECT count(*) FROM pg_stat_activity
+				WHERE datname = current_database() AND wait_event_type = 'Lock'`).Scan(&waiting)
+			return err == nil && waiting == 2
+		}, 10*time.Second, 10*time.Millisecond, "both removals must queue on the users row lock")
+		require.NoError(t, holder.Rollback())
+		wg.Wait()
+		require.True(t, bothQueued)
+
+		assert.ElementsMatch(t, []int{http.StatusOK, http.StatusConflict}, []int{totpResponse.Code, keyResponse.Code},
+			"totp: %s key: %s", totpResponse.Body, keyResponse.Body)
+		assert.Equal(t, 1, iuCountRows(t, db, "user_mfa_totp", userID)+iuCountRows(t, db, "user_mfa_webauthn", userID))
 	})
 
 	t.Run("WebAuthn delete of the only factor is 409, key kept", func(t *testing.T) {
