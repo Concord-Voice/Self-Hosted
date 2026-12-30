@@ -212,7 +212,7 @@ func TestDirectNoEmailRegistration_WithInviteRaceAndLocalRecovery(t *testing.T) 
 	// Credential-epoch rotation invalidates an unconsumed token.
 	tok2, err := IssueLocalRecoveryToken(context.Background(), db, strings.ToUpper(winnerName), "cli", 15*time.Minute)
 	require.NoError(t, err)
-	_, err = db.Exec(`UPDATE users SET credential_epoch = 'epoch-2' WHERE id = $1`, winnerID)
+	_, err = db.Exec(`UPDATE users SET credential_epoch = '0123456789abcdef0123456789abcdef' WHERE id = $1`, winnerID)
 	require.NoError(t, err)
 	wStale := doVerify(tok2.Token)
 	require.Equal(t, http.StatusUnauthorized, wStale.Code)
