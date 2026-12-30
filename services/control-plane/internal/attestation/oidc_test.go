@@ -861,8 +861,12 @@ func TestOIDCVerifier_JWKSCooldown_BlocksForgedKidFloodAndAllowsRotationAfterCoo
 	advanceClock(cooldown + time.Second)
 
 	raw2 := signOIDCPinToken(t, jwt.SigningMethodRS256, rsaKey2, "kid-2", oidcAlgPinClaims(srv.URL))
-	sub, err = v.VerifySPA(ctx, raw2)
-	require.NoError(t, err)
+	// go-oidc answers a caller before it clears the finished request, so the first
+	// call here can still share the last forged token's cooldown error.
+	require.Eventually(t, func() bool {
+		sub, err = v.VerifySPA(ctx, raw2)
+		return err == nil
+	}, 5*time.Second, time.Millisecond)
 	require.Equal(t, canonicalSubject, sub)
 	require.Equal(t, int64(2), jwksFetches.Load(), "rotated key after cooldown must perform exactly 1 fetch")
 }
