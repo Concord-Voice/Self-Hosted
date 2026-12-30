@@ -128,7 +128,8 @@ type ScreenshotPinner interface {
 	Withdraw(ctx context.Context, userID, objectID string) error
 }
 
-// Handler owns the POST /api/v1/feedback endpoint.
+// Handler owns POST /api/v1/feedback and the self-hosted
+// DELETE /api/v1/feedback/screenshots/:id.
 //
 // Explicitly disabled self-host feedback refuses before reading report bodies.
 // Dev stub: an ordinary handler with `github == nil` logs submission metadata

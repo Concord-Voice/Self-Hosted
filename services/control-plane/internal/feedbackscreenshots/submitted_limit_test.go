@@ -5,6 +5,8 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -12,6 +14,9 @@ import (
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 )
+
+// submittedAtSQL is the submission time as every query in service.go writes it.
+const submittedAtSQL = `COALESCE(fs.retained_at-INTERVAL '72 hours',LEAST(fs.created_at,(SELECT min(mf.created_at) FROM media_files mf WHERE mf.storage_key='feedback-screenshots/'||fs.object_key::text)))`
 
 // limited returns the service as a self-hosted instance runs it, with removed
 // recording each object deletion as backend and key.
@@ -158,6 +163,14 @@ func TestFailedRemovalStaysVisibleUntilARetrySucceeds(t *testing.T) {
 	require.Contains(t, logs.String(), "none since start")
 	require.NotContains(t, logs.String(), id)
 
+	// The next pass finds nothing due, because the row waits for its retry.
+	logs.Reset()
+	svc.runPass(context.Background(), nil, nil, log)
+	svc.reportEndedAccess(context.Background(), log)
+	require.Contains(t, logs.String(), "level=WARN")
+	require.Contains(t, logs.String(), "removal_failed_count=1 ")
+	require.Contains(t, logs.String(), "last_pass_without_new_failure=")
+
 	// A restart keeps the deadline and the retry.
 	removeErr = nil
 	restarted := limited(db, &removed, &removeErr)
@@ -260,4 +273,159 @@ func TestReportEndedAccess(t *testing.T) {
 	cancel()
 	svc.reportEndedAccess(ctx, log)
 	require.Contains(t, logs.String(), "feedback screenshot removal report failed")
+}
+
+func TestReportCountsAWithdrawnUploadThatIsNotReclaimed(t *testing.T) {
+	db, userID := setup(t)
+	var removed []string
+	var removeErr error
+	svc := limited(db, &removed, &removeErr)
+	id := uuid.NewString()
+	stageForTest(t, svc, userID, id, []byte("never submitted"))
+	require.NoError(t, svc.Withdraw(context.Background(), userID, id))
+	var logs bytes.Buffer
+	log := logger.NewWithWriter(&logs)
+	svc.reportEndedAccess(context.Background(), log)
+	require.Contains(t, logs.String(), "overdue_count=1 ")
+	require.Contains(t, logs.String(), "legacy_dates_count=0 ")
+	require.Contains(t, logs.String(), "level=INFO")
+	_, err := db.Exec(`UPDATE feedback_screenshot_uploads SET expires_at=NOW()-INTERVAL '3 hours' WHERE object_key=$1`, id)
+	require.NoError(t, err)
+	logs.Reset()
+	svc.reportEndedAccess(context.Background(), log)
+	require.Contains(t, logs.String(), "level=WARN", "old unfinished work warns even without a recorded failure")
+}
+
+// This test takes the real removal budget of a pass, 10 seconds.
+func TestAHungStoreDoesNotFailTheRowsThatThePassNeverTried(t *testing.T) {
+	db, userID := setup(t)
+	ctx := context.Background()
+	var removed []string
+	var removeErr error
+	svc := limited(db, &removed, &removeErr)
+	const images = 4
+	for range images {
+		id := submitForTest(t, svc, userID)
+		markOffloadedForTest(t, db, id)
+		ageForTest(t, db, id, SelfHostedLimit)
+	}
+	staged := submitForTest(t, svc, userID)
+	ageForTest(t, db, staged, SelfHostedLimit)
+	tried := 0
+	svc.Remove = func(ctx context.Context, _ *string, _ string) error {
+		tried++
+		deadline, ok := ctx.Deadline()
+		require.True(t, ok)
+		require.LessOrEqual(t, time.Until(deadline), removeTimeout)
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	count, err := svc.Sweep(ctx)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.NotErrorIs(t, err, errRemovalDeferred)
+	require.Equal(t, 1, count, "an image without an object needs no store")
+	require.Equal(t, "deleted", stateForTest(t, db, staged))
+	require.Less(t, tried, images)
+	var waiting int
+	require.NoError(t, db.QueryRow(`SELECT COUNT(*) FROM feedback_screenshot_uploads WHERE state='pinned' AND retry_at IS NOT NULL`).Scan(&waiting))
+	require.Equal(t, tried, waiting, "only the images that were tried wait an hour")
+
+	svc.Remove = func(context.Context, *string, string) error { return nil }
+	count, err = svc.Sweep(ctx)
+	require.NoError(t, err)
+	require.Equal(t, images-tried, count, "the others go in the next pass")
+}
+
+func TestOffloadRefusesAnImagePastTheLimit(t *testing.T) {
+	db, userID := setup(t)
+	ctx := context.Background()
+	var removed []string
+	var removeErr error
+	svc := limited(db, &removed, &removeErr)
+	id := submitForTest(t, svc, userID)
+	ageForTest(t, db, id, SelfHostedLimit)
+	puts := 0
+	putter := &fakePutter{onPut: func() { puts++ }}
+	count, err := svc.Offload(ctx, func(*string) (ObjectPutter, error) {
+		t.Fatal("an image past the limit must not be claimed")
+		return nil, nil
+	}, &allowChecker{})
+	require.NoError(t, err)
+	require.Zero(t, count)
+
+	// It passes the limit after the claim: the check under the lock refuses it.
+	ageForTest(t, db, id, 0)
+	resolve := func(*string) (ObjectPutter, error) {
+		ageForTest(t, db, id, SelfHostedLimit)
+		return putter, nil
+	}
+	count, err = svc.Offload(ctx, resolve, &allowChecker{})
+	require.NoError(t, err)
+	require.Zero(t, count)
+	require.Zero(t, puts)
+	var attempts int
+	require.NoError(t, db.QueryRow(`SELECT put_attempts FROM feedback_screenshot_uploads WHERE object_key=$1`, id).Scan(&attempts))
+	require.Zero(t, attempts)
+}
+
+func TestSweepPurgesOldDeletedRecords(t *testing.T) {
+	db, userID := setup(t)
+	ctx := context.Background()
+	var removed []string
+	var removeErr error
+	svc := limited(db, &removed, &removeErr)
+	old, recent := submitForTest(t, svc, userID), submitForTest(t, svc, userID)
+	require.NoError(t, svc.Withdraw(ctx, userID, old))
+	require.NoError(t, svc.Withdraw(ctx, userID, recent))
+	_, err := svc.Sweep(ctx)
+	require.NoError(t, err)
+	_, err = db.Exec(`UPDATE feedback_screenshot_uploads SET updated_at=NOW()-INTERVAL '45 days' WHERE object_key=$1`, old)
+	require.NoError(t, err)
+	_, err = New(db).Sweep(ctx)
+	require.NoError(t, err)
+	require.Equal(t, "deleted", stateForTest(t, db, old), "the hosted service keeps its records")
+	_, err = svc.Sweep(ctx)
+	require.NoError(t, err)
+	var left int
+	require.NoError(t, db.QueryRow(`SELECT COUNT(*) FROM feedback_screenshot_uploads WHERE object_key=$1`, old).Scan(&left))
+	require.Zero(t, left)
+	require.Equal(t, "deleted", stateForTest(t, db, recent))
+	require.False(t, readable(t, svc, old))
+}
+
+func TestStartReportsBeforeAndAfterTheFirstPass(t *testing.T) {
+	db, userID := setup(t)
+	var removed []string
+	var removeErr error
+	svc := limited(db, &removed, &removeErr)
+	id := submitForTest(t, svc, userID)
+	ageForTest(t, db, id, SelfHostedLimit)
+	reports := make(chan string, 16)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	wait := svc.Start(ctx, nil, nil, logger.NewWithWriter(writerFunc(func(line []byte) (int, error) {
+		if bytes.Contains(line, []byte("overdue_count=")) {
+			reports <- string(line)
+		}
+		return len(line), nil
+	})))
+	require.Contains(t, <-reports, "overdue_count=1 ")
+	require.Contains(t, <-reports, "overdue_count=0 ")
+	cancel()
+	wait()
+}
+
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(line []byte) (int, error) { return f(line) }
+
+// Each query spells out the submission time, so one that drifts would read, keep
+// or delete an image on a different clock from the others.
+func TestSubmissionTimeIsWrittenTheSameEverywhere(t *testing.T) {
+	source, err := os.ReadFile("service.go")
+	require.NoError(t, err)
+	copies := strings.Count(string(source), submittedAtSQL)
+	require.NotZero(t, copies)
+	require.Equal(t, copies, strings.Count(string(source), "retained_at-INTERVAL"))
+	require.Equal(t, 72*time.Hour, reservationTTL)
 }

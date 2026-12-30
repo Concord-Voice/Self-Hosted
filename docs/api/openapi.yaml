@@ -9790,7 +9790,7 @@ paths:
                     charged to pending allowance until publication or permanent retention.
                     Publication outcomes remain recordable after account deletion.
                     Confirmed published images
-                    remain retained. On SaaS, every submitted screenshot, including a
+                    remain retained until the limits below. On SaaS, every submitted screenshot, including a
                     permanently retained one, is deleted 72 hours after upload once the feedback repository holds a copy, and after 180 days without one. A self-hosted instance ends access to every submitted
                     screenshot 45 days after its submission, or at once when its owner
                     withdraws it. Unresolved publication pins become permanently retained
@@ -9839,6 +9839,8 @@ paths:
           description: Invalid request body or screenshot attachment (including ownership, expiry, and upload state)
         '401':
           description: Missing or invalid Bearer token
+        '403':
+          description: Account disabled, email unverified, required MFA setup unfinished, or web client origin not allowed
         '413':
           description: Request body exceeds 128 KB
         '429':
@@ -9867,12 +9869,13 @@ paths:
       operationId: withdrawFeedbackScreenshot
       description: 'Self-hosted only; the hosted service does not register this route.
         Ends access to a pending or submitted screenshot at once. Its bytes and stored
-        object are deleted by the next cleanup pass, which retries a failed deletion.
+        object are deleted by a following cleanup pass, normally within a minute or two.
+        A failed deletion is retried after an hour.
         Copies that an issue tracker or an image cache already made are not affected.
         The route also works while feedback is disabled.
 
 
-        Rate limit: 12 requests per minute.
+        Rate limit: 128 requests per hour.
 
         '
       security:
@@ -9890,6 +9893,8 @@ paths:
           description: The screenshot is withdrawn
         '401':
           description: Missing or invalid Bearer token
+        '403':
+          description: Account disabled, email unverified, required MFA setup unfinished, or web client origin not allowed
         '404':
           description: The caller has no such screenshot
           content:
@@ -12584,7 +12589,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '404':
-          description: No screenshot stored for this ID
+          description: 'No readable screenshot for this ID: none is stored, or its access has ended'
           content:
             application/json:
               schema:
@@ -13486,7 +13491,8 @@ paths:
             can also recover after confirmed offload. Retained published images
             continue to count toward retained object and byte allowances until they
             are deleted (on SaaS, 72 hours after upload once copied to the feedback
-            repository, and after 180 days otherwise).
+            repository, and after 180 days otherwise; on a self-hosted instance,
+            after the 45-day limit or a withdrawal, once cleanup removes them).
           headers:
             Retry-After:
               description: Seconds until the route rate-limit window resets, when rate-limited
