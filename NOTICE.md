@@ -1,6 +1,6 @@
 # NOTICE — Third-Party Software Used by Concord Voice
 
-**Generated:** 2026-12-23
+**Generated:** 2026-12-30
 **MinIO distribution addendum updated:** 2026-09-27
 **Admin portal family added:** 2026-08-28
 **Concord Voice License:** [Concord Voice Source License 1.1 (CVSL 1.1)](./LICENSE) → AGPL-3.0-or-later on 2030-02-15
@@ -230,7 +230,7 @@ bundle (services/media-plane):
 | @types/node | 26.6.12 | MIT | https://github.com/DefinitelyTyped/DefinitelyTyped |
 | @types/triple-beam | 1.3.5 | MIT | https://github.com/DefinitelyTyped/DefinitelyTyped |
 | @types/ws | 8.18.2 | MIT | https://github.com/DefinitelyTyped/DefinitelyTyped |
-| accepts | 1.3.8 | MIT | https://github.com/jshttp/accepts |
+| accepts | 1.3.9 | MIT | https://github.com/jshttp/accepts |
 | accepts | 2.0.0 | MIT | https://github.com/jshttp/accepts |
 | async | 3.2.6 | MIT | https://github.com/caolan/async |
 | body-parser | 2.4.0 | MIT | https://github.com/expressjs/body-parser |
@@ -254,7 +254,7 @@ bundle (services/media-plane):
 | ecdsa-sig-formatter | 1.0.11 | Apache-2.0 | https://github.com/Brightspace/node-ecdsa-sig-formatter |
 | ee-first | 1.1.1 | MIT | https://github.com/jonathanong/ee-first |
 | enabled | 2.0.0 | MIT | https://github.com/3rd-Eden/enabled |
-| encodeurl | 2.0.2 | MIT | https://github.com/pillarjs/encodeurl |
+| encodeurl | 2.0.3 | MIT | https://github.com/pillarjs/encodeurl |
 | engine.io-parser | 5.2.3 | MIT | https://github.com/socketio/socket.io |
 | engine.io | 6.6.13 | MIT | https://github.com/socketio/socket.io |
 | es-define-property | 1.0.1 | MIT | https://github.com/ljharb/es-define-property |
@@ -307,24 +307,24 @@ bundle (services/media-plane):
 | mime-types | 3.0.2 | MIT | https://github.com/jshttp/mime-types |
 | ms | 2.1.3 | MIT | https://github.com/vercel/ms |
 | nats | 2.29.3 | Apache-2.0 | https://github.com/nats-io/nats.node |
-| negotiator | 0.6.3 | MIT | https://github.com/jshttp/negotiator |
+| negotiator | 0.6.5 | MIT | https://github.com/jshttp/negotiator |
 | negotiator | 1.1.0 | MIT | https://github.com/jshttp/negotiator |
 | nkeys.js | 1.1.0 | Apache-2.0 | https://github.com/nats-io/nkeys.js |
 | node-fetch | 3.3.2 | MIT | https://github.com/node-fetch/node-fetch |
 | object-assign | 4.1.1 | MIT | https://github.com/sindresorhus/object-assign |
-| object-inspect | 1.13.4 | MIT | https://github.com/inspect-js/object-inspect |
+| object-inspect | 1.14.0 | MIT | https://github.com/inspect-js/object-inspect |
 | on-finished | 2.4.2 | MIT | https://github.com/jshttp/on-finished |
 | once | 1.4.0 | ISC | https://github.com/isaacs/once |
 | one-time | 1.0.0 | MIT | https://github.com/3rd-Eden/one-time |
 | parseurl | 1.3.3 | MIT | https://github.com/pillarjs/parseurl |
 | path-to-regexp | 8.4.2 | MIT | https://github.com/pillarjs/path-to-regexp |
 | proxy-addr | 2.0.8 | MIT | https://github.com/jshttp/proxy-addr |
-| qs | 6.17.1 | BSD-3-Clause | https://github.com/ljharb/qs |
+| qs | 6.17.2 | BSD-3-Clause | https://github.com/ljharb/qs |
 | range-parser | 1.3.0 | MIT | https://github.com/jshttp/range-parser |
 | raw-body | 3.0.2 | MIT | https://github.com/stream-utils/raw-body |
 | readable-stream | 3.6.2 | MIT | https://github.com/nodejs/readable-stream |
 | redis | 6.4.0 | MIT | https://github.com/redis/node-redis |
-| router | 2.2.0 | MIT | https://github.com/pillarjs/router |
+| router | 2.3.0 | MIT | https://github.com/pillarjs/router |
 | safe-buffer | 5.2.1 | MIT | https://github.com/feross/safe-buffer |
 | safe-stable-stringify | 2.5.0 | MIT | https://github.com/BridgeAR/safe-stable-stringify |
 | safer-buffer | 2.1.2 | MIT | https://github.com/ChALkeR/safer-buffer |
@@ -341,9 +341,9 @@ bundle (services/media-plane):
 | socket.io | 4.8.4 | MIT | https://github.com/socketio/socket.io |
 | stack-trace | 0.0.10 | MIT | https://github.com/felixge/node-stack-trace |
 | statuses | 2.0.2 | MIT | https://github.com/jshttp/statuses |
-| string_decoder | 1.3.0 | MIT | https://github.com/nodejs/string_decoder |
+| string_decoder | 1.4.0 | MIT | https://github.com/nodejs/string_decoder |
 | supports-color | 11.0.0 | MIT | https://github.com/chalk/supports-color |
-| tar | 8.1.9 | BlueOak-1.0.0 | https://github.com/isaacs/node-tar |
+| tar | 8.2.2 | BlueOak-1.0.0 | https://github.com/isaacs/node-tar |
 | text-hex | 1.0.0 | MIT | https://github.com/3rd-Eden/text-hex |
 | toidentifier | 1.0.1 | MIT | https://github.com/component/toidentifier |
 | triple-beam | 1.4.1 | MIT | https://github.com/winstonjs/triple-beam |
@@ -357,7 +357,7 @@ bundle (services/media-plane):
 | winston-transport | 4.9.0 | MIT | https://github.com/winstonjs/winston-transport |
 | winston | 3.19.0 | MIT | https://github.com/winstonjs/winston |
 | wrappy | 1.0.2 | ISC | https://github.com/npm/wrappy |
-| ws | 8.23.1 | MIT | https://github.com/websockets/ws |
+| ws | 8.23.3 | MIT | https://github.com/websockets/ws |
 
 ---
 
@@ -377,8 +377,8 @@ covering the other.
 | Package | Version | License | Repository |
 |---|---|---|---|
 | @types/react | 19.3.4 | MIT | https://github.com/DefinitelyTyped/DefinitelyTyped |
-| csstype | 3.2.3 | MIT | https://github.com/frenic/csstype |
-| lucide-react | 1.92.0 | ISC | https://github.com/lucide-icons/lucide |
+| csstype | 3.2.4 | MIT | https://github.com/frenic/csstype |
+| lucide-react | 1.94.0 | ISC | https://github.com/lucide-icons/lucide |
 | react-dom | 19.3.1 | MIT | https://github.com/react/react |
 | react | 19.3.1 | MIT | https://github.com/react/react |
 | scheduler | 0.28.0 | MIT | https://github.com/react/react |
