@@ -60,9 +60,9 @@ A new account can enroll its E2EE key with the account authority, and the server
 ### Changed
 
 - **Accounts:** registration, password change, key replacement and both recovery resets now refuse any `key_derivation_alg` other than `argon2id` (`400`). Every current app already sends it. In a password change, an empty `presence_override.encrypted_data` now keeps the stored document instead of answering `400`. Key reads and recovery verification also return a `credential` object, which later releases need.
+- **DMs:** A group DM can now hold up to 25 people, the creator included. Before, the limit was 10. An app needs a version that knows the new limit to offer more than 10. API: `GET /api/v1/server/capabilities` now reports `features.maxGroupDMMembers`. `GET /api/v1/users/{id}/public-key` and `GET /api/v1/users/{id}/mutual-servers` now allow 75 requests a minute instead of 30, because an app reads them once per person in a group. A DM's key can now be rotated 25 times in 24 hours instead of 10, because each person who is added needs a new key. One DM key upload now takes up to 25 wrapped keys instead of 10. A person listed twice when a group DM is created now counts once; before, the request failed ([#118](https://github.com/Concord-Voice/Self-Hosted/issues/118)).
 - **Media startup** now limits the Self-Hosted Compose start and reports container state and configured UDP ports when available. (#906)
 - **Collection write limits:** Limits are off by default. Operators can enable them separately with `COLLECTION_LIMITS_ENABLED`. [#892](https://github.com/Concord-Voice/Self-Hosted/pull/892)
-
 - **Account authority:** the server now has a permanent server id, which it makes on its first start after this update. That start stops when accounts are still bound to an account authority but `ACCOUNT_AUTHORITY_URLS` is not set: set the four `ACCOUNT_AUTHORITY_*` variables again and restart.
 - **Phone verification:** All addresses in one IPv6 /64 network now share one limit for sending and checking codes.
 - **Feedback:** The hosted service now deletes a bug report's screenshot 72 hours after upload, once the feedback repository holds its own copy. The report then shows the copy, which is public and permanent, so it also outlives the account. A screenshot that never got a copy is deleted after 180 days. This includes screenshots it already holds. Self-hosted servers keep theirs.
@@ -104,6 +104,7 @@ A new account can enroll its E2EE key with the account authority, and the server
 
 ### Security
 
+- **Self-Hosted:** The nginx access logs now hold only the minute, a route class, the status and a latency bucket. The Admin Console virtual host no longer logs addresses, account names, referrers and user agents, and no longer writes request details to the host's nginx error log. Tools that parse the old log format need an update. (#866)
 - **Accounts:** A sign-in guess for an unknown username or email now counts before its password is checked, the same as for a real account, so a burst of guesses cannot pass the limit or tell the two apart.
 - **Admin:** When age re-enablement cannot confirm the account's state after it clears the block, it puts the block back.
 - **Dependencies:** Updated `tar` to 8.2.2 in the media plane and the CI license checker, and `minimatch` to 11.0.25 in the development tooling, to close published advisories.

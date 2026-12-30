@@ -17,6 +17,7 @@ import (
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/credepoch"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dm"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dmlimits"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/erasureclear"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/keyrotation"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/loginfamily"
@@ -85,7 +86,10 @@ type EmailErasureConfirmation struct {
 	OwnedServerIDs  []string
 }
 
-const maxErasurePrivateCallSubjects = 16
+// maxErasurePrivateCallSubjects bounds the other people in active calls of the
+// conversations an erased account created, all of them together. It holds two
+// full group DMs, and activepresence.maxActiveSubjects must not be lower.
+const maxErasurePrivateCallSubjects = 2 * dmlimits.MaxGroupParticipants
 
 type erasureCandidateQuerier interface {
 	QueryContext(context.Context, string, ...interface{}) (*sql.Rows, error)
@@ -1496,7 +1500,7 @@ func lockErasureSubjects(ctx context.Context, tx *sql.Tx, userID string, candida
 
 func lockErasureConversations(ctx context.Context, tx *sql.Tx, creatorID uuid.UUID) (participated []string, returnErr error) {
 	rows, err := tx.QueryContext(ctx,
-		`SELECT id, created_by = $1 FROM dm_conversations
+		`SELECT id, COALESCE(created_by = $1, FALSE) FROM dm_conversations
 		 WHERE created_by = $1 OR id IN (SELECT conversation_id FROM dm_participants WHERE user_id = $1)
 		 ORDER BY id FOR UPDATE`, creatorID)
 	if err != nil {

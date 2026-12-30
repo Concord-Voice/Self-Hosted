@@ -84,6 +84,28 @@ func TestEraseFencesParticipatedGroupDM(t *testing.T) {
 	// dm package; this package's test server does not mount DM routes.
 }
 
+// TestEraseFencesGroupWithDepartedCreator: a group whose creator was erased has
+// no created_by. Its members can still erase their accounts.
+func TestEraseFencesGroupWithDepartedCreator(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	owner := ts.CreateTestUser(t, "erase-dmd-o")
+	member := ts.CreateTestUser(t, "erase-dmd-m")
+	erased := ts.CreateTestUser(t, "erase-dmd-u")
+	convID := ts.CreateGroupDMConversation(t, owner.ID, member.ID, erased.ID)
+	for _, u := range []testhelpers.TestUser{owner, member, erased} {
+		ts.SeedDMKey(t, convID, u.ID, 1)
+	}
+	_, err := ts.DB.Exec(`UPDATE dm_conversations SET created_by = NULL, creator_departed = TRUE WHERE id = $1`, convID)
+	require.NoError(t, err)
+	service := erasureService(ts)
+
+	ctx, request := erasureRequest(t, ts, service, erased, erased.Password, "")
+	require.NoError(t, service.DeleteAccount(ctx, request))
+
+	requireErasureFence(t, ts.DB, convID)
+	assert.Zero(t, participantCount(t, ts.DB, convID, erased.ID))
+}
+
 // TestEraseFencesPeerCreatedOneToOne: the peer created the 1:1, so it
 // survives the erasure with one fence.
 func TestEraseFencesPeerCreatedOneToOne(t *testing.T) {
