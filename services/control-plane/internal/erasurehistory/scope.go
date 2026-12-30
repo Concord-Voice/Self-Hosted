@@ -90,7 +90,7 @@ func (s *Service) actor(ctx context.Context, a lf.AccessIdentity) (identity, err
 
 func (s *Service) bind(ctx context.Context, tx *sql.Tx, a lf.AccessIdentity, x *identity) error {
 	var recipient sql.NullString
-	err := tx.QueryRowContext(ctx, `SELECT email,email_verified FROM users WHERE id=$1 AND NOT disabled`, a.UserID).Scan(&recipient, &x.verified)
+	err := tx.QueryRowContext(ctx, `SELECT email, email_verified OR email IS NULL FROM users WHERE id=$1 AND NOT disabled`, a.UserID).Scan(&recipient, &x.verified)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrUnauthorized
 	}

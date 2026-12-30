@@ -66,7 +66,7 @@ jobs:
         run: bash scripts/ci/install-buildkit-engine.sh "$ARCHITECTURE"
       - name: Set up ORAS for the read-only MinIO source smoke check
         # pragma: allowlist nextline secret
-        uses: oras-project/setup-oras@ac735097e22fe643015b0d19645f7c9a69942128 # v2.0.4
+        uses: oras-project/setup-oras@7aaaa39a92a58d993bf61fb110ec1fe52ce4b965 # v2.0.5
         with:
           version: 1.3.3
       - name: Build, run and scan both variants
@@ -174,7 +174,7 @@ jobs:
           python3 scripts/buildkit/corresponding-source.py verify --inventory-dir "$RUNNER_TEMP/inventory" --output-dir "$RUNNER_TEMP/source-bundle"
       - name: Set up ORAS
         # pragma: allowlist nextline secret
-        uses: oras-project/setup-oras@ac735097e22fe643015b0d19645f7c9a69942128 # v2.0.4
+        uses: oras-project/setup-oras@7aaaa39a92a58d993bf61fb110ec1fe52ce4b965 # v2.0.5
         with:
           version: 1.3.3
       - name: Log in to GHCR in the publishing job

@@ -127,6 +127,7 @@ func TestTOTPDisable_NoRedisWhileTheUsersRowIsLocked(t *testing.T) {
 			rdb, _ := iuLockoutRedis(t)
 			userID := iuCreateUser(t, db, iuPassword)
 			secret := iuEnrollTOTP(t, db, kr, userID)
+			iuAddWebAuthnCredential(t, db, userID)
 			var locked []string
 			rdb.AddHook(tdLockWatchHook{db: db, userID: userID, mu: &sync.Mutex{}, locked: &locked})
 			h := iuHandler(db, rdb, kr)
@@ -236,6 +237,7 @@ func TestBusyBackupCheck_TOTPDisableRefundsTheCharge(t *testing.T) {
 	rdb, mr := iuLockoutRedis(t)
 	h := iuHandler(db, rdb, kr)
 	userID, _, codes := busyBackupUser(t, db, kr)
+	iuAddWebAuthnCredential(t, db, userID)
 	var locked []string
 	rdb.AddHook(tdLockWatchHook{db: db, userID: userID, mu: &sync.Mutex{}, locked: &locked})
 	t.Cleanup(func() { assert.Empty(t, locked, "Redis commands issued under the users-row lock") })

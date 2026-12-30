@@ -9,7 +9,7 @@ import (
 // keypair and purges wrapped keys that were encrypted to the prior public key.
 // This is the SOLE place the #1293 consistency invariant is enforced for the
 // authenticated key-replacement path: user_keys + public_keys rotate together
-// (matching key_version bump); stale channel_keys / dm_channel_keys are cleared.
+// (matching key_version bump); stale channel_keys / dm_channel_keys / user_recovery_keys are cleared.
 //
 // The public_keys UPDATE MUST affect exactly one row, else the transaction is
 // rolled back: the table has no UNIQUE(user_id) constraint (migration 000004),
@@ -60,6 +60,11 @@ func replaceKeyMaterialTx(tx *sql.Tx, userID any, wrappedPriv, salt []byte, alg 
 	}
 	if _, err := tx.Exec(`DELETE FROM dm_channel_keys WHERE user_id = $1`, userID); err != nil {
 		return fmt.Errorf("clear dm_channel_keys: %w", err)
+	}
+	// The recovery key wraps the old private key. A later recovery with it would
+	// store that key beside the new public key and lose the new one.
+	if _, err := tx.Exec(`DELETE FROM user_recovery_keys WHERE user_id = $1`, userID); err != nil {
+		return fmt.Errorf("clear user_recovery_keys: %w", err)
 	}
 	if _, err := tx.Exec(
 		`DELETE FROM presence_override_preferences WHERE user_id = $1`,

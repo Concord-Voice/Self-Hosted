@@ -290,14 +290,13 @@ func TestChangePrimaryEmailConfirmRechecksMFA(t *testing.T) {
 	assert.Contains(t, w.Body.String(), "access_token")
 }
 
-// A begin that proved the replaced authenticator must not confirm against the
-// new one: the caller's own session owes the new factor, and so would the
+// A begin that proved one MFA enable must not confirm against a later one: the caller's own session owes the new factor, and so would the
 // continuation (TestUpgradeProofDoesNotSurviveReEnable is the refresh half).
 func TestChangePrimaryEmailProofDoesNotSurviveReEnable(t *testing.T) {
 	ts := setupTS(t)
 	user := ts.CreateTestUser(t, "emailproofreenable")
 	owner := testhelpers.AuthHeaders(user.AccessToken)
-	secret, backup := enrollTOTP(t, ts, user)
+	secret, _ := enrollTOTP(t, ts, user)
 
 	w := ts.DoRequest(http.MethodPost, "/api/v1/users/me/email/begin", map[string]any{
 		"new_email": "reenable-" + uuid.NewString()[:8] + "@example.test", "password": testPassword, "mfa_code": totpNow(t, secret),
@@ -310,9 +309,9 @@ func TestChangePrimaryEmailProofDoesNotSurviveReEnable(t *testing.T) {
 	parts[2] = sha256HexTest("246810")
 	require.NoError(t, ts.Redis.Set(t.Context(), key, strings.Join(parts, ":"), 10*time.Minute).Err())
 
-	off := ts.DoRequest(http.MethodPost, urlTOTPDisable, map[string]any{"password": testPassword, "code": backup[0]}, owner)
-	require.Equal(t, http.StatusOK, off.Code, off.Body.String())
-	enrollTOTP(t, ts, user) // a different secret, a new mfa_enabled_at
+	// The API refuses to remove the last factor, so write a later enable directly.
+	_, err := ts.DB.Exec(`UPDATE users SET mfa_enabled_at = mfa_enabled_at + interval '1 second' WHERE id = $1`, user.ID)
+	require.NoError(t, err)
 
 	w = ts.DoRequest(http.MethodPost, "/api/v1/users/me/email/confirm", map[string]any{"change_id": changeID, "code": "246810"}, owner)
 	require.Equal(t, http.StatusConflict, w.Code, w.Body.String())

@@ -62,7 +62,7 @@ func IssueLocalRecoveryToken(
 	var credEpoch sql.NullString
 	var disabled bool
 	err := db.QueryRowContext(ctx,
-		`SELECT id, username, credential_epoch, disabled FROM users WHERE LOWER(username) = $1`,
+		`SELECT id, username, credential_epoch, disabled FROM public.users WHERE LOWER(username) = $1`,
 		normUsername,
 	).Scan(&userID, &canonicalUsername, &credEpoch, &disabled)
 	if errors.Is(err, sql.ErrNoRows) || disabled {
@@ -88,13 +88,13 @@ func IssueLocalRecoveryToken(
 	defer func() { _ = tx.Rollback() }()
 
 	if _, err := tx.ExecContext(ctx,
-		`UPDATE local_recovery_tokens SET consumed_at = NOW() WHERE user_id = $1 AND consumed_at IS NULL`,
+		`UPDATE public.local_recovery_tokens SET consumed_at = NOW() WHERE user_id = $1 AND consumed_at IS NULL`,
 		userID,
 	); err != nil {
 		return IssuedLocalRecoveryToken{}, fmt.Errorf("revoke prior local recovery tokens: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO local_recovery_tokens (user_id, token_hash, credential_epoch, issued_by, created_at, expires_at)
+		`INSERT INTO public.local_recovery_tokens (user_id, token_hash, credential_epoch, issued_by, created_at, expires_at)
 		 VALUES ($1, $2, $3, $4, $5, $6)`,
 		userID, digest[:], credEpoch.String, strings.TrimSpace(issuedBy), now, expiresAt,
 	); err != nil {
@@ -122,9 +122,9 @@ func ConsumeLocalRecoveryToken(ctx context.Context, db *sql.DB, username, rawTok
 	digest := sha256.Sum256([]byte(trimmedToken))
 	var epoch sql.NullString
 	err = db.QueryRowContext(ctx, `
-		UPDATE local_recovery_tokens AS lrt
+		UPDATE public.local_recovery_tokens AS lrt
 		SET consumed_at = NOW()
-		FROM users AS u
+		FROM public.users AS u
 		WHERE lrt.user_id = u.id
 		  AND LOWER(u.username) = $1
 		  AND lrt.token_hash = $2

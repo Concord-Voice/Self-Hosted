@@ -44,8 +44,8 @@ const (
 	errMsgRestartEmailChange      = "Multi-factor authentication was turned on after this change started. Start the email change again."
 
 	// primaryEmailChangeMFAProved starts the last field of a pending change whose
-	// begin proved MFA. The MFA enable it was proved against follows it, so turning
-	// MFA off and on again voids the proof (auth.MFAUpgradeBypassValue).
+	// begin proved MFA. The MFA enable it was proved against follows it, so
+	// a later enable voids the proof (auth.MFAUpgradeBypassValue).
 	primaryEmailChangeMFAProved = "mfa="
 )
 

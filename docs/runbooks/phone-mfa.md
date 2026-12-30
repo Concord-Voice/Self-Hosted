@@ -221,7 +221,7 @@ Each consent writes one record per route before the first message:
 |---|---|
 | Phone number | Encrypted with the phone key and bound to this record. It is not on a withdrawal |
 | Route, consent version, Terms and Privacy URLs, time | The server |
-| IP address | The connection, by `TRUSTED_PROXY_CIDRS`. With a wrong value every record holds the proxy's address, so check one login entry in the server log for a real client address first |
+| IP address | The connection, by `TRUSTED_PROXY_CIDRS`. With a wrong value every record holds the proxy's address, so first sign in from a known external address and check that the newest `refresh_tokens.ip_address` row for that account holds it. No server log holds client addresses |
 | Client application (`desktop`, `ios`, `android`, `web`) and version | The client's own claim. Empty when it is missing or malformed. The web client sends no version |
 
 Removing or replacing a number stops future sends and deletes the number from
