@@ -186,7 +186,7 @@ func TestNotifyPermissionsChanged_TOTPVerifySetup(t *testing.T) {
 
 // Kills: the notify call removed from TOTPDisable, moved above tx.Commit() (the
 // success arm observes the TOTP row still present), or moved into
-// verifyAndDeleteTOTPTx after the DELETE (the D1 arm, which rolls back, notifies).
+// deleteTOTPTx after the DELETE (the D1 arm, which rolls back, notifies).
 func TestNotifyPermissionsChanged_TOTPDisable(t *testing.T) {
 	db := iuNewTestDB(t)
 	h, hooks, observer, kr := newNotifierFixture(t, db, logger.New("test"))
@@ -195,6 +195,7 @@ func TestNotifyPermissionsChanged_TOTPDisable(t *testing.T) {
 		hooks.reset()
 		userID := iuCreateUser(t, db, iuPassword)
 		iuEnrollTOTP(t, db, kr, userID)
+		insertWebAuthnCredential(t, db, userID)
 
 		code, body := runTOTPDisable(t, h, userID)
 		require.Equal(t, http.StatusOK, code, i5BodyFmt, body)
@@ -206,7 +207,6 @@ func TestNotifyPermissionsChanged_TOTPDisable(t *testing.T) {
 		hooks.reset()
 		userID := iuCreateUser(t, db, iuPassword)
 		iuEnrollTOTP(t, db, kr, userID)
-		enableEmailFactor(t, h, userID)
 
 		code, body := runTOTPDisable(t, h, userID)
 		require.Equal(t, http.StatusConflict, code, i5BodyFmt, body)
@@ -221,11 +221,12 @@ func TestNotifyPermissionsChanged_TOTPDisable(t *testing.T) {
 // into deleteWebAuthnTx after the DELETE (the D1 arm notifies).
 func TestNotifyPermissionsChanged_WebAuthnDeleteCredential(t *testing.T) {
 	db := iuNewTestDB(t)
-	h, hooks, observer, _ := newNotifierFixture(t, db, logger.New("test"))
+	h, hooks, observer, kr := newNotifierFixture(t, db, logger.New("test"))
 
 	t.Run("a committed delete bumps, then notifies, after the commit", func(t *testing.T) {
 		hooks.reset()
 		userID := iuCreateUser(t, db, iuPassword)
+		iuEnrollTOTP(t, db, kr, userID)
 		credentialID := insertWebAuthnCredential(t, db, userID)
 
 		code, body := runWebAuthnDelete(t, h, userID, credentialID)
@@ -238,7 +239,6 @@ func TestNotifyPermissionsChanged_WebAuthnDeleteCredential(t *testing.T) {
 		hooks.reset()
 		userID := iuCreateUser(t, db, iuPassword)
 		credentialID := insertWebAuthnCredential(t, db, userID)
-		enableEmailFactor(t, h, userID)
 
 		code, body := runWebAuthnDelete(t, h, userID, credentialID)
 		require.Equal(t, http.StatusConflict, code, i5BodyFmt, body)
@@ -275,6 +275,7 @@ func TestNotifyPermissionsChanged_CommitErrorStillNotifies(t *testing.T) {
 		hooks.reset()
 		userID := iuCreateUser(t, db, iuPassword)
 		iuEnrollTOTP(t, db, kr, userID)
+		insertWebAuthnCredential(t, db, userID)
 		failCommitsOn(t, db, i5FailCommitTOTP, i5FailCommitTOTPDrop)
 		code, body := runTOTPDisable(t, h, userID)
 		require.Equal(t, http.StatusInternalServerError, code, i5BodyFmt, body)
@@ -284,6 +285,7 @@ func TestNotifyPermissionsChanged_CommitErrorStillNotifies(t *testing.T) {
 	t.Run("WebAuthnDeleteCredential", func(t *testing.T) {
 		hooks.reset()
 		userID := iuCreateUser(t, db, iuPassword)
+		iuEnrollTOTP(t, db, kr, userID)
 		credentialID := insertWebAuthnCredential(t, db, userID)
 		failCommitsOn(t, db, i5FailCommitWebAuthn, i5FailCommitWebAuthnDrop)
 		code, body := runWebAuthnDelete(t, h, userID, credentialID)

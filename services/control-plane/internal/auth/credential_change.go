@@ -59,6 +59,8 @@ func WriteCredentialError(c *gin.Context, err error) bool {
 		code, msg = "credential_upgrade_required", "Sign in again to upgrade your account first."
 	case errors.Is(err, splitcredential.ErrClientUpdate):
 		code, msg = "client_update_required", "Update your app to change this account."
+	case errors.Is(err, splitcredential.ErrNoAccountKey):
+		code, msg = "account_key_unusable", "This account's encryption key cannot be used. Contact the people who run this server."
 	default:
 		return false
 	}

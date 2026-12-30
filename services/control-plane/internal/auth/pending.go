@@ -10,6 +10,7 @@ import (
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/keystatus"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/serviceinvites"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/splitcredential"
 	"github.com/google/uuid"
 )
 
@@ -50,6 +51,7 @@ type PendingRegistration struct {
 	KeyDerivationSalt []byte
 	KeyDerivationAlg  string
 	PublicKey         []byte
+	Descriptor        string // empty for a legacy sign-up
 	AgeVerified       bool
 	ResendCount       int
 	LastResendAt      *time.Time
@@ -105,54 +107,37 @@ type InsertParams struct {
 	TermsAccepted     bool
 	PrivacyAccepted   bool
 	ServiceInviteCode string
+	Descriptor        string // empty for a legacy sign-up
 }
 
-// locateEmailTakeover checks if a pending row exists for the given email. If found,
-// it verifies the password and returns the row ID (without deleting). Returns the
-// row ID (empty string if none found), or ErrEmailPending on password mismatch.
-func locateEmailTakeover(ctx context.Context, tx *sql.Tx, lowerEmail, rawPassword string) (candidateID string, err error) {
-	var existingID, existingHash string
-	scanErr := tx.QueryRowContext(ctx,
-		`SELECT id, password_hash FROM pending_registrations WHERE LOWER(email) = $1 FOR UPDATE`,
-		lowerEmail,
-	).Scan(&existingID, &existingHash)
-	if errors.Is(scanErr, sql.ErrNoRows) {
-		return "", nil
-	}
-	if scanErr != nil {
-		return "", scanErr
-	}
-	ok, verifyErr := VerifyPassword(rawPassword, existingHash)
-	if verifyErr != nil {
-		return "", verifyErr
-	}
-	if !ok {
-		return "", ErrEmailPending
-	}
-	return existingID, nil
-}
+// Lookups of a pending row by one of its two names, locked for a takeover.
+const (
+	lockPendingByEmail    = `SELECT id, password_hash, credential_descriptor IS NOT NULL FROM pending_registrations WHERE LOWER(email) = $1 FOR UPDATE`
+	lockPendingByUsername = `SELECT id, password_hash, credential_descriptor IS NOT NULL FROM pending_registrations WHERE LOWER(username) = $1 FOR UPDATE`
+)
 
-// locateUsernameTakeover checks if a pending row exists for the given username. If found,
-// it verifies the password and returns the row ID (without deleting). Returns the
-// row ID (empty string if none found), or ErrUsernameTaken on password mismatch.
-func locateUsernameTakeover(ctx context.Context, tx *sql.Tx, lowerUsername, rawPassword string) (candidateID string, err error) {
+// locateTakeover returns the ID of the pending row that query finds, or "" when
+// there is none. It returns refusal when the proof does not match the row, or
+// when only one of the two sign-ups is split.
+func locateTakeover(ctx context.Context, tx *sql.Tx, query, name, proof string, wantSplit bool, refusal error) (string, error) {
 	var existingID, existingHash string
-	scanErr := tx.QueryRowContext(ctx,
-		`SELECT id, password_hash FROM pending_registrations WHERE LOWER(username) = $1 FOR UPDATE`,
-		lowerUsername,
-	).Scan(&existingID, &existingHash)
-	if errors.Is(scanErr, sql.ErrNoRows) {
+	var split bool
+	err := tx.QueryRowContext(ctx, query, name).Scan(&existingID, &existingHash, &split)
+	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil
 	}
-	if scanErr != nil {
-		return "", scanErr
+	if err != nil {
+		return "", err
 	}
-	ok, verifyErr := VerifyPassword(rawPassword, existingHash)
-	if verifyErr != nil {
-		return "", verifyErr
+	if split != wantSplit {
+		return "", refusal
+	}
+	ok, err := VerifyPassword(proof, existingHash)
+	if err != nil {
+		return "", err
 	}
 	if !ok {
-		return "", ErrUsernameTaken
+		return "", refusal
 	}
 	return existingID, nil
 }
@@ -226,12 +211,13 @@ func checkUsersUniqueness(ctx context.Context, q interface {
 }
 
 // InsertOrTakeover creates a new pending registration, or replaces an existing one
-// if the caller can prove ownership via the correct password. It returns the new
+// if the caller can prove ownership with proof: the password, or for a split
+// sign-up the auth text of the existing row's own descriptor. It returns the new
 // pending ID, its expiry, and (if a previous row was replaced) the old pending ID.
 func (r *PendingRepo) InsertOrTakeover(
 	ctx context.Context,
 	params InsertParams,
-	rawPassword string,
+	proof string,
 ) (id string, expiresAt time.Time, deletedPendingID string, err error) {
 	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -249,15 +235,16 @@ func (r *PendingRepo) InsertOrTakeover(
 	// --- Phase 1: locate takeover candidate (read + lock, do NOT delete yet) ---
 	// We must perform all collision checks before any destructive operation so that
 	// a later collision rejection cannot leave the user's previous pending row deleted.
+	split := params.Descriptor != ""
 	var takeoverID string
-	takeoverID, err = locateEmailTakeover(ctx, tx, lowerEmail, rawPassword)
+	takeoverID, err = locateTakeover(ctx, tx, lockPendingByEmail, lowerEmail, proof, split, ErrEmailPending)
 	if err != nil {
 		return "", time.Time{}, "", err
 	}
 
 	if takeoverID == "" {
 		// No email match — try username match.
-		takeoverID, err = locateUsernameTakeover(ctx, tx, lowerUsername, rawPassword)
+		takeoverID, err = locateTakeover(ctx, tx, lockPendingByUsername, lowerUsername, proof, split, ErrUsernameTaken)
 		if err != nil {
 			return "", time.Time{}, "", err
 		}
@@ -323,8 +310,9 @@ func (r *PendingRepo) InsertOrTakeover(
 	if err = tx.QueryRowContext(ctx,
 		`INSERT INTO pending_registrations
 			(id, email, username, password_hash, wrapped_private_key, key_derivation_salt,
-			 key_derivation_alg, public_key, age_verified, terms_accepted, privacy_accepted, resend_count, last_resend_at, expires_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, TRUE, $9, $10, $11, $12, $13)
+			 key_derivation_alg, public_key, age_verified, terms_accepted, privacy_accepted, resend_count, last_resend_at, expires_at,
+			 credential_descriptor)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, TRUE, $9, $10, $11, $12, $13, NULLIF($14, ''))
 		RETURNING expires_at`,
 		newID,
 		params.Email,
@@ -339,6 +327,7 @@ func (r *PendingRepo) InsertOrTakeover(
 		resendCount,
 		lastResendAt,
 		expiresAtTarget,
+		params.Descriptor,
 	).Scan(&expiresAt); err != nil {
 		return "", time.Time{}, "", err
 	}
@@ -359,7 +348,8 @@ func (r *PendingRepo) GetByID(ctx context.Context, id string) (*PendingRegistrat
 	err := r.db.QueryRowContext(ctx,
 		`SELECT id, email, username, password_hash, wrapped_private_key, key_derivation_salt,
 		        key_derivation_alg, public_key, age_verified,
-		        resend_count, last_resend_at, expires_at, created_at
+		        resend_count, last_resend_at, expires_at, created_at,
+		        COALESCE(credential_descriptor, '')
 		   FROM pending_registrations
 		  WHERE id = $1`,
 		id,
@@ -367,7 +357,7 @@ func (r *PendingRepo) GetByID(ctx context.Context, id string) (*PendingRegistrat
 		&p.ID, &p.Email, &p.Username, &p.PasswordHash,
 		&p.WrappedPrivateKey, &p.KeyDerivationSalt, &p.KeyDerivationAlg, &p.PublicKey,
 		&p.AgeVerified,
-		&p.ResendCount, &lastResendAt, &p.ExpiresAt, &p.CreatedAt,
+		&p.ResendCount, &lastResendAt, &p.ExpiresAt, &p.CreatedAt, &p.Descriptor,
 	)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -634,7 +624,8 @@ func (r *PendingRepo) PromoteWithTx(
 	if err = tx.QueryRowContext(ctx,
 		`SELECT id, email, username, password_hash, wrapped_private_key, key_derivation_salt,
 		        key_derivation_alg, public_key, age_verified, terms_accepted, privacy_accepted,
-		        resend_count, last_resend_at, expires_at, created_at
+		        resend_count, last_resend_at, expires_at, created_at,
+		        COALESCE(credential_descriptor, '')
 		   FROM pending_registrations
 		  WHERE id = $1
 		  FOR UPDATE`,
@@ -643,7 +634,7 @@ func (r *PendingRepo) PromoteWithTx(
 		&p.ID, &p.Email, &p.Username, &p.PasswordHash,
 		&p.WrappedPrivateKey, &p.KeyDerivationSalt, &p.KeyDerivationAlg, &p.PublicKey,
 		&p.AgeVerified, &termsAccepted, &privacyAccepted,
-		&p.ResendCount, &lastResendAt, &p.ExpiresAt, &p.CreatedAt,
+		&p.ResendCount, &lastResendAt, &p.ExpiresAt, &p.CreatedAt, &p.Descriptor,
 	); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return "", ErrPendingNotFound
@@ -677,10 +668,13 @@ func (r *PendingRepo) PromoteWithTx(
 	if privacyAccepted {
 		privacyAt = time.Now().UTC()
 	}
+	credential := splitcredential.New(p.Descriptor)
 	if _, err = tx.ExecContext(ctx,
-		`INSERT INTO users (id, email, username, password_hash, email_verified, age_verified, setup_completed_at, terms_accepted_at, privacy_accepted_at)
-		 VALUES ($1, $2, $3, $4, TRUE, $5, $6, $7, $8)`,
+		`INSERT INTO users (id, email, username, password_hash, email_verified, age_verified, setup_completed_at, terms_accepted_at, privacy_accepted_at,
+		                    credential_protocol, credential_descriptor, credential_generation)
+		 VALUES ($1, $2, $3, $4, TRUE, $5, $6, $7, $8, $9, NULLIF($10, ''), $11)`,
 		newUserID, p.Email, p.Username, p.PasswordHash, r.promotesAgeVerified(), setupCompletedAt, termsAt, privacyAt,
+		credential.Protocol, p.Descriptor, credential.Generation,
 	); err != nil {
 		return "", err
 	}
@@ -768,4 +762,13 @@ func (r *PendingRepo) DeleteExpired(ctx context.Context) (int64, error) {
 		return 0, err
 	}
 	return result.RowsAffected()
+}
+
+// DeleteExpiredTickets removes credential upgrade tickets one day after they
+// expire. Until then a used ticket still answers a client that lost the answer.
+func (r *PendingRepo) DeleteExpiredTickets(ctx context.Context) error {
+	_, err := r.db.ExecContext(ctx,
+		`DELETE FROM credential_upgrade_tickets WHERE expires_at < NOW() - INTERVAL '24 hours'`,
+	)
+	return err
 }

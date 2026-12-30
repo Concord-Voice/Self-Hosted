@@ -51,7 +51,7 @@ Expected response (`200 OK`):
 
 ```bash
 docker exec -it <control-plane-container> \
-  control-plane admin reenable-age-account \
+  ./main admin reenable-age-account \
   --user-id <uuid> \
   --reason appeal_approved \
   --ticket-ref SUP-1234 \
