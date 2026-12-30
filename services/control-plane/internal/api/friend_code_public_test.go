@@ -275,8 +275,8 @@ func breakFriendCodesTable(t *testing.T, _ *testhelpers.TestServer) {
 }
 
 // handlerLogLines returns only the captured lines emitted by the handler under
-// test. The gin access log (middleware.Logger) records the raw request URL path
-// and a random request_id on EVERY route — shipped, route-independent behavior
+// test. The gin access log (middleware.Logger) records the route template,
+// status class and latency bucket on EVERY route — shipped, route-independent behavior
 // that this handler neither introduces nor can influence — so scoping to the
 // handler's own line is what makes the assertion about the handler.
 func handlerLogLines(t *testing.T, captured, msg string) string {
