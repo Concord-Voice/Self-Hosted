@@ -36,8 +36,17 @@ An authenticator app can now be replaced without turning MFA off, also with a ba
 
 - **Security:** Added replacement of an authenticator app without turning MFA off, through `POST /api/v1/mfa/totp/rotate/{send-code,begin,finish}`. It takes the password and a passkey or security key, or, on an account that has neither, the password and the current code, a backup code, or an enabled email or phone code. The old app works until the new one is confirmed. Also added a name and use times for the authenticator app (migration `000290`, `PATCH /api/v1/mfa/totp`), `POST /api/v1/mfa/totp/reveal` (password and current code), one registration for passkeys and security keys (`allow_passkey_login`), and `POST /api/v1/mfa/webauthn/register/fallback`, which continues a passkey registration as a security key once. Replacing or revealing the authenticator app emails the account. The steps in 0.7.0 for swapping your only factor are no longer needed for an authenticator app.
 
+## [0.7.1] - 2026-12-30
+
+This is the first published release with the [0.7.0 changes](https://github.com/Concord-Voice/Self-Hosted/blob/v0.7.1/CHANGELOG.md#070---2026-12-30), because the installation test of 0.7.0 found the problem fixed here. Sign-in can now work without the app ever sending the password: an account moves over at its next sign-in with Concord Desktop 0.7.0 or the matching phone app, and older apps can no longer sign in to it after that. Before you upgrade from 0.6.0, follow the upgrade steps in the self-host quickstart: keep a backup and a copy of the NATS volume (the only way back), run the one root command for the message broker, and note that new accounts now need a one-time invite.
+
+### Fixed
+
+- **Self-Hosted:** When the root command that provisions the message broker ran on a new host before the certificate command, it created its parent directories for root only. `concord-selfhost up` could then not verify the files and refused to start. The command now creates directories that the operator can pass through.
+
 ## [0.7.0] - 2026-12-30
 
+This version was never published, and its contents shipped in 0.7.1.
 Sign-in can now work without the app ever sending the password: an account moves over at its next sign-in with Concord Desktop 0.7.0 or the matching phone app, and older apps can no longer sign in to it after that. New accounts on a self-hosted server now need a one-time invite, and this release also adds custom server emojis and group DMs of up to 25 people. Before you upgrade, take a backup, because restoring it in a fresh database is the only way back to 0.6.0, and read the breaking changes below: the message broker needs one root command before the server starts again.
 
 ### Added
