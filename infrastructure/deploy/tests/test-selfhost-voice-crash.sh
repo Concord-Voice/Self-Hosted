@@ -22,11 +22,14 @@ BOOT=0f0ceb73-43eb-4936-8b81-b7a669e31d6c
 SELFHOST_STORAGE_PROJECT_NAME=fixture
 docker() {
   case "$1" in
-    ps) printf '%s' "$IDS" ;;
+    # Without -a, Docker hides the exited containers these functions look for.
+    ps) [[ " $* " == *' -a '* || " $* " == *' --all '* ]] && printf '%s' "$IDS"; return 0 ;;
     inspect) printf '%s' "$STATE" ;;
     *) echo "docker $*" >>"$LOG"; [[ "$1" != "${FAIL_VERB:-}" ]] ;;
   esac
 }
+# The media plane settles while the function waits.
+sleep() { STATE="${SETTLED:-$STATE}"; }
 voice_enforcement_rollout_association() { return "$ASSOCIATION_RC"; }
 control_plane_cli() {
   if [[ "$2" == inspect ]]; then printf '%s\n' "$OWNER"; return "$INSPECT_RC"; fi
@@ -46,17 +49,25 @@ expect() {
 
 REMOVED="docker update --restart=no $ID;docker stop -t 45 $ID;docker rm $ID;"
 ACTIVITY_HISTORY_CONTRACT_MODE=selfhost IDS="$ID" ASSOCIATION_RC=1
-for STATE in restarting/unhealthy running/starting exited/unhealthy dead/ created/; do
+for STATE in restarting/unhealthy running/starting exited/unhealthy created/; do
   expect "crashed media ($STATE) is removed" 0 "$REMOVED" selfhost_clear_crashed_media
 done
+STATE=dead/
+expect 'a dead container is removed without an update, which Docker refuses' 0 \
+  "docker stop -t 45 $ID;docker rm $ID;" selfhost_clear_crashed_media
+STATE=running/starting SETTLED=running/healthy
+expect 'media that turns healthy after its start is left alone' 0 '' selfhost_clear_crashed_media
+STATE=running/starting SETTLED=restarting/
+expect 'media that crashes again while starting is removed' 0 "$REMOVED" selfhost_clear_crashed_media
+SETTLED=''
 for STATE in running/healthy running/unhealthy paused/healthy running/; do
   expect "media that may serve ($STATE) is left alone" 0 '' selfhost_clear_crashed_media
 done
 STATE=exited/unhealthy ASSOCIATION_RC=0
 expect 'a cleanly stopped media-plane is left to the retirement fence' 0 '' selfhost_clear_crashed_media
 ASSOCIATION_RC=1 FAIL_VERB=stop
-expect 'a failed stop refuses before the removal' 1 \
-  "docker update --restart=no $ID;docker stop -t 45 $ID;" selfhost_clear_crashed_media
+expect 'a failed stop restores the restart policy and refuses' 1 \
+  "docker update --restart=no $ID;docker stop -t 45 $ID;docker update --restart=unless-stopped $ID;" selfhost_clear_crashed_media
 FAIL_VERB='' IDS="$ID"$'\n'"$ID"
 expect 'an ambiguous media-plane refuses' 1 '' selfhost_clear_crashed_media
 IDS=''
