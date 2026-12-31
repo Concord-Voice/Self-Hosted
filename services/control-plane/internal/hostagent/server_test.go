@@ -22,12 +22,20 @@ func (e exitErr) ExitCode() int { return int(e) }
 type fakeRunner struct {
 	mu           sync.Mutex
 	args         [][]string
+	in           []string // standard input of each write
 	out          string
 	err          error
 	checkOut     string
 	checkOutputs []string
 	checkErr     error
 	wait         chan struct{}
+}
+
+func (f *fakeRunner) RunInput(ctx context.Context, args []string, input string, w io.Writer) error {
+	f.mu.Lock()
+	f.in = append(f.in, input)
+	f.mu.Unlock()
+	return f.Run(ctx, args, w)
 }
 
 func (f *fakeRunner) Run(ctx context.Context, args []string, w io.Writer) error {

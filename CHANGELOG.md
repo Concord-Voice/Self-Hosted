@@ -62,6 +62,8 @@ An authenticator app can now be replaced without turning MFA off, also with a ba
 
 ### Security
 
+- **Self-Hosted:** **BREAKING** Backups are now encrypted to a key that you keep off the server, and each one is deleted before it is 30 days old. `backup` and `update` are refused until you run `concord-selfhost backup-key init` and `backup-key confirm` once. The first `confirm` deletes all but the newest seven backups in `./backups`, and any that are 30 days old. (#868)
+- **Self-Hosted:** The Admin Console lists encrypted backups, restores one with its archive key, and shows health warnings such as a missing backup key. Update the Host Agent package too. (#868)
 - **Sessions:** A signed-out session now loses its machine ID and full IP address after one hour, and its device details after 30 days, when it also leaves the list of past sessions. Before, the server kept them for 90 days. Cleanup of existing rows begins at the first start after the update and can take several hours. (#870)
 - **Voice:** The server now deletes a mute, deafen or removal command after the media server has applied it. Before, the database kept who was affected, in which channel and session, without a limit. Cleanup of the old history begins at the first start after the update. Only the last published command stays. A command that is still waiting after an hour is reported in the control-plane log and never dropped. (#872)
 - **Accounts:** The server no longer keeps your earlier usernames, only the time of your last change. It also removes the hold on a former email address when the hold ends, a backup address that you did not confirm, and an age declaration that a sign-in provider has replaced. Cleanup of the old records begins at the first start after the update. (#873)

@@ -74,6 +74,8 @@ run_update() {
     source "$DEPLOY/selfhost-update.sh"
     # shellcheck disable=SC2329  # stub read by the sourced helper
     verb_backup() { printf 'backup\n' >>"$WORK/calls"; BACKUP_LAST_NAME=b.tar.gz; }
+    # shellcheck disable=SC2329  # stub read by the sourced helper
+    _backup_health() { printf '%s' "${BACKUP_WARNING:-}"; }
     verb_update "$@"
   )
 }
@@ -100,6 +102,8 @@ check_local() {
 
 fixture
 check_local ready "$WORK/signers"
+BACKUP_WARNING=backup_expiry_failed check_local ready "$WORK/signers"
+BACKUP_WARNING=backup_key_missing check_local update_requires_backup_key "$WORK/signers"
 check_local update_requires_signers "$WORK/empty-signers"
 printf 'release@concord ssh-ed25519 invalid\n' >"$WORK/invalid-signers"
 check_local update_requires_signers "$WORK/invalid-signers"

@@ -13,6 +13,40 @@ fails=0
 pass() { echo "PASS: $1"; }
 fail() { echo "FAIL: $1"; fails=$((fails + 1)); }
 
+# A synthetic operator key. The private half stays outside the tool's reach.
+KEYS="$WORK/keys" STATE="$WORK/state"
+export CONCORD_BACKUP_KEY_DIR_OVERRIDE="$KEYS" CONCORD_BACKUP_STATE_DIR_OVERRIDE="$STATE" CONCORD_BACKUP_UNIT_DIR_OVERRIDE="$WORK/units"
+mkdir -p "$KEYS" "$STATE" "$WORK/units"
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:4096 -out "$WORK/private.pem" 2>/dev/null
+openssl pkey -in "$WORK/private.pem" -pubout -out "$KEYS/current.pub"
+OAEP=(-pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 -pkeyopt rsa_mgf1_md:sha256)
+
+unwrap() { openssl base64 -d -A | openssl pkeyutl -decrypt -inkey "$WORK/private.pem" "${OAEP[@]}"; }
+# archive_key FILE — what the operator's other machine prints for this archive.
+archive_key() {
+  sed -n 2p "$1" 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["wrapped_key"], end="")' 2>/dev/null | unwrap 2>/dev/null
+}
+# opened FILE DIR — the contents of a sealed archive.
+opened() {
+  python3 - "$DEPLOY/selfhost-backup-archive.py" "$1" "$(archive_key "$1")" >"$WORK/opened.tar.gz" <<'PY'
+import importlib.util, sys, time
+spec = importlib.util.spec_from_file_location("archive", sys.argv[1]); a = importlib.util.module_from_spec(spec); spec.loader.exec_module(a)
+a.unseal(open(sys.argv[2], "rb"), sys.argv[3].encode(), int(time.time()), 1)
+PY
+  mkdir -p "$2" && tar -C "$2" -xzf "$WORK/opened.tar.gz"
+}
+# seal_file TAR OUT — any bytes as a valid sealed archive: anyone with the
+# public key can make one, so restore must check the contents too.
+seal_file() {
+  python3 - "$DEPLOY/selfhost-backup-archive.py" "$1" "$2" "$KEYS/current.pub" <<'PY'
+import importlib.util, sys, time
+spec = importlib.util.spec_from_file_location("archive", sys.argv[1]); a = importlib.util.module_from_spec(spec); spec.loader.exec_module(a)
+now = int(time.time())
+with open(sys.argv[2], "rb") as f, open(sys.argv[3], "wb") as out:
+    a.seal(f, out.fileno(), sys.argv[4], now, now + 86400)
+PY
+}
+
 # fixture MODE — fresh project root plus stubs; every call lands in $WORK/calls.
 fixture() {
   ROOT="$WORK/root-$RANDOM$RANDOM"
@@ -35,11 +69,13 @@ run_fn() {
     if [[ "${RUN_ERREXIT:-0}" == 1 ]]; then set -euo pipefail; fi
     PROJECT_ROOT="$ROOT"
     dependency_containers=0
+    rm -f -- "$WORK/scope-after"
     erasure_scope="${STUB_ERASURE_SCOPE_BEFORE:-${STUB_ERASURE_SCOPE:-legacy}}"
     # shellcheck source=../selfhost-backup.sh
     source "$DEPLOY/selfhost-backup.sh"
     # The suite runs unprivileged; STUB_ROOT=0 exercises the non-root refusal.
     _backup_is_root() { [[ "${STUB_ROOT:-1}" == 1 ]]; }
+    trusted_root_path() { [[ "${STUB_TRUSTED_PATH:-1}" == 1 ]]; }  # defined by concord-selfhost
     # The deploy directory owner is read for real unless a case forces it.
     if [[ -n "${STUB_OWNER_UID+x}" ]]; then
       _backup_owner_uid() { [[ "$STUB_OWNER_UID" != fail ]] && printf '%s\n' "$STUB_OWNER_UID"; }
@@ -74,6 +110,7 @@ run_fn() {
         'exec -T postgres pg_dump '*) printf 'PGDUMP-DATA' ;;
         *'to_regclass('*erasure_media_reclaim_states*) printf '%s\n' "${STUB_ERASURE_RELATION-1111}" ;;
         *'FROM public.erasure_history_operations'*)
+          [[ ! -s "$WORK/scope-after" ]] || erasure_scope="$(cat "$WORK/scope-after")"
           if [[ "$erasure_scope" == reclaim ]]; then
             if [[ "$*" == *'FROM public.erasure_media_reclaim_states'* ]]; then echo scoped; else echo legacy; fi
           else
@@ -81,7 +118,7 @@ run_fn() {
           fi ;;
         *' psql '*pg_database_size*) printf '%s\n' "${STUB_PG_BYTES:-1}" ;;
         'exec -T postgres pg_restore '*)
-          erasure_scope="${STUB_ERASURE_SCOPE_AFTER:-$erasure_scope}"
+          printf '%s' "${STUB_ERASURE_SCOPE_AFTER:-}" >"$WORK/scope-after"  # this runs in a pipeline
           cat >"$WORK/restored.dump"
           [[ "${STUB_PG_RESTORE_RC:-0}" == 0 ]] || return "$STUB_PG_RESTORE_RC"
           ;;
@@ -132,7 +169,11 @@ run_fn() {
         return 1
       fi
     }
-    "$@"
+    if [[ "$1" == verb_restore && -f "${2:-}" ]]; then
+      "$@" < <(if [[ -n "${STUB_ARCHIVE_KEY+x}" ]]; then printf '%s\n' "$STUB_ARCHIVE_KEY"; else archive_key "$2"; fi)
+    else
+      "$@"
+    fi
   )
 }
 
@@ -312,25 +353,27 @@ for missing in security_log_boundary db_roles_secrets nats_credentials; do
 done
 
 # ── backup admission refuses before staging or copies ─────────────────
+yesterday="$(date -u -d yesterday +%Y%m%d)"
 fixture bundled
 admit_out="$WORK/admit"
 mkdir -m 700 "$admit_out"
-for i in $(seq 1 24); do touch "$admit_out/concord-backup-20261114T01$(printf '%04d' "$i")Z.tar.gz"; done
+for i in $(seq 1 24); do touch "$admit_out/concord-backup-${yesterday}T01$(printf '%04d' "$i")Z.tar.gz"; done
 STUB_AVAILABLE_BYTES=999999999999 run_fn verb_backup --out "$admit_out" >/dev/null 2>&1; rc=$?
 [[ $rc -ne 0 && ! -s "$WORK/calls" && -z "$(find "$admit_out" -name '.staging*')" ]] \
   && pass "24 regular archives refuse before probes or staging" || fail "24 archives rc=$rc calls=$(cat "$WORK/calls")"
-touch "$admit_out/concord-backup-20261114T011111Z.tar.gz"
+touch "$admit_out/concord-backup-${yesterday}T011111Z.tar.gz"
 STUB_AVAILABLE_BYTES=999999999999 run_fn verb_backup --out "$admit_out" >/dev/null 2>&1; rc=$?
 [[ $rc -ne 0 && ! -s "$WORK/calls" ]] && pass "25 regular archives also refuse" || fail "25 archives rc=$rc"
 
 fixture bundled
 admit_out="$WORK/admit-links"
 mkdir -m 700 "$admit_out"
-for i in $(seq 1 23); do touch "$admit_out/concord-backup-20261114T02$(printf '%04d' "$i")Z.tar.gz"; done
-ln -s /etc/passwd "$admit_out/concord-backup-20261114T021111Z.tar.gz"
-mkdir "$admit_out/concord-backup-20261114T021112Z.tar.gz"
-count="$(run_fn _backup_archive_count "$admit_out")"
-[[ "$count" == 23 ]] && pass "only exact regular archives count toward the limit" || fail "archive count=$count"
+for i in $(seq 1 23); do touch "$admit_out/concord-backup-${yesterday}T02$(printf '%04d' "$i")Z.tar.gz"; done
+ln -s /etc/passwd "$admit_out/concord-backup-${yesterday}T021111Z.tar.gz"
+mkdir "$admit_out/concord-backup-${yesterday}T021112Z.tar.gz"
+touch "$admit_out/concord-backup-20200101T000000Z.tar.gz"
+run_fn _backup_begin "$admit_out" >/dev/null 2>&1 \
+  && pass "only regular archives within their limit count toward 24" || fail "23 archives and a link were refused"
 
 fixture bundled
 admit_out="$WORK/admit-space"
@@ -366,7 +409,7 @@ fixture bundled
 out="$(run_fn verb_backup --out "$WORK/bk" --json 2>/dev/null)"; rc=$?
 name="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["schema"]==1 and d["ok"] is True; print(d["archive"])' "$out" 2>/dev/null)"
 archive="$WORK/bk/$name"
-if [[ $rc -eq 0 && "$name" =~ ^concord-backup-[0-9]{8}T[0-9]{6}Z\.tar\.gz$ && -f "$archive" ]]; then
+if [[ $rc -eq 0 && "$name" =~ ^concord-backup-[0-9]{8}T[0-9]{6}Z\.tar\.gz\.sealed$ && -f "$archive" ]]; then
   pass "backup --json names the archive it wrote"
 else
   fail "backup --json rc=$rc out=$out"
@@ -374,7 +417,7 @@ fi
 [[ "$(stat -c %a "$archive" 2>/dev/null)" == 600 && "$(stat -c %a "$WORK/bk")" == 700 ]] \
   && pass "archive is 0600 inside a 0700 directory" \
   || fail "modes: archive $(stat -c %a "$archive" 2>/dev/null) dir $(stat -c %a "$WORK/bk")"
-mkdir "$WORK/x1" && tar -C "$WORK/x1" -xzf "$archive"
+opened "$archive" "$WORK/x1"
 python3 - "$WORK/x1" <<'PY' && pass "manifest records release, mode and correct checksums for all three parts" || fail "manifest wrong"
 import hashlib, json, os, sys
 d = sys.argv[1]
@@ -690,7 +733,7 @@ refuse_case() { # LABEL ARCHIVE
   else fail "restore $1 rc=$rc calls=$(cat "$WORK/calls")"; fi
 }
 repack() { # DIR OUT
-  tar -C "$1" -czf "$2" .
+  tar -C "$1" -czf "$WORK/repacked" . && seal_file "$WORK/repacked" "$2"
 }
 refresh_env_checksum() { # DIR — make an intentionally altered test archive internally consistent.
   python3 - "$1" <<'PY'
@@ -729,7 +772,7 @@ printf 'POSTGRES_PASSWORD=x\n  JWT_SECRET=archive-jwt-secret\n' >"$ROOT/.env"
 refuse_case "an install with only an indented JWT_SECRET" "$archive"
 printf 'POSTGRES_PASSWORD=x\nJWT_SECRET=archive-jwt-secret\n' >"$ROOT/.env" # pragma: allowlist secret
 STUB_MODE=byo-s3 refuse_case "a storage-mode mismatch" "$archive"
-printf 'not a tarball' >"$WORK/junk.tar.gz"
+printf 'not a tarball' >"$WORK/junk" && seal_file "$WORK/junk" "$WORK/junk.tar.gz"
 refuse_case "a non-archive" "$WORK/junk.tar.gz"
 python3 - "$WORK/x1" "$WORK/escape.tar.gz" <<'PY'
 import os, sys, tarfile
@@ -739,7 +782,15 @@ with tarfile.open(out, "w:gz") as t:
         t.add(os.path.join(src, n), arcname="./" + n)
     t.add(os.path.join(src, "env"), arcname="../escape a")
 PY
-refuse_case "a parent-path entry" "$WORK/escape.tar.gz"
+seal_file "$WORK/escape.tar.gz" "$WORK/escape.sealed"
+refuse_case "a parent-path entry" "$WORK/escape.sealed"
+repack "$WORK/x1" "$WORK/control.sealed"
+STUB_ARCHIVE_KEY="$(printf 'a%.0s' {1..64})" refuse_case "a wrong archive key" "$WORK/control.sealed"
+STUB_ARCHIVE_KEY='' refuse_case "an empty archive key" "$WORK/control.sealed"
+head -c -1 "$archive" >"$WORK/cut.sealed"
+refuse_case "a cut archive" "$WORK/cut.sealed"
+tar -C "$WORK/x1" -czf "$WORK/plain.tar.gz" .
+refuse_case "an unencrypted archive" "$WORK/plain.tar.gz"
 
 # ── a failure after the stop says the stack is stopped ────────────────
 : >"$WORK/calls"
@@ -748,6 +799,14 @@ err="$(STUB_DOCKER_RC=1 run_fn verb_restore "$archive" --confirm 2>&1 >/dev/null
   && ! grep -Eq '^compose down$|^main up$' "$WORK/calls" \
   && pass "a MinIO restore failure says the stack is stopped and does not start it" \
   || fail "MinIO failure rc=$rc err=$err"
+
+# ── root writes only below directories that no other account can change ─
+err="$(STUB_TRUSTED_PATH=0 run_fn verb_backup --out "$WORK/untrusted" 2>&1 >/dev/null)"; rc=$?
+[[ $rc -ne 0 && "$err" == *'every parent belongs to root'* && -z "$(ls -A "$WORK/untrusted" 2>/dev/null)" ]] \
+  && pass 'root refuses a backup directory below an untrusted parent' || fail "untrusted parent rc=$rc err=$err"
+err="$(STUB_TRUSTED_PATH=0 STUB_OWNER_UID=0 run_fn verb_backup_key confirm 2>&1 >/dev/null)"; rc=$?
+[[ $rc -ne 0 && "$err" == *'install path'* ]] \
+  && pass 'confirm refuses a root timer on an install path that another account can change' || fail "untrusted timer rc=$rc err=$err"
 
 # ── --out never loosens or tightens a directory it did not create ─────
 fixture bundled
@@ -761,7 +820,7 @@ run_fn verb_backup --out "$WORK/shared" >/dev/null 2>&1; rc=$?
 fixture byo-s3
 out="$(run_fn verb_backup --out "$WORK/bk2" --json 2>/dev/null)"
 name="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["archive"])' "$out" 2>/dev/null)"
-if [[ -n "$name" ]] && ! tar -tzf "$WORK/bk2/$name" | grep -q minio.tar && ! grep -q '^docker' "$WORK/calls"; then
+if [[ -n "$name" ]] && opened "$WORK/bk2/$name" "$WORK/x-byo" && [[ -f "$WORK/x-byo/env" && ! -e "$WORK/x-byo/minio.tar" ]] && ! grep -q '^docker' "$WORK/calls"; then
   pass "BYO S3 backup skips MinIO"
 else
   fail "BYO S3 backup out=$out calls=$(cat "$WORK/calls")"
@@ -773,7 +832,8 @@ git -C "$ROOT" init -q && git -C "$ROOT" -c user.name=t -c user.email=t@example.
 commit="$(git -C "$ROOT" rev-parse HEAD)"
 out="$(run_fn verb_backup --out "$WORK/bk4" --json 2>/dev/null)"
 name="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["archive"])' "$out" 2>/dev/null)"
-got="$(tar -xzOf "$WORK/bk4/$name" ./manifest.json 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["release"])' 2>/dev/null)"
+opened "$WORK/bk4/$name" "$WORK/x-git"
+got="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["release"])' <"$WORK/x-git/manifest.json" 2>/dev/null)"
 [[ -n "$commit" && "$got" == "$commit" ]] && pass "a git checkout records its commit even when VERSION exists" \
   || fail "release in git checkout: got=$got want=$commit"
 
@@ -812,6 +872,149 @@ fixture bundled
 STUB_COMPOSE_RC=1 run_fn verb_backup --out "$WORK/bk3" >/dev/null 2>&1; rc=$?
 [[ $rc -ne 0 && -z "$(find "$WORK/bk3" -mindepth 1 2>/dev/null)" ]] \
   && pass "a failed pg_dump leaves no archive or staging" || fail "failed dump rc=$rc left: $(find "$WORK/bk3" -mindepth 1)"
+
+# ── encryption (#868) ─────────────────────────────────────────────────
+fixture bundled
+MARK=synthetic-secret-marker
+printf 'POSTGRES_PASSWORD=x\nJWT_SECRET=%s\n' "$MARK" >"$ROOT/.env"  # pragma: allowlist secret -- a made-up fixture value
+nokey="$WORK/no-key"; mkdir -m 700 "$nokey"
+mv "$KEYS/current.pub" "$WORK/current.pub"
+for state in 'init --export-dir DIR' confirm; do
+  : >"$WORK/calls"
+  [[ "$state" == confirm ]] && cp "$WORK/current.pub" "$KEYS/pending.pub"
+  err="$(RUN_ERREXIT=1 run_fn verb_backup --out "$nokey" 2>&1 >/dev/null)"; rc=$?
+  if [[ $rc -ne 0 && ! -s "$WORK/calls" && -z "$(ls -A "$nokey")" \
+    && "$err" == *"sudo $(printf '%q' "$ROOT/infrastructure/deploy/concord-selfhost") backup-key $state"* ]]; then
+    pass "without a confirmed key, backup refuses before any call and prints backup-key $state"
+  else
+    fail "backup without a key ($state) rc=$rc err=$err calls=$(cat "$WORK/calls")"
+  fi
+done
+[[ "$(run_fn _backup_health)" == backup_key_missing ]] && pass "health warns about a missing key" || fail "no missing-key warning"
+rm "$KEYS/pending.pub"; mv "$WORK/current.pub" "$KEYS/current.pub"
+
+# Kill backup and restore at each step: no file may hold the marker text.
+grep -q -- 'docker run --rm --log-driver none --network none -u 0 ' "$DEPLOY/selfhost-backup.sh" \
+  && pass "Docker keeps no log of the object store" || fail "the object store stream goes to a container log"
+kill_case() { # LABEL SEAM ARGS... — SEAM is the function that kills the run
+  local label="$1" seam="$2" left; shift 2
+  (
+    eval "real_$(declare -f run_fn)"
+    export KILL_SEAM="$seam"
+    run_killed() { # shellcheck disable=SC2317
+      real_run_fn _killed "$@"
+    }
+    # shellcheck disable=SC2317,SC2329
+    _killed() {
+      KILL_PID="$BASHPID"
+      case "$KILL_SEAM" in
+        create) _backup_tool() { [[ "$1" == create ]] && kill -9 "$KILL_PID" "$BASHPID"; python3 -I -B "$DEPLOY/selfhost-backup-archive.py" "$STATE" "$KEYS" "$@"; } ;;
+        dump) docker() { case "$*" in *'--entrypoint du '*) echo '1 /data' ;; *) kill -9 "$KILL_PID"; command sleep 1 ;; esac; } ;;
+        *) eval "$KILL_SEAM() { kill -9 \$KILL_PID \$BASHPID; }" ;;
+      esac
+      if [[ "$1" == verb_restore ]]; then "$@" < <(archive_key "$2"); else "$@"; fi
+    }
+    TMPDIR="$WORK/tmp" run_killed "$@"
+  ) >/dev/null 2>&1
+  left="$(grep -rlE "$MARK|PGDUMP-DATA|MINIO-DATA" "$WORK/killed" "$WORK/tmp" "$ROOT" 2>/dev/null | grep -v "^$ROOT/.env")"
+  if [[ -z "$left" && -n "$(find "$WORK/killed" "$WORK/tmp" -mindepth 1 -name '*staging*' -o -mindepth 1 -name 'tmp.*')" ]]; then
+    pass "a run killed $label leaves staging but nothing readable"
+  else
+    fail "killed $label readable=$left staging=$(ls -A "$WORK/killed" "$WORK/tmp")"
+  fi
+}
+mkdir -m 700 "$WORK/killed" "$WORK/tmp"
+kill_case 'after the database dump' dump verb_backup --out "$WORK/killed"
+kill_case 'before the archive is sealed' create verb_backup --out "$WORK/killed"
+name="$(run_fn verb_backup --out "$WORK/killed" --json 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["archive"])')"
+[[ -n "$name" && -z "$(find "$WORK/killed" -name '.*' -mindepth 1)" ]] \
+  && pass "the next backup removes the staging of a killed one" || fail "stale staging: $(ls -A "$WORK/killed")"
+kill_case 'during restore' _erasure_recovery_quarantine verb_restore "$WORK/killed/$name" --confirm
+compgen -G "$ROOT/.env.restore.*" >/dev/null || fail "the killed restore left no .env copy to clean up"
+printf 'POSTGRES_PASSWORD=x\nJWT_SECRET=%s\n' "$MARK" >"$ROOT/.env"  # pragma: allowlist secret -- a made-up fixture value
+out="$(run_fn verb_restore "$WORK/killed/$name" --confirm 2>&1)"; rc=$?
+[[ $rc -eq 0 ]] && ! compgen -G "$ROOT/.env.restore.*" >/dev/null \
+  && pass "the next restore removes the .env copy of a killed one" || fail "restore after a kill rc=$rc out=$out"
+[[ "$out" == *'openssl pkeyutl -decrypt'* && "$out" == *'brew --prefix openssl@3'* && "$out" != *"$(archive_key "$WORK/killed/$name")"* ]] \
+  && pass "restore prints the command for the key machine, never the archive key" || fail "restore prompt: $out"
+
+# ── the key is created, moved, proven, and then used ──────────────────
+fixture bundled
+STUB_OWNER_UID=0
+export_dir="$WORK/export"; mkdir -m 700 "$export_dir"
+mkdir "$WORK/bin"; printf '#!/bin/sh\necho "systemctl $*" >>"%s"\n' "$WORK/calls" >"$WORK/bin/systemctl"; chmod 755 "$WORK/bin/systemctl"
+PATH="$WORK/bin:$PATH"
+phrase='correct horse battery'   # pragma: allowlist secret -- a made-up fixture value
+export CONCORD_BACKUP_KEY_DIR_OVERRIDE="$WORK/keys2" CONCORD_BACKUP_STATE_DIR_OVERRIDE="$WORK/state2"
+# The state goes to the account that runs the suite, because only root can give files away.
+# shellcheck disable=SC2317,SC2329
+_key_verb() {
+  _backup_tool() {
+    [[ "$1" != key-confirm ]] || set -- key-confirm "$(id -u)"
+    python3 -I -B "$DEPLOY/selfhost-backup-archive.py" "$BACKUP_STATE_DIR" "$BACKUP_KEY_DIR" "$@"
+  }
+  verb_backup_key "$@"
+}
+key_verb() { run_fn _key_verb "$@"; }
+STUB_ROOT=0 key_verb init --export-dir "$export_dir" >/dev/null 2>&1 && fail "backup-key ran without root" || pass "backup-key needs root"
+printf 'short\nshort\n' | key_verb init --export-dir "$export_dir" >/dev/null 2>&1
+printf '%s\nother phrase here\n' "$phrase" | key_verb init --export-dir "$export_dir" >/dev/null 2>&1
+[[ -z "$(ls -A "$export_dir")" && ! -e "$WORK/keys2" ]] && pass "a short or mistyped passphrase creates no key" || fail "a bad passphrase left a key"
+printf '%s\n%s\n' "$phrase" "$phrase" | key_verb init --export-dir "$export_dir" >"$WORK/init.out" 2>&1; rc=$?
+if [[ $rc -eq 0 && "$(head -n1 "$export_dir"/concord-backup-????????.pem)" =~ ^-----BEGIN\ ENCRYPTED\ [A-Z]+\ KEY-----$ ]] \
+  && ! grep -rlq 'PRIVATE KEY' "$WORK/keys2" && [[ ! -e "$WORK/keys2/current.pub" ]]; then
+  pass "init exports an encrypted private key and does not use it yet"
+else
+  fail "init rc=$rc out=$(cat "$WORK/init.out")"
+fi
+err="$(key_verb confirm 2>&1 </dev/null)"; rc=$?
+[[ $rc -ne 0 && "$err" == *'to another machine first'* && ! -e "$WORK/keys2/current.pub" ]] \
+  && pass "confirm refuses while the private key is still on the server" || fail "confirm with the key in place rc=$rc err=$err"
+mv "$export_dir"/concord-backup-????????.pem "$WORK/moved.pem"
+err="$(echo 0000 | key_verb confirm 2>&1)"; rc=$?
+[[ $rc -ne 0 && "$err" == *'wrong code'* && ! -e "$WORK/keys2/current.pub" ]] \
+  && pass "confirm refuses a wrong code" || fail "wrong code rc=$rc err=$err"
+# answer — read the printed command from confirm and run it, as the operator does.
+confirm_run() { # BACKUP_RC — stands in for the operator and the installed CLI
+  : >"$WORK/calls"; : >"$WORK/confirm.err"
+  printf '#!/bin/sh\necho "cli $*" >>"%s"\nexit %s\n' "$WORK/calls" "$1" >"$ROOT/infrastructure/deploy/concord-selfhost"
+  chmod 755 "$ROOT/infrastructure/deploy/concord-selfhost"
+  rm -f "$WORK/answer"; mkfifo "$WORK/answer"
+  (
+    for ((i = 0; i < 100; i++)); do grep -q mgf1 "$WORK/confirm.err" && break; command sleep 0.1; done
+    printf '%s' "$phrase" >"$WORK/phrase"
+    sed -n "s/.*echo '\\([^']*\\)'.*/\\1/p" "$WORK/confirm.err" | openssl base64 -d -A \
+      | openssl pkeyutl -decrypt -inkey "$WORK/moved.pem" -passin "file:$WORK/phrase" "${OAEP[@]}"
+    echo
+  ) >"$WORK/answer" &
+  key_verb confirm <"$WORK/answer" >"$WORK/confirm.out" 2>"$WORK/confirm.err"
+}
+confirm_run 1; rc=$?
+[[ $rc -ne 0 && -e "$WORK/keys2/current.pub" ]] && grep -qx 'cli backup' "$WORK/calls" && ! grep -q 'systemctl \(enable\|start\)' "$WORK/calls" \
+  && pass "a failed first backup leaves the removal of old backups off" || fail "failed first backup rc=$rc calls=$(cat "$WORK/calls") err=$(cat "$WORK/confirm.err")"
+: >"$WORK/calls"
+printf '#!/bin/sh\necho "cli $*" >>"%s"\n' "$WORK/calls" >"$ROOT/infrastructure/deploy/concord-selfhost"
+key_verb confirm </dev/null >/dev/null 2>"$WORK/confirm.err"; rc=$?
+if [[ $rc -eq 0 && "$(cat "$WORK/calls")" == $'cli backup\nsystemctl daemon-reload\nsystemctl enable --now concord-backup-expiry.timer\nsystemctl start concord-backup-expiry.service' ]] \
+  && grep -qx 'User=root' "$WORK/units/concord-backup-expiry.service" && grep -qx 'Persistent=true' "$WORK/units/concord-backup-expiry.timer"; then
+  pass "a second confirm needs no code, takes the backup, then turns on the hourly removal"
+else
+  fail "second confirm rc=$rc calls=$(cat "$WORK/calls") err=$(cat "$WORK/confirm.err")"
+fi
+printf '#!/bin/sh\n[ "$1" != start ]\n' >"$WORK/bin/systemctl"
+key_verb confirm </dev/null >/dev/null 2>"$WORK/confirm.err"; rc=$?
+[[ $rc -eq 0 ]] && grep -q 'removal is on, but its first pass has warnings' "$WORK/confirm.err" \
+  && pass "a first pass with warnings does not say that the timer is off" || fail "first pass with warnings rc=$rc err=$(cat "$WORK/confirm.err")"
+printf '#!/bin/sh\n[ "$1" != enable ]\n' >"$WORK/bin/systemctl"
+key_verb confirm </dev/null >/dev/null 2>&1 && fail "confirm accepted a timer that did not start" || pass "confirm fails when the timer does not start"
+export CONCORD_BACKUP_KEY_DIR_OVERRIDE="$KEYS" CONCORD_BACKUP_STATE_DIR_OVERRIDE="$STATE"
+
+# ── back to an older release ──────────────────────────────────────────
+back="$WORK/killed/$name"
+run_fn verb_backup_open "$back" < <(archive_key "$back") >/dev/null 2>&1; rc=$?
+plain="${back%.sealed}"
+[[ $rc -eq 0 && "$(stat -c %a "$plain")" == 600 ]] && grep -q '"release": "v9.9.9"' < <(tar -xzOf "$plain" manifest.json) \
+  && pass "backup-open writes the original archive for an older release" || fail "backup-open rc=$rc"
 
 # Exercise the production Lua through its shell wrapper against an isolated
 # Redis: a local redis-server on a short Unix socket, else the pinned compose
@@ -1068,6 +1271,13 @@ if [[ "${SELFHOST_RESTORE_USER_ROOT_PROOF:-}" == 1 ]]; then
   fi
 else
   echo "SKIP: restore-user root-container proof (set SELFHOST_RESTORE_USER_ROOT_PROOF=1)"
+fi
+
+# The archive format and its expiry have their own suite, with an injected clock.
+if out="$(python3 -B "$HERE/test_selfhost_backup_archive.py" 2>&1)"; then
+  pass "sealed archive format and expiry suite"
+else
+  fail "sealed archive format and expiry suite: $out"
 fi
 
 echo
