@@ -286,6 +286,9 @@ func recoveryInlineAlternativeSatisfied(proved, required []string) bool {
 // the same signed recovery challenge. Recording and issuing independently
 // revalidate the operation under their own locks before they can use it.
 func (p *PhoneOperations) approvedRecoveryTx(ctx context.Context, tx *sql.Tx, r phoneCheckRequest) (PhoneProof, error) {
+	if r.approvedHash == "" || subtle.ConstantTimeCompare([]byte(r.approvedHash), []byte(sha256Hex(r.code))) != 1 {
+		return PhoneProof{}, ErrPhoneMFAInvalid
+	}
 	proof := PhoneProof{UserID: r.userID, Purpose: PhonePurposeRecovery, ChallengeJTI: r.challengeJTI, CredentialEpoch: r.credentialEpoch}
 	err := tx.QueryRowContext(ctx, `SELECT o.operation_id, o.factor_id, o.factor_revision
 		FROM phone_mfa_operations o

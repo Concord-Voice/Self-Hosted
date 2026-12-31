@@ -101,7 +101,7 @@ func (p *PhoneOperations) reserveCancellationTx(ctx context.Context, tx *sql.Tx,
 }
 
 func (p *PhoneOperations) cancelExpiredChallenge(ctx context.Context, canceler phoneverify.Canceler, d phoneDispatch) error {
-	netCtx, cancel := context.WithDeadline(ctx, d.deadline)
+	netCtx, cancel := context.WithDeadline(context.WithoutCancel(ctx), d.deadline)
 	err := canceler.Cancel(netCtx, *d.cancel)
 	cancel()
 	recordCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)

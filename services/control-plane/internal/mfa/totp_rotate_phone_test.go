@@ -3,8 +3,10 @@ package mfa_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -14,6 +16,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 	"github.com/pquerna/otp"
 	"github.com/pquerna/otp/totp"
+	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -111,7 +114,7 @@ func sentPhoneRotation(t *testing.T, provider *toggleablePhoneProvider) (ts *tes
 
 	// Send the phone rotation code
 	send := ts.DoRequest(http.MethodPost, "/api/v1/mfa/totp/rotate/send-code", map[string]any{
-		"method": "phone", "route": "text",
+		"password": testPassword, "method": "phone", "route": "text",
 	}, testhelpers.AuthHeaders(user.AccessToken))
 	require.Equal(t, http.StatusOK, send.Code, send.Body.String())
 	var sendBody map[string]any
@@ -133,7 +136,7 @@ func TestTOTPRotate_PhoneRecovery_EndToEnd(t *testing.T) {
 	// resend goes to the same operation, so the challenge stays the same.
 	resend := func() *httptest.ResponseRecorder {
 		return ts.DoRequest(http.MethodPost, "/api/v1/mfa/totp/rotate/send-code", map[string]any{
-			"method": "phone", "route": "text",
+			"password": testPassword, "method": "phone", "route": "text",
 		}, testhelpers.AuthHeaders(user.AccessToken))
 	}
 	repeat := resend()
@@ -285,7 +288,7 @@ func TestTOTPRotate_PhoneChallengeLivesAsLongAsItsOperation(t *testing.T) {
 	require.NoError(t, err)
 
 	send := ts.DoRequest(http.MethodPost, "/api/v1/mfa/totp/rotate/send-code", map[string]any{
-		"method": "phone", "route": "text",
+		"password": testPassword, "method": "phone", "route": "text",
 	}, testhelpers.AuthHeaders(user.AccessToken))
 
 	require.Equal(t, http.StatusOK, send.Code, send.Body.String())
@@ -312,8 +315,118 @@ func TestTOTPRotate_ExpiredPhoneApprovalFreesTheNumber(t *testing.T) {
 	require.NoError(t, ts.Redis.Del(t.Context(), "mfa_totp_rotate_phone_challenge:"+user.ID).Err())
 
 	send := ts.DoRequest(http.MethodPost, "/api/v1/mfa/totp/rotate/send-code", map[string]any{
-		"method": "phone", "route": "text",
+		"password": testPassword, "method": "phone", "route": "text",
 	}, testhelpers.AuthHeaders(user.AccessToken))
 
 	require.Equal(t, http.StatusOK, send.Code, send.Body.String())
+}
+
+// A phone kept for recovery only still approves a replacement, for the login
+// that asked for the code and no other.
+func TestTOTPRotate_RecoveryOnlyPhoneAndAnotherLogin(t *testing.T) {
+	provider := &toggleablePhoneProvider{status: phoneverify.StatusApproved}
+	ts, user, challengeID, _ := sentPhoneRotation(t, provider)
+	_, err := ts.DB.Exec(`UPDATE users SET recovery_only_methods = '{sms}' WHERE id = $1`, user.ID)
+	require.NoError(t, err)
+	begin := func(access string) *httptest.ResponseRecorder {
+		return ts.DoRequest(http.MethodPost, "/api/v1/mfa/totp/rotate/begin", map[string]any{
+			"password": testPassword, "method": "phone", "challenge_id": challengeID, "mfa_code": "123456",
+		}, testhelpers.AuthHeaders(access))
+	}
+
+	other := begin(ts.RenewedAccessToken(t, user.ID))
+	require.Equal(t, http.StatusForbidden, other.Code, other.Body.String())
+	own := begin(user.AccessToken)
+	require.Equal(t, http.StatusOK, own.Code, own.Body.String())
+}
+
+// Only the code that the provider approved resumes a saved approval.
+func TestTOTPRotate_PhoneApprovalResumesOnlyWithItsCode(t *testing.T) {
+	provider := &toggleablePhoneProvider{status: phoneverify.StatusApproved}
+	ts, user, challengeID, _ := sentPhoneRotation(t, provider)
+	begin := func(code string) *httptest.ResponseRecorder {
+		return ts.DoRequest(http.MethodPost, "/api/v1/mfa/totp/rotate/begin", map[string]any{
+			"password": testPassword, "method": "phone", "challenge_id": challengeID, "mfa_code": code,
+		}, testhelpers.AuthHeaders(user.AccessToken))
+	}
+	// A key registered while the provider answers changes what is required.
+	provider.onCheck = func() {
+		_, err := ts.DB.Exec(`INSERT INTO user_mfa_webauthn (user_id, credential_id, credential_name, credential_type, public_key, sign_count)
+			VALUES ($1, 'resume-id', 'Owner key', 'public-key', 'resume-key', 0)`, user.ID)
+		require.NoError(t, err)
+	}
+	refused := begin("123456")
+	require.Equal(t, http.StatusConflict, refused.Code, refused.Body.String())
+	_, err := ts.DB.Exec(`DELETE FROM user_mfa_webauthn WHERE user_id = $1`, user.ID)
+	require.NoError(t, err)
+	checks := provider.checkCount()
+
+	other := begin("654321")
+	require.Equal(t, http.StatusForbidden, other.Code, other.Body.String())
+	same := begin("123456")
+	require.Equal(t, http.StatusOK, same.Code, same.Body.String())
+	require.Equal(t, checks, provider.checkCount())
+}
+
+// duringResendHook runs do just before a resend extends its challenge.
+type duringResendHook struct {
+	key string
+	do  func()
+}
+
+func (duringResendHook) DialHook(next redis.DialHook) redis.DialHook { return next }
+func (duringResendHook) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return next
+}
+func (h duringResendHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		args := cmd.Args()
+		if len(args) > 1 && args[1] == h.key && (cmd.Name() == "pexpire" || cmd.Name() == "set" && !strings.Contains(fmt.Sprint(args...), "nx")) {
+			h.do()
+		}
+		return next(ctx, cmd)
+	}
+}
+
+// A resend extends the challenge and changes nothing else in it, whatever a
+// begin did to it while the code went out.
+func TestTOTPRotate_ResendKeepsWhatBeginDid(t *testing.T) {
+	for _, refused := range []bool{false, true} {
+		t.Run(fmt.Sprintf("begin refused=%v", refused), func(t *testing.T) {
+			ts, user, challengeID, _ := sentPhoneRotation(t, &toggleablePhoneProvider{status: phoneverify.StatusApproved})
+			_, err := ts.DB.Exec(`UPDATE phone_mfa_operations SET next_send_at = now() - interval '1 second' WHERE user_id = $1 AND purpose = 'mfa_upgrade'`, user.ID)
+			require.NoError(t, err)
+			begin := func() *httptest.ResponseRecorder {
+				return ts.DoRequest(http.MethodPost, "/api/v1/mfa/totp/rotate/begin", map[string]any{
+					"password": testPassword, "method": "phone", "challenge_id": challengeID, "mfa_code": "123456",
+				}, testhelpers.AuthHeaders(user.AccessToken))
+			}
+			key, budget := "mfa_totp_rotate_phone_challenge:"+user.ID, "stepup:mfa_settings:"+user.ID
+			var once sync.Once
+			var during *httptest.ResponseRecorder
+			ts.Redis.AddHook(duringResendHook{key, func() {
+				once.Do(func() {
+					if refused {
+						ts.Redis.Set(context.Background(), budget, 5, time.Minute)
+					}
+					during = begin()
+					ts.Redis.Del(context.Background(), budget)
+				})
+			}})
+			resent := ts.DoRequest(http.MethodPost, "/api/v1/mfa/totp/rotate/send-code", map[string]any{
+				"password": testPassword, "method": "phone", "route": "text",
+			}, testhelpers.AuthHeaders(user.AccessToken))
+			require.Equal(t, http.StatusOK, resent.Code, resent.Body.String())
+			require.NotNil(t, during)
+
+			if !refused {
+				require.Equal(t, http.StatusOK, during.Code, during.Body.String())
+				require.Zero(t, ts.Redis.Exists(t.Context(), key).Val(), "a spent challenge stays spent")
+				return
+			}
+			require.Equal(t, http.StatusTooManyRequests, during.Code, during.Body.String())
+			again := begin()
+			require.Equal(t, http.StatusOK, again.Code, again.Body.String())
+		})
+	}
 }

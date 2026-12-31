@@ -167,7 +167,7 @@ func TestTOTPRotate_RotatedEpochIsSignedOut(t *testing.T) {
 	_, err := db.Exec(`UPDATE users SET credential_epoch = 'rotated' WHERE id = $1`, userID)
 	require.NoError(t, err)
 
-	require.Equal(t, http.StatusUnauthorized, rrCall(h.TOTPRotateSendCode, `{"method":"email"}`, userID, "").Code)
+	require.Equal(t, http.StatusUnauthorized, rrCall(h.TOTPRotateSendCode, fmt.Sprintf(`{"method":"email","password":%q}`, iuPassword), userID, "").Code)
 	require.Equal(t, http.StatusUnauthorized, rrFinish(h, userID, begun, iuTOTPCode(t, rrSecret(t, begun))).Code)
 	require.Equal(t, before, rrNonce(t, db, userID))
 }
@@ -219,7 +219,7 @@ func TestTOTPRotate_DatabaseFaultsFailClosed(t *testing.T) {
 				body := iuBody(t, begun)
 				w = rrFinish(h, userID, body, iuTOTPCode(t, rrSecret(t, body)))
 			case send:
-				w = rrCall(h.TOTPRotateSendCode, `{"method":"email"}`, userID, "")
+				w = rrCall(h.TOTPRotateSendCode, fmt.Sprintf(`{"method":"email","password":%q}`, iuPassword), userID, "")
 			}
 			sfRequireFired(t, hits)
 			require.Equal(t, http.StatusInternalServerError, w.Code, w.Body.String())
@@ -331,7 +331,7 @@ func TestTOTPRotate_RedisFaultsFailClosed(t *testing.T) {
 			case "finish":
 				w = rrFinish(h, userID, map[string]interface{}{"rotation_id": "any"}, "123456")
 			case "send":
-				w = rrCall(h.TOTPRotateSendCode, `{"method":"email"}`, userID, "")
+				w = rrCall(h.TOTPRotateSendCode, fmt.Sprintf(`{"method":"email","password":%q}`, iuPassword), userID, "")
 			case "email":
 				rrStoreEmailCode(t, h, userID)
 				w = rrBeginEmail(h, userID)
@@ -460,7 +460,7 @@ func TestTOTPRotate_EmailCodeAloneRefusedInHardenedMode(t *testing.T) {
 	require.Equal(t, http.StatusForbidden, w.Code, w.Body.String())
 	require.Equal(t, errMsgTOTPRotatePaired, iuBody(t, w)["error"])
 	require.Equal(t, []interface{}{"totp", "backup_code"}, iuBody(t, w)["methods"])
-	w = rrCall(h.TOTPRotateSendCode, `{"method":"email"}`, userID, "")
+	w = rrCall(h.TOTPRotateSendCode, fmt.Sprintf(`{"method":"email","password":%q}`, iuPassword), userID, "")
 	require.Equal(t, http.StatusConflict, w.Code)
 	require.Equal(t, errMsgTOTPRotatePaired, iuBody(t, w)["error"])
 	w = rrBegin(h, userID, "backup_code", codes[0])

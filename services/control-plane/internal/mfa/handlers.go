@@ -89,6 +89,7 @@ const (
 	errMsgFailedStartVerification    = "Failed to start verification"
 	errMsgFailedListKeys             = "Failed to list credentials"
 	errMsgFailedDeleteCredential     = "Failed to delete credential"
+	errMsgFailedRegistration         = "Failed to complete registration"
 	errMsgFailedSendCode             = "Failed to send code"
 	errMsgFailedVerify               = "Failed to verify"
 	errMsgInlineVerificationFailed   = "Verification failed. Try again."
@@ -2182,14 +2183,7 @@ func storeWebAuthnCredentialTx(ctx context.Context, tx *sql.Tx, userID string, c
 	return nil
 }
 
-// takeRegistrationMeta reads and deletes the registration session in one step,
-// so no failed delete can leave it replayable until its TTL runs out. It has
-// answered the request when ok is false.
-func (h *Handler) takeRegistrationMeta(c *gin.Context, userID, failMsg string) (webAuthnRegMeta, bool) {
-	raw, err := h.redis.GetDel(c.Request.Context(), fmt.Sprintf(redisKeyWebAuthnReg, userID)).Bytes()
-	return h.decodeRegistrationMeta(c, raw, err, failMsg)
-}
-
+// decodeRegistrationMeta has answered the request when ok is false.
 func (h *Handler) decodeRegistrationMeta(c *gin.Context, raw []byte, err error, failMsg string) (meta webAuthnRegMeta, ok bool) {
 	if errors.Is(err, redis.Nil) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgNoRegInProgress})
@@ -2226,13 +2220,32 @@ func (m *webAuthnRegMeta) boundTo(c *gin.Context) bool {
 	return sameLogin && sameEpoch
 }
 
+// challengeIs reports whether challenge is the one register/begin returned for
+// this ceremony. Only the client that passed the step-up there has it.
+func (m *webAuthnRegMeta) challengeIs(challenge string) bool {
+	var session webauthn.SessionData
+	if challenge == "" || json.Unmarshal([]byte(m.Session), &session) != nil || session.Challenge == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(session.Challenge), []byte(challenge)) == 1
+}
+
 // WebAuthnRegisterFallback atomically downgrades an in-flight passkey
 // registration session to a non-resident Security Key ceremony without
-// requiring the user to re-enter password/MFA. Single-use and preserves the
-// original session TTL ceiling.
+// requiring the user to re-enter password/MFA: the caller sends the challenge
+// that register/begin returned instead. Single-use and preserves the original
+// session TTL ceiling.
 func (h *Handler) WebAuthnRegisterFallback(c *gin.Context) {
 	userID := c.GetString("user_id")
 	ctx := c.Request.Context()
+
+	var req struct {
+		Challenge string `json:"challenge"`
+	}
+	if err := bindOptionalJSON(c, &req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgInvalidRequest})
+		return
+	}
 
 	// Read only: a refused fallback must leave the ceremony it was refused for.
 	key := fmt.Sprintf(redisKeyWebAuthnReg, userID)
@@ -2245,7 +2258,7 @@ func (h *Handler) WebAuthnRegisterFallback(c *gin.Context) {
 		c.JSON(http.StatusConflict, gin.H{"error": errMsgFallbackOnce})
 		return
 	}
-	if meta.LoginFamily == "" || !meta.boundTo(c) {
+	if meta.LoginFamily == "" || !meta.boundTo(c) || !meta.challengeIs(req.Challenge) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Registration session does not match this sign-in"})
 		return
 	}
@@ -2307,7 +2320,9 @@ func (h *Handler) WebAuthnRegisterFinish(c *gin.Context) {
 	userID := c.GetString("user_id")
 	ctx := c.Request.Context()
 
-	meta, ok := h.takeRegistrationMeta(c, userID, "Failed to complete registration")
+	key := fmt.Sprintf(redisKeyWebAuthnReg, userID)
+	raw, err := h.redis.Get(ctx, key).Bytes()
+	meta, ok := h.decodeRegistrationMeta(c, raw, err, errMsgFailedRegistration)
 	if !ok {
 		return
 	}
@@ -2315,6 +2330,17 @@ func (h *Handler) WebAuthnRegisterFinish(c *gin.Context) {
 	// lives five minutes at most, and the transaction below checks the session.
 	if meta.LoginFamily != "" && !meta.boundTo(c) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Registration session does not match this sign-in"})
+		return
+	}
+	// Taken in one step, so no failed delete leaves it replayable.
+	taken, err := releaseOwnedScript.Run(ctx, h.redis, []string{key}, raw).Int()
+	if err != nil {
+		h.log.Error("Failed to take the WebAuthn registration session", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedRegistration})
+		return
+	}
+	if taken != 1 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgNoRegInProgress})
 		return
 	}
 
@@ -2328,7 +2354,7 @@ func (h *Handler) WebAuthnRegisterFinish(c *gin.Context) {
 	user, err := h.buildWebAuthnUser(ctx, userID)
 	if err != nil {
 		h.log.Error("Failed to build the WebAuthn user for registration", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to complete registration"})
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedRegistration})
 		return
 	}
 
@@ -2499,7 +2525,7 @@ func (h *Handler) WebAuthnDeleteCredential(c *gin.Context) {
 	commitErr := tx.Commit()
 	// Whatever Commit returned; see withMFAFactorWriteTx.
 	h.invalidatePermissionState(ctx, userID)
-	if commitErr != nil {
+	if commitErr != nil && !h.credentialGone(ctx, userID, credentialID) {
 		h.log.Error("Failed to commit WebAuthn delete", "error", commitErr)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedDeleteCredential})
 		return
@@ -2508,6 +2534,10 @@ func (h *Handler) WebAuthnDeleteCredential(c *gin.Context) {
 		h.clearTxStepUpAfterCommit(c, userID)
 	}
 	h.emitHTTPEvent(c, securityevent.Event{EventType: securityevent.EventMFA, Outcome: securityevent.OutcomeSuccess, Severity: securityevent.SeverityInformational, ReasonCode: securityevent.ReasonFactorDisabled, AuthMethod: securityevent.AuthWebAuthn})
+	h.sendSecurityAlert(ctx, userID,
+		"A passkey or security key was removed from your Concord account",
+		"A passkey or security key was removed from your Concord Voice account. If this wasn't you, change your password and secure your account immediately.",
+	)
 
 	resp := gin.H{
 		"message": "Credential deleted",
@@ -2522,6 +2552,13 @@ func (h *Handler) WebAuthnDeleteCredential(c *gin.Context) {
 		resp["remaining_credential_ids"] = remaining
 	}
 	c.JSON(http.StatusOK, resp)
+}
+
+// credentialGone is rotationApplied for a removed key.
+func (h *Handler) credentialGone(ctx context.Context, userID, credentialID string) bool {
+	var present bool
+	err := readAfterLostCommit(ctx, h.db, &present, `SELECT TRUE FROM public.user_mfa_webauthn WHERE id = $1 AND user_id = $2 FOR SHARE`, credentialID, userID)
+	return errors.Is(err, sql.ErrNoRows)
 }
 
 // remainingCredentialIDs returns the user's WebAuthn credential IDs, base64url

@@ -75,7 +75,7 @@ the usual factor-removal step-up. SMTP email remains independent.
 | `POST /api/v1/mfa/phone/setup` | Bearer authentication, enabled configuration, and enrollment step-up | The client supplies `phone`, `route`, `consent_version`, `consented: true`, and the route's password/MFA credentials. The server compares the echoed version with its current configured version before delivery. |
 | `POST /api/v1/mfa/phone/retry` and `/verify` | Same authenticated account and original enrollment session | Retry accepts `enrollment_id` and `route`; a route switch additionally requires `consented: true` and exact `consent_version`, while an already-consented route omits both. Verify accepts `enrollment_id` and `code`, plus `email_code` when the current hardened policy requires the SMTP proof. Neither accepts a provider identifier. |
 | `POST /api/v1/mfa/phone/disable` | Bearer authentication and factor-removal step-up | Withdrawal stays available to the authenticated owner even when delivery is disabled or the provider is unavailable. |
-| `POST /api/v1/mfa/totp/rotate/send-code` with `method: "phone"` | Bearer authentication, enabled configuration, an active phone factor, and an authenticator app as the only inline factor | The body is `method` and an optional consented `route`; the server derives the number. The response has `challenge_id`, which `POST /api/v1/mfa/totp/rotate/begin` takes with the password and `code`. A repeat while the verification is live resends on the same `challenge_id`. Refused with `409` when sign-in requires the email and phone codes together. |
+| `POST /api/v1/mfa/totp/rotate/send-code` with `method: "phone"` | Bearer authentication, enabled configuration, an active phone factor, and an authenticator app as the only inline factor | The body is `method`, the account `password` and an optional consented `route`; the server checks the password before it sends anything, and derives the number. The response has `challenge_id`, which `POST /api/v1/mfa/totp/rotate/begin` takes with the password and `code`. A repeat while the verification is live resends on the same `challenge_id`. Refused with `409` when sign-in requires the email and phone codes together. |
 | `POST /api/v1/auth/mfa/phone/send` | A signed, unspent login, SSO-link, or recovery challenge and a configured route | The body is `mfa_challenge_token` and `route`; no caller-controlled number, account, purpose, enrollment ID, or provider ID is accepted. Refresh and upgrade challenges are refused. |
 | `POST /api/v1/auth/mfa/verify` | Existing signed challenge plus an offered `sms` method | The phone check body is `mfa_challenge_token`, `method: "sms"`, and `code`; the server derives the delivery operation from the signed challenge. |
 
@@ -180,7 +180,7 @@ See the [version 1 response examples](../api/examples/phone-mfa/v1/).
 
 If a local error
 interrupts recovery after phone approval, repeat the original `sms` verification
-request on that same unexpired challenge. A missing recovery handler returns
+request, with the same code, on that same unexpired challenge. A missing recovery handler returns
 HTTP 503 without a recovery token. Restore it before retrying. The server
 rechecks the saved approval, the current account and factor, and all required
 proofs without contacting Twilio again. A retry cannot extend the deadline
@@ -288,10 +288,12 @@ before changing the key.
 
 To rotate the MFA encryption key, roll the new active key and the old
 decrypt-only key to every serving replica and drain writers that still use the
-old active version. Run `mfa-rekey` from the same release as the server or
+old active version. Then wait 10 minutes, because an authenticator replacement
+started before the change can still be finished with the old key version until it
+expires. Run `mfa-rekey` from the same release as the server or
 later, because an older one does not know about consent records and can report
-success too early. It re-encrypts verified phone factors and the numbers in
-consent records, including records whose account is gone. A pending phone
+success too early. It re-encrypts authenticator app secrets, verified phone
+factors and the numbers in consent records, including records whose account is gone. A pending phone
 enrollment or replacement can still need the old key until it finishes or
 expires. Keep the decrypt-only key available and rerun `mfa-rekey` until it
 exits successfully with no factors, consent records or live enrollments

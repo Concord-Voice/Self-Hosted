@@ -256,18 +256,18 @@ func TestTOTPRotateSendCodeAndBegin_EmailRecovery_Integration(t *testing.T) {
 	h.TOTPRotateSendCode(c)
 	require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
 
-	c, w = iuGinContext(http.MethodPost, "/api/v1/mfa/totp/rotate/send-code", `{"method":"email"}`, userID, "")
+	c, w = iuGinContext(http.MethodPost, "/api/v1/mfa/totp/rotate/send-code", `{"method":"email","password":"`+iuPassword+`"}`, userID, "")
 	h.TOTPRotateSendCode(c)
 	require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
 
-	c, w = iuGinContext(http.MethodPost, "/api/v1/mfa/totp/rotate/send-code", `{"method":"phone"}`, userID, "")
+	c, w = iuGinContext(http.MethodPost, "/api/v1/mfa/totp/rotate/send-code", `{"method":"phone","password":"`+iuPassword+`"}`, userID, "")
 	h.TOTPRotateSendCode(c)
 	require.Equal(t, http.StatusServiceUnavailable, w.Code, w.Body.String())
 
 	// Enable email MFA on primary email and send code
 	_, err := db.Exec(`UPDATE users SET email_mfa_enabled = TRUE WHERE id = $1`, userID)
 	require.NoError(t, err)
-	c, w = iuGinContextWithSession(http.MethodPost, "/api/v1/mfa/totp/rotate/send-code", `{"method":"email"}`, userID, "sess-1", "")
+	c, w = iuGinContextWithSession(http.MethodPost, "/api/v1/mfa/totp/rotate/send-code", `{"method":"email","password":"`+iuPassword+`"}`, userID, "sess-1", "")
 	h.TOTPRotateSendCode(c)
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	sendBody := iuBody(t, w)
@@ -366,7 +366,7 @@ func TestTOTPRotateSendCodeAndBegin_EmailRecovery_Integration(t *testing.T) {
 	// SendCode with usable WebAuthn returns 409 Conflict
 	_ = oldSecret
 	iuAddWebAuthnCredential(t, db, userID)
-	c, w = iuGinContextWithSession(http.MethodPost, "/api/v1/mfa/totp/rotate/send-code", `{"method":"email"}`, userID, "sess-1", "")
+	c, w = iuGinContextWithSession(http.MethodPost, "/api/v1/mfa/totp/rotate/send-code", `{"method":"email","password":"`+iuPassword+`"}`, userID, "sess-1", "")
 	h.TOTPRotateSendCode(c)
 	require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
 }
@@ -474,7 +474,7 @@ func TestWebAuthnRegisterFallback_SingleUse(t *testing.T) {
 	key := fmt.Sprintf(redisKeyWebAuthnReg, userID)
 
 	// Missing Redis key returns 400
-	c, w := iuGinContextWithSession(http.MethodPost, "/api/v1/mfa/webauthn/register/fallback", `{}`, userID, "sess-1", "")
+	c, w := iuGinContextWithSession(http.MethodPost, "/api/v1/mfa/webauthn/register/fallback", `{"challenge":"chal-1"}`, userID, "sess-1", "")
 	h.WebAuthnRegisterFallback(c)
 	require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
 
@@ -483,13 +483,14 @@ func TestWebAuthnRegisterFallback_SingleUse(t *testing.T) {
 		CredentialName:   "Passkey",
 		CredentialType:   "passkey",
 		RequestedPasskey: true,
+		Session:          `{"challenge":"chal-1"}`,
 		LoginFamily:      "other-session",
 		CredEpoch:        "",
 		ExpiresAt:        time.Now().Add(2 * time.Minute).Format(time.RFC3339Nano),
 	})
 	require.NoError(t, err)
 	require.NoError(t, rdb.Set(ctx, key, mismatchMeta, 2*time.Minute).Err())
-	c, w = iuGinContextWithSession(http.MethodPost, "/api/v1/mfa/webauthn/register/fallback", `{}`, userID, "sess-1", "")
+	c, w = iuGinContextWithSession(http.MethodPost, "/api/v1/mfa/webauthn/register/fallback", `{"challenge":"chal-1"}`, userID, "sess-1", "")
 	h.WebAuthnRegisterFallback(c)
 	require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
 	require.Equal(t, mismatchMeta, []byte(rdb.Get(ctx, key).Val()), "a refused fallback leaves the ceremony alone")
@@ -499,13 +500,14 @@ func TestWebAuthnRegisterFallback_SingleUse(t *testing.T) {
 		CredentialName:   "Passkey",
 		CredentialType:   "passkey",
 		RequestedPasskey: true,
+		Session:          `{"challenge":"chal-1"}`,
 		LoginFamily:      "sess-1",
 		CredEpoch:        "",
 		ExpiresAt:        time.Now().Add(-time.Second).Format(time.RFC3339Nano),
 	})
 	require.NoError(t, err)
 	require.NoError(t, rdb.Set(ctx, key, expiredMeta, 2*time.Minute).Err())
-	c, w = iuGinContextWithSession(http.MethodPost, "/api/v1/mfa/webauthn/register/fallback", `{}`, userID, "sess-1", "")
+	c, w = iuGinContextWithSession(http.MethodPost, "/api/v1/mfa/webauthn/register/fallback", `{"challenge":"chal-1"}`, userID, "sess-1", "")
 	h.WebAuthnRegisterFallback(c)
 	require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
 
@@ -514,13 +516,21 @@ func TestWebAuthnRegisterFallback_SingleUse(t *testing.T) {
 		CredentialName:   "Passkey",
 		CredentialType:   "passkey",
 		RequestedPasskey: true,
+		Session:          `{"challenge":"chal-1"}`,
 		LoginFamily:      "sess-1",
 		CredEpoch:        "",
 		ExpiresAt:        time.Now().Add(2 * time.Minute).Format(time.RFC3339Nano),
 	})
 	require.NoError(t, err)
 	require.NoError(t, rdb.Set(ctx, key, validMeta, 2*time.Minute).Err())
-	c, w = iuGinContextWithSession(http.MethodPost, "/api/v1/mfa/webauthn/register/fallback", `{}`, userID, "sess-1", "")
+	// Without the challenge that register/begin returned it is refused.
+	for _, body := range []string{``, `{}`, `{"challenge":"chal-2"}`, `{bad`} {
+		c, w = iuGinContextWithSession(http.MethodPost, "/api/v1/mfa/webauthn/register/fallback", body, userID, "sess-1", "")
+		h.WebAuthnRegisterFallback(c)
+		require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+		require.Equal(t, validMeta, []byte(rdb.Get(ctx, key).Val()), "a refused fallback leaves the ceremony alone")
+	}
+	c, w = iuGinContextWithSession(http.MethodPost, "/api/v1/mfa/webauthn/register/fallback", `{"challenge":"chal-1"}`, userID, "sess-1", "")
 	h.WebAuthnRegisterFallback(c)
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 
@@ -533,7 +543,7 @@ func TestWebAuthnRegisterFallback_SingleUse(t *testing.T) {
 	assert.Equal(t, "Security Key", stored.CredentialName)
 
 	// Second call refused with 409 Conflict (single-use)
-	c, w = iuGinContextWithSession(http.MethodPost, "/api/v1/mfa/webauthn/register/fallback", `{}`, userID, "sess-1", "")
+	c, w = iuGinContextWithSession(http.MethodPost, "/api/v1/mfa/webauthn/register/fallback", `{"challenge":"chal-1"}`, userID, "sess-1", "")
 	h.WebAuthnRegisterFallback(c)
 	require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
 	require.Equal(t, storedRaw, []byte(rdb.Get(ctx, key).Val()), "the first fallback can still finish")

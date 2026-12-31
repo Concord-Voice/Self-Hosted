@@ -90,6 +90,9 @@ type PhoneTOTPRotateStart struct {
 // PhoneTOTPRotateCheck verifies a sole-TOTP rotation phone code in its session.
 type PhoneTOTPRotateCheck struct {
 	UserID, LoginFamily, ChallengeJTI, CredentialEpoch, Code string
+	// ApprovedCodeHash is the SHA-256 of the code the provider approved
+	// earlier, "" for none. Only that code resumes the approval.
+	ApprovedCodeHash string
 }
 
 // PhoneOperation is the owner-visible result of a dispatch.
@@ -104,6 +107,7 @@ type PhoneOperation struct {
 type PhoneChallengeCheck struct {
 	UserID, ChallengeJTI, CredentialEpoch, Code string
 	Purpose                                     PhoneOperationPurpose
+	ApprovedCodeHash                            string // as in PhoneTOTPRotateCheck, for a saved recovery approval
 }
 
 // PhoneEnrollmentCheck binds activation to the original settings session.

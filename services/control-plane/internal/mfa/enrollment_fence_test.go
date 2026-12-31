@@ -456,7 +456,14 @@ func TestSecurityKeyRegistrationReportsWhatItRegistered(t *testing.T) {
 			require.Equal(t, http.StatusOK, begun.Code, begun.Body.String())
 			access, _ = tokensOf(t, refreshWith(ts, session))
 			if fallback {
-				begun = ts.DoRequest(http.MethodPost, fallbackURL, nil, testhelpers.AuthHeaders(access))
+				var options struct {
+					PublicKey struct {
+						Challenge string `json:"challenge"`
+					} `json:"publicKey"`
+				}
+				testhelpers.ParseJSON(t, begun, &options)
+				begun = ts.DoRequest(http.MethodPost, fallbackURL,
+					map[string]any{"challenge": options.PublicKey.Challenge}, testhelpers.AuthHeaders(access))
 				require.Equal(t, http.StatusOK, begun.Code, begun.Body.String())
 			}
 
@@ -469,4 +476,22 @@ func TestSecurityKeyRegistrationReportsWhatItRegistered(t *testing.T) {
 			require.Equal(t, map[bool]string{false: "passkey", true: "hardware"}[fallback], body["credential_type"])
 		})
 	}
+}
+
+// A finish from another sign-in is refused and leaves the registration open for
+// the one that began it.
+func TestWebAuthnRegisterFinish_OtherSignInLeavesItOpen(t *testing.T) {
+	ts := setupTS(t)
+	user := ts.CreateTestUser(t, "otherfinish")
+	access, _ := tokensOf(t, passwordLogin(ts, user))
+	key := newSoftKey(t, "own-key")
+	begun := key.begin(ts, access)
+	require.Equal(t, http.StatusOK, begun.Code, begun.Body.String())
+
+	other := key.finish(t, ts, ts.RenewedAccessToken(t, user.ID), begun)
+	require.Equal(t, http.StatusBadRequest, other.Code, other.Body.String())
+	own := key.finish(t, ts, access, begun)
+	require.Equal(t, http.StatusOK, own.Code, own.Body.String())
+	again := key.finish(t, ts, access, begun)
+	require.Equal(t, http.StatusBadRequest, again.Code, again.Body.String())
 }
