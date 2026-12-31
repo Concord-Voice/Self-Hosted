@@ -136,3 +136,10 @@ func TestRetiredImagesSweepReportsFailure(t *testing.T) {
 	_, _, err = OverdueRetiredImages(ended, db)
 	require.Error(t, err)
 }
+
+// The count must use the same conditions as the sweeps, or a row could stay
+// without a report.
+func TestOverdueRetiredImagesUsesTheSweepConditions(t *testing.T) {
+	require.Contains(t, overdueRetiredImagesSQL, spentKeyExclusion)
+	require.Contains(t, overdueRetiredImagesSQL, retiredImageRow)
+}

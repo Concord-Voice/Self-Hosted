@@ -1166,7 +1166,7 @@ type removalFenceRequest struct {
 
 func (h *Handler) execRemovalFenceTx(ctx context.Context, req removalFenceRequest) (memberAuthorityFence, error) {
 	var fence memberAuthorityFence
-	serverID, targetUserID, actorID := req.serverID, req.targetUserID, req.actorID
+	targetUserID := req.targetUserID
 	spec := presencehook.Spec{
 		Family:      presencecapture.FamilyMemberRemove,
 		Posture:     presencecapture.FailClosedBlockWrite,
@@ -1191,67 +1191,75 @@ func (h *Handler) execRemovalFenceTx(ctx context.Context, req removalFenceReques
 		if captureErr != nil {
 			return fmt.Errorf("capture member removal presence: %w", captureErr)
 		}
-		abandon := func(err error, msg string) error {
+		if err := h.applyRemovalTx(ctx, tx, req, &fence, sealPrune); err != nil {
 			presencehook.Abandon(h.graphPresence, plan, presencecapture.CauseWriteFailed)
-			return fmt.Errorf("%s: %w", msg, err)
-		}
-
-		// Capture may wait. Check again at the mutation boundary in case a
-		// visible transition or writer failure was published while waiting.
-		if req.pruneID != "" && h.prunePresence.IsUserVisiblyOnline(uuid.MustParse(targetUserID)) {
-			return abandon(errPruneChanged, "member prune readiness changed")
-		}
-		queries := []string{
-			// FIRST audience-destroying write after capture.
-			`DELETE FROM server_members WHERE server_id = $1 AND user_id = $2`,
-			`DELETE FROM channel_read_states WHERE user_id = $2 AND channel_id IN (SELECT id FROM channels WHERE server_id = $1)`,
-		}
-		for _, query := range queries {
-			if _, execErr := tx.ExecContext(ctx, query, serverID, targetUserID); execErr != nil {
-				return abandon(execErr, "remove member rows")
-			}
-		}
-		if err := clearDepartureOverridesTx(ctx, tx, serverID, targetUserID); err != nil {
-			return abandon(err, "clear removed member overrides")
-		}
-		clearedBadgeUser, badgeErr := clearRemovedMemberBadgeTx(ctx, tx, targetUserID, serverID)
-		if badgeErr != nil {
-			return abandon(badgeErr, "clear removed member badge")
-		}
-		fence.clearedBadgeUser = clearedBadgeUser
-		var fenceErr error
-		fence.rotations, fence.deniedByChannel, fenceErr = h.authority.FenceKnownLossTx(ctx, tx, serverID, actorID, targetUserID, fence.channelIDs)
-		if fenceErr != nil {
-			return abandon(fenceErr, "fence removed member channel authority")
-		}
-		auditAction := "member_removed"
-		if actorID == targetUserID {
-			auditAction = "member_left"
-		}
-		receipt, auditErr := h.audit.LogTx(ctx, tx, rbac.AuditLogEntry{
-			ServerID:   serverID,
-			ActorID:    &actorID,
-			Action:     auditAction,
-			TargetType: "member",
-			TargetID:   &targetUserID,
-		})
-		if auditErr != nil {
-			return abandon(auditErr, "write member removal audit")
-		}
-		fence.auditReceipt = receipt
-		if req.pruneID != "" {
-			if err := recordPruneRemovalTx(ctx, tx, req); err != nil {
-				return abandon(err, "record member prune receipt")
-			}
-			// Roll back all provisional writes if the member became visible
-			// while we were performing the removal, including a short session.
-			if sealPrune == nil || !sealPrune() {
-				return abandon(errPruneChanged, "member presence changed during removal")
-			}
+			return err
 		}
 		return presencehook.Complete(ctx, h.graphPresence, tx, plan)
 	})
 	return fence, err
+}
+
+// applyRemovalTx writes one member removal after the presence capture. The
+// caller abandons the capture when it fails.
+func (h *Handler) applyRemovalTx(
+	ctx context.Context, tx *sql.Tx, req removalFenceRequest, fence *memberAuthorityFence, sealPrune func() bool,
+) error {
+	serverID, targetUserID, actorID := req.serverID, req.targetUserID, req.actorID
+	// Capture may wait. Check again at the mutation boundary in case a
+	// visible transition or writer failure was published while waiting.
+	if req.pruneID != "" && h.prunePresence.IsUserVisiblyOnline(uuid.MustParse(targetUserID)) {
+		return fmt.Errorf("member prune readiness changed: %w", errPruneChanged)
+	}
+	// FIRST audience-destroying write after capture.
+	if err := deleteMemberRowsTx(ctx, tx, serverID, targetUserID); err != nil {
+		return fmt.Errorf("remove member rows: %w", err)
+	}
+	if err := clearDepartureOverridesTx(ctx, tx, serverID, targetUserID); err != nil {
+		return fmt.Errorf("clear removed member overrides: %w", err)
+	}
+	var err error
+	if fence.clearedBadgeUser, err = clearRemovedMemberBadgeTx(ctx, tx, targetUserID, serverID); err != nil {
+		return fmt.Errorf("clear removed member badge: %w", err)
+	}
+	fence.rotations, fence.deniedByChannel, err = h.authority.FenceKnownLossTx(ctx, tx, serverID, actorID, targetUserID, fence.channelIDs)
+	if err != nil {
+		return fmt.Errorf("fence removed member channel authority: %w", err)
+	}
+	auditAction := "member_removed"
+	if actorID == targetUserID {
+		auditAction = "member_left"
+	}
+	fence.auditReceipt, err = h.audit.LogTx(ctx, tx, rbac.AuditLogEntry{
+		ServerID:   serverID,
+		ActorID:    &actorID,
+		Action:     auditAction,
+		TargetType: "member",
+		TargetID:   &targetUserID,
+	})
+	if err != nil {
+		return fmt.Errorf("write member removal audit: %w", err)
+	}
+	if req.pruneID == "" {
+		return nil
+	}
+	if err := recordPruneRemovalTx(ctx, tx, req); err != nil {
+		return fmt.Errorf("record member prune receipt: %w", err)
+	}
+	// Roll back all provisional writes if the member became visible
+	// while we were performing the removal, including a short session.
+	if sealPrune == nil || !sealPrune() {
+		return fmt.Errorf("member presence changed during removal: %w", errPruneChanged)
+	}
+	return nil
+}
+
+func deleteMemberRowsTx(ctx context.Context, tx *sql.Tx, serverID, userID string) error {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM server_members WHERE server_id = $1 AND user_id = $2`, serverID, userID); err != nil {
+		return err
+	}
+	_, err := tx.ExecContext(ctx, `DELETE FROM channel_read_states WHERE user_id = $2 AND channel_id IN (SELECT id FROM channels WHERE server_id = $1)`, serverID, userID)
+	return err
 }
 
 // prepareRemovalFenceTx takes the server visibility serializer before users.

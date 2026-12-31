@@ -51,12 +51,22 @@ const (
 			SELECT m.id FROM media_files m WHERE ` + retiredImageRow + `
 			LIMIT $1 FOR UPDATE OF m SKIP LOCKED)`
 
+	// Written out in full, so that it is one constant text. A test holds the two
+	// conditions equal to the ones above.
 	overdueRetiredImagesSQL = `
 		SELECT count(*), COALESCE(extract(epoch FROM now() - min(due)), 0) FROM (
 			SELECT o.created_at + make_interval(secs => $1) AS due FROM tier1_erasure_delete_obligations o
-			WHERE o.created_at <= now() - make_interval(secs => $1) AND ` + spentKeyExclusion + `
+			WHERE o.created_at <= now() - make_interval(secs => $1) AND
+	NOT EXISTS (SELECT 1 FROM media_files m WHERE m.storage_key = o.storage_key AND m.deleted_at IS NULL)
+	AND NOT EXISTS (SELECT 1 FROM tier1_profile_upload_intents i WHERE i.storage_key = o.storage_key)
+	AND (o.storage_key LIKE 'avatars/%/%' OR o.storage_key LIKE 'banners/%/%'
+		OR NOT EXISTS (SELECT 1 FROM users u WHERE u.id = CASE
+			WHEN o.storage_key ~ '^(avatars|banners)/[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
+			THEN split_part(o.storage_key, '/', 2)::uuid END))
 			UNION ALL
-			SELECT m.deleted_at FROM media_files m WHERE ` + retiredImageRow + `
+			SELECT m.deleted_at FROM media_files m WHERE
+	m.media_tier = 1 AND m.deleted_at IS NOT NULL AND m.storage_key NOT LIKE 'feedback-screenshots/%'
+	AND NOT EXISTS (SELECT 1 FROM tier1_erasure_delete_obligations o WHERE o.storage_key = m.storage_key)
 		) retired`
 )
 

@@ -227,23 +227,28 @@ func (r *OrphanReaper) sweepSharedImages(ctx context.Context, res *OrphanSweepRe
 				continue
 			}
 			unused, err := r.reapSharedImage(ctx, kind.lock, parent, obj.Key)
-			if unused {
-				res.Orphaned++
-			}
-			switch {
-			case ctx.Err() != nil:
+			if ctx.Err() != nil {
 				return ctx.Err()
-			case err != nil:
-				r.log.Warn("orphan sweep: shared image left for the next sweep", "error", err, "kind", kind.prefix)
-				if unused {
-					res.Failed++
-				}
-			case unused:
-				res.Reaped++
 			}
+			if err != nil {
+				r.log.Warn("orphan sweep: shared image left for the next sweep", "error", err, "kind", kind.prefix)
+			}
+			res.countSharedImage(unused, err)
 		}
 	}
 	return nil
+}
+
+func (res *OrphanSweepResult) countSharedImage(unused bool, err error) {
+	if !unused {
+		return
+	}
+	res.Orphaned++
+	if err != nil {
+		res.Failed++
+	} else {
+		res.Reaped++
+	}
 }
 
 // reapSharedImage deletes one image under its parent's row lock and reports
