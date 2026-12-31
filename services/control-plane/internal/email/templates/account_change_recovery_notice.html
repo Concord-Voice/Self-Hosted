@@ -20,9 +20,9 @@
   <tr><td align="center" style="padding-bottom:24px">
     <p style="color:#a0aec0;font-size:14px;margin:0;line-height:1.5">If you suspect your device or browser may be compromised (for example, by malware or an info-stealer), use a different trusted device and network before recovering your account.</p>
   </td></tr>
-  {{if .PortalURL}}
+  {{if .PortalAddress}}
   <tr><td align="center" style="padding-bottom:24px">
-    <a href="{{.PortalURL}}" style="display:inline-block;background:#fa709a;border-radius:8px;padding:14px 24px;color:#0d0821;font-weight:700;text-decoration:none">Open Recovery Portal</a>
+    <a href="https://{{.PortalAddress}}" style="display:inline-block;background:#fa709a;border-radius:8px;padding:14px 24px;color:#0d0821;font-weight:700;text-decoration:none">Open Recovery Portal</a>
   </td></tr>
   {{else}}
   <tr><td align="center" style="padding-bottom:24px">

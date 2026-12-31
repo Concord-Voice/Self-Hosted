@@ -248,12 +248,18 @@ func (s *Service) SendAccountChangeRecoveryNotice(to, changeKind, portalURL stri
 	if err := validateRecoveryPortalURL(portalURL); err != nil {
 		return err
 	}
+	// The template writes "https://" itself, so the link cannot use another
+	// scheme. A valid, non-empty URL always starts with those eight characters.
+	portalAddress := ""
+	if portalURL != "" {
+		portalAddress = portalURL[len("https://"):]
+	}
 	return s.sendTemplatedEmail(to, subject, accountChangeRecoveryNoticeTmpl, struct {
-		ChangeLabel string
-		PortalURL   string
+		ChangeLabel   string
+		PortalAddress string
 	}{
-		ChangeLabel: changeLabel,
-		PortalURL:   portalURL,
+		ChangeLabel:   changeLabel,
+		PortalAddress: portalAddress,
 	})
 }
 
