@@ -21,7 +21,7 @@ control-plane configuration.
 | TWILIO_VERIFY_SERVICE_SID | The dedicated Verify Service SID. |
 | PHONE_MFA_DESTINATION_HMAC_KEY | Independently generated secret of at least 32 bytes for destination lookup. Keep it distinct from every active and retired MFA encryption key. |
 | PHONE_MFA_ROUTES | Comma-separated text, whatsapp, or both. |
-| PHONE_MFA_US_NUMBERS_ONLY | Set to true to accept only United States numbers, territories included, at enrollment on every route. Defaults to false. Twilio Verify Geo Permissions cover SMS and voice, not WhatsApp. Phones enrolled before you set it keep working. |
+| PHONE_MFA_US_NUMBERS_ONLY | Set to true to accept only United States numbers, territories included, at enrollment on every route. Defaults to false. A +1 area code this release does not know counts as a United States number, and so do toll-free codes. Twilio Verify Geo Permissions cover SMS and voice, not WhatsApp. Phones enrolled before you set it keep working. To change it while phone MFA is on, first start the control plane with PHONE_MFA_ENABLED=false (see Disable and rollback); otherwise it does not start. |
 | PHONE_MFA_CONSENT_VERSION | Your published consent-disclosure revision. |
 | PHONE_MFA_TERMS_URL | Absolute public HTTPS Terms URL. |
 | PHONE_MFA_PRIVACY_URL | Absolute public HTTPS Privacy URL. |
@@ -328,7 +328,7 @@ reason, route and provider code. A refusal cannot prove the sender stopped.
 
 | Response `code` | Meaning | Provider codes | What to check |
 |---|---|---|---|
-| `phone_number_unsupported` | This number cannot receive codes | 60200, 60205, 60605, 21211, 21408, 21614 | 60605 and 21408 mean that the country is off in Geo Permissions |
+| `phone_number_unsupported` | This number cannot receive codes | 60200, 60205, 60605, 21211, 21408, 21614 | 60605 and 21408 mean that the country is off in Geo Permissions. With no refusal record, check `PHONE_MFA_US_NUMBERS_ONLY`: the server refused the number itself, before it contacted Twilio |
 | `phone_route_unavailable` | This route cannot deliver codes | 60223, 60242, 60428, 68008 | The channel is on in the Verify Service, and WhatsApp has a sender |
 | `phone_temporarily_blocked` | A fraud control blocked the send | 60238, 60410, 60412, 60413 | Fraud Guard and the Verify logs. A 60410 block lasts 12 hours |
 | `phone_opted_out` | The owner replied STOP | 21610, 30630 | Nothing. The owner replies START to the same sender |

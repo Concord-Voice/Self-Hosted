@@ -413,4 +413,10 @@ func TestIsUSNumber(t *testing.T) {
 	} {
 		assert.Equal(t, want, IsUSNumber(number), number)
 	}
+	for _, code := range strings.Fields("787 939 671 340 684 670") {
+		assert.True(t, IsUSNumber("+1"+code+"5550100"), "United States territory %s", code)
+	}
+	for _, code := range strings.Fields("441 242 246 264 268 284 345 473 649 658 664 721 758 767 784 809 829 849 868 869 876") {
+		assert.False(t, IsUSNumber("+1"+code+"5550100"), "Bermuda or Caribbean %s", code)
+	}
 }

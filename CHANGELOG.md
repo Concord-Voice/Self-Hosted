@@ -34,7 +34,7 @@ Operators can now limit phone verification to United States numbers.
 
 ### Added
 
-- **Phone verification:** Set `PHONE_MFA_US_NUMBERS_ONLY=true` to refuse numbers outside the United States when someone adds a phone, on all phone routes. The Twilio country block covers text and voice only. It is off by default.
+- **Phone verification:** Set `PHONE_MFA_US_NUMBERS_ONLY=true` to refuse numbers outside the United States when someone adds a phone, on all phone routes. The Twilio country block covers text and voice only. It is off by default. Turn phone verification off before you change it, as with every phone setting, or the control plane does not start.
 
 ## [0.7.2] - 2026-12-30
 

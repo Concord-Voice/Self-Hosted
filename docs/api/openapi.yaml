@@ -27412,7 +27412,10 @@ components:
         send frees the number. A refused retry keeps the earlier code and its
         reservation. The attempt counts against the send budget. `code` names what the caller
         can do next: use another number, use another route, try later, or
-        reply START to the sender after an opt-out.
+        reply START to the sender after an opt-out. When someone adds a phone,
+        the server itself can also return `phone_number_unsupported` if the
+        operator accepts only United States numbers. It then stores and sends
+        nothing.
       content:
         application/json:
           schema:
@@ -34473,7 +34476,7 @@ components:
         code:
           type: string
           enum: [phone_number_unsupported, phone_route_unavailable, phone_temporarily_blocked, phone_opted_out, phone_rate_limited]
-          description: Present when the provider refused the send. `phone_rate_limited` is returned only with 429, and the others only with 422.
+          description: Present when the provider refused the send, or when the server refused a number outside the United States during setup. `phone_rate_limited` is returned only with 429, and the others only with 422.
     PhoneMFAEnrollmentUnavailable:
       allOf:
       - $ref: '#/components/schemas/Error'
