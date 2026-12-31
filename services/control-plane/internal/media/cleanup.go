@@ -169,7 +169,8 @@ const cleanupSoftDeleteQuery = `UPDATE media_files SET deleted_at = NOW()
 //
 //   - Deleting from `store` would hit the wrong bucket, and an S3 DELETE of an
 //     absent key SUCCEEDS — so the failure would be silent.
-//   - Unlike the tier-2 paths, there is NO retry behind this one. The straggler
+//   - The daily orphan sweep retries only the legacy backend's server and group
+//     images. Nothing retries another backend. The straggler
 //     sweep is bounded to `media_tier = 2` (see internal/purge/reaper.go), so a
 //     tier-1 row soft-deleted without its object actually being gone is never
 //     revisited by anything. Recording that erasure is therefore permanent, and

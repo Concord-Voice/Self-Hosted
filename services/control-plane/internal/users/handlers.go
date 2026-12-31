@@ -1053,7 +1053,6 @@ type profileUpdateBuilder struct {
 	// executeProfileUpdate's SQL WHERE so the precheck and the authoritative
 	// double-enforcement use one identical value (no TOCTOU between reads).
 	usernameChangeIntervalMonths int
-	previousUsername             string
 	extraResponse                map[string]interface{} // additional fields to include in error responses
 	// pendingInlineResends are inline data:image/ avatar/banner values the request
 	// carried. A new inline value is always refused (#3856), but an exact re-send of
@@ -1144,7 +1143,6 @@ func (h *Handler) validateUsername(b *profileUpdateBuilder, username string, use
 
 	b.setUsername = true
 	b.username = normalized
-	b.previousUsername = currentUsername
 	b.usernameChangeIntervalMonths = ent.UsernameChangeIntervalMonths // SQL double-enforcement reuses this value
 	b.usernameChanged = true
 	return 0, ""
@@ -1700,11 +1698,6 @@ func (h *Handler) UpdateMe(c *gin.Context) {
 		h.tier1ErasureWake()
 	}
 
-	// Record username change in history for audit/abuse tracking
-	if b.usernameChanged {
-		h.recordUsernameHistory(userID, b.previousUsername, user.Username)
-	}
-
 	h.log.Info("Profile updated", "user_id", userID)
 
 	// Notify the current profile audience in real time. A lone
@@ -1737,17 +1730,6 @@ func (h *Handler) resolveUpdatedServerTag(
 			return h.loadUserWornServerTag(ctx, user.ID)
 		}
 		return nil
-	}
-}
-
-// recordUsernameHistory logs a username change for audit and abuse tracking.
-// Failure is non-fatal: the username change already succeeded.
-func (h *Handler) recordUsernameHistory(userID any, previous, current string) {
-	if _, err := h.db.Exec(
-		`INSERT INTO username_history (user_id, old_username, new_username) VALUES ($1, $2, $3)`,
-		userID, previous, current,
-	); err != nil {
-		h.log.Error("Failed to record username history", "error", err)
 	}
 }
 

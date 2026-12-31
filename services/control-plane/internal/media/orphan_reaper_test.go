@@ -1,6 +1,7 @@
 package media_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"strings"
@@ -28,6 +29,7 @@ type fakeOrphanStore struct {
 	listPrefixes []string
 	listCutoff   time.Time
 	listErr      error
+	failPrefix   string // when set, listErr applies to this prefix only
 	deleteErr    error
 	deleted      []string
 }
@@ -39,7 +41,7 @@ func (f *fakeOrphanStore) ListObjects(
 	defer f.mu.Unlock()
 	f.listPrefixes = append(f.listPrefixes, prefix)
 	f.listCutoff = olderThan
-	if f.listErr != nil {
+	if f.listErr != nil && (f.failPrefix == "" || f.failPrefix == prefix) {
 		return nil, f.listErr
 	}
 	var listed []storage.StoredObject
@@ -203,10 +205,13 @@ func TestOrphanSweepScopePreservesFixedKeyAssets(t *testing.T) {
 	ts := testhelpers.SetupTestServer(t)
 	user := ts.CreateTestUser(t, "orphanreap4")
 
-	// A profile-media key with NO media_files row -- the normal state of a
-	// server icon whose uploader was erased. It must not be touched.
+	// An icon in use with NO media_files row -- the normal state of a server
+	// icon whose uploader was erased. It must not be touched.
+	server := ts.CreateTestServer(t, user.ID, "erased uploader")
+	_, err := ts.DB.Exec(`UPDATE servers SET icon_url = 'set' WHERE id = $1`, server)
+	require.NoError(t, err)
 	store := &fakeOrphanStore{objects: objectsFor(
-		"server-icons/00000000-0000-0000-0000-0000000000ff",
+		"server-icons/"+server,
 		"avatars/"+user.ID,
 	)}
 	reaper := media.NewOrphanReaper(ts.DB, store, string(storage.LegacyBackendID), logger.New("test"))
@@ -214,10 +219,10 @@ func TestOrphanSweepScopePreservesFixedKeyAssets(t *testing.T) {
 	res, err := reaper.SweepOrphans(context.Background())
 	require.NoError(t, err)
 
-	assert.Equal(t, []string{"attachments/", "feedback-screenshots/", "emojis/"}, store.listPrefixes,
+	assert.Equal(t, []string{"attachments/", "feedback-screenshots/", "emojis/", "server-icons/", "server-banners/", "dm-icons/"}, store.listPrefixes,
 		"the listing itself must be scoped; filtering afterwards is not the same guarantee")
-	assert.Equal(t, 0, res.Listed)
-	assert.Empty(t, store.deleted, "tier-1 profile media is never an orphan-reaper candidate")
+	assert.Equal(t, 1, res.Listed)
+	assert.Empty(t, store.deleted, "an image in use stays, and profile media is never a candidate")
 }
 
 // TestOrphanSweepAppliesWriteRaceMargin pins the safety margin. Both attachment
@@ -340,4 +345,78 @@ func TestOrphanSweepEmojis_IsPairKeyedByBackend(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 0, res2.Orphaned)
 	assert.Empty(t, r2Store.deleted)
+}
+
+// A server or group image is served, or found, by a fixed key. It goes when its
+// parent is gone or no longer shows it, and only then.
+func TestOrphanSweepReapsImagesTheirParentNoLongerShows(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	user := ts.CreateTestUser(t, "sharedimages")
+	shown, cleared, pending := ts.CreateTestServer(t, user.ID, "shown"), ts.CreateTestServer(t, user.ID, "cleared"), ts.CreateTestServer(t, user.ID, "pending")
+	exec := func(query string, args ...any) {
+		t.Helper()
+		_, err := ts.DB.Exec(query, args...)
+		require.NoError(t, err)
+	}
+	exec(`UPDATE servers SET icon_url = 'set', banner_url = 'set' WHERE id = $1`, shown)
+	record := func(key, age string) {
+		exec(`INSERT INTO media_files (uploader_id, file_type, media_tier, mime_type, file_size, storage_key, created_at)
+			VALUES ($1, 'photo', 1, 'image/png', 1, $2, now() - $3::interval)`, user.ID, key, age)
+	}
+	record("server-icons/"+cleared, "3 days")
+	record("server-icons/"+pending, "1 minute") // uploaded, URL not set yet
+
+	const gone = "00000000-0000-4000-8000-000000000002"
+	want := []string{"server-icons/" + cleared, "server-icons/" + gone, "server-banners/" + gone, "dm-icons/" + gone}
+	store := &fakeOrphanStore{objects: objectsFor(append([]string{
+		"server-icons/" + shown, "server-banners/" + shown, "server-icons/" + pending, "server-icons/not-an-id"}, want...)...)}
+	var logs bytes.Buffer
+	reaper := media.NewOrphanReaper(ts.DB, store, string(storage.LegacyBackendID), logger.NewWithWriter(&logs))
+
+	store.deleteErr = errors.New("storage refused " + gone)
+	res, err := reaper.SweepOrphans(t.Context())
+	require.Error(t, err, "nothing could be deleted")
+	assert.Equal(t, 4, res.Failed)
+	assert.Contains(t, logs.String(), "shared image left")
+	assert.NotContains(t, logs.String(), gone, "a storage error names the key, which holds an ID")
+
+	store.deleteErr = nil
+	res, err = reaper.SweepOrphans(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, 4, res.Reaped)
+	assert.ElementsMatch(t, want, store.deleted)
+	var live int
+	require.NoError(t, ts.DB.QueryRow(`SELECT count(*) FROM media_files WHERE storage_key = $1 AND deleted_at IS NULL`, "server-icons/"+cleared).Scan(&live))
+	assert.Zero(t, live)
+
+	other := &fakeOrphanStore{objects: objectsFor(want...)}
+	_, err = media.NewOrphanReaper(ts.DB, other, "r2", logger.New("test")).SweepOrphans(t.Context())
+	require.NoError(t, err)
+	assert.Empty(t, other.deleted, "these images are never on another backend")
+}
+
+// A fault in the image half must not stop attachment reclaim, and an image that
+// could not be checked is a failure and not a clean result.
+func TestOrphanSweepHalvesFailIndependently(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	const orphan = "attachments/orphan-of-nobody"
+	store := &fakeOrphanStore{objects: objectsFor(orphan), listErr: errors.New("listing refused"), failPrefix: "server-icons/"}
+	sweep := func() (media.OrphanSweepResult, error) {
+		return media.NewOrphanReaper(ts.DB, store, string(storage.LegacyBackendID), logger.New("test")).SweepOrphans(t.Context())
+	}
+	res, err := sweep()
+	require.ErrorContains(t, err, "listing refused")
+	assert.Equal(t, 1, res.Reaped)
+	assert.Equal(t, []string{orphan}, store.deleted)
+
+	server := ts.CreateTestServer(t, ts.CreateTestUser(t, "heldimage").ID, "held")
+	tx, err := ts.DB.BeginTx(t.Context(), nil)
+	require.NoError(t, err)
+	defer tx.Rollback() //nolint:errcheck // releases the lock
+	_, err = tx.Exec(`SELECT 1 FROM servers WHERE id = $1 FOR UPDATE`, server)
+	require.NoError(t, err)
+	store.listErr, store.objects = nil, objectsFor("server-icons/"+server)
+	res, err = sweep()
+	require.Error(t, err)
+	assert.Equal(t, 1, res.Failed)
 }

@@ -130,6 +130,8 @@ func buildInitialRecord(in IncomingSignal) StoredRecord {
 	return rec
 }
 
+// overwriteWithAssurance drops the attestation: an attestation can no longer
+// change an assured record, so its date and signature have no further use.
 func overwriteWithAssurance(existing StoredRecord, in IncomingSignal) StoredRecord {
 	d := in.AssuredDate.UTC()
 	return StoredRecord{
@@ -143,8 +145,6 @@ func overwriteWithAssurance(existing StoredRecord, in IncomingSignal) StoredReco
 		AssuranceProvider:      in.AssuranceProvider,
 		AssuredDate:            &d,
 		AssuranceSignature:     in.Signature,
-		AttestationSignature:   existing.AttestationSignature,
-		AttestationDate:        existing.AttestationDate,
 		ClientSignature:        in.Signature,
 		ClientVersion:          in.ClientVersion,
 		SignatureKeyVersion:    in.KeyVersion,

@@ -82,8 +82,8 @@ func scramVerifier(t *testing.T, args []string, stdinLines ...string) (string, e
 	defer cancel()
 	argv := append([]string{"-I", scramVerifierScript}, args...)
 	for _, arg := range argv {
-		for _, secret := range stdinLines {
-			require.NotContains(t, arg, secret, "no credential on argv")
+		for _, line := range stdinLines {
+			require.NotContains(t, arg, line, "no credential on argv")
 		}
 	}
 	cmd := exec.CommandContext(ctx, "python3", argv...) // #nosec G204 -- fixed test script, flags only
@@ -116,7 +116,7 @@ func ensureLogin(t *testing.T, owner *sql.DB, app, password string) (changed boo
 func tableCounts(t *testing.T, db *sql.DB) map[string]int64 {
 	t.Helper()
 	rows, err := db.Query(`SELECT tablename FROM pg_tables WHERE schemaname = 'public'
-		AND tablename NOT IN ('schema_migrations', 'runtime_role_registry') ORDER BY tablename`)
+		AND tablename NOT IN ('schema_migrations', 'runtime_role_registry', 'audit_holds') ORDER BY tablename`)
 	require.NoError(t, err)
 	var names []string
 	for rows.Next() {

@@ -175,7 +175,8 @@ Restore returns the database objects in the dump to their backed-up contents. Ob
 - MFA resets and used backup codes;
 - removed trusted recovery devices and replaced recovery keys;
 - revoked server invites and redeemed redemption codes;
-- reversed or completed ownership transfers, whose emailed reversal tokens work again.
+- reversed or completed ownership transfers, whose emailed reversal tokens work again;
+- audit holds: a newer hold is lost, and a hold that you released since then returns.
 
 After a successful restore, re-apply each such change that you know of, starting with any made in response to a compromise.
 

@@ -74,6 +74,11 @@ exist. While it is off, the handlers have no recovery service, both changes need
 current password and the account's own factor, and the new routes are not registered. The
 schema and the record of removed factors are there in both modes, so turning it on needs
 no migration.
+One more change is needed before it is turned on. The device check reads the machine IDs of
+older sessions, and the server now clears those one hour after a session is rotated or ended.
+Most devices would therefore count as new, so an account with a second factor would be asked
+for it on every change. The check errs on the strict side, but it needs its own record of
+known devices.
 
 **Recovery attempt policy (revised 2026-11-18, #344):** email recovery now
 sends a single-use recovery key with 256 random bits. Guessing one is
