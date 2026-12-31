@@ -788,8 +788,7 @@ Open a database prompt from the folder that holds your Compose files:
 docker compose … exec postgres psql -U concord -d concord
 ```
 
-Find the record, then hold it. For a moderation record, use `audit_log` and
-`created_at` instead of `admin_audit_log` and `ts`:
+Find the administrator record, then hold it:
 
 ```sql
 SELECT id, ts, event_type, result FROM admin_audit_log ORDER BY ts DESC LIMIT 50;
@@ -797,6 +796,16 @@ SELECT id, ts, event_type, result FROM admin_audit_log ORDER BY ts DESC LIMIT 50
 INSERT INTO audit_holds (store, record_id, record, basis, custodian, review_at)
 SELECT 'admin_audit_log', a.id::text, to_jsonb(a), 'CASE', 'CUSTODIAN', now() + interval '30 days'
 FROM admin_audit_log a WHERE a.id = 123;
+```
+
+For a moderation record:
+
+```sql
+SELECT id, created_at, action, target_type, target_id FROM audit_log ORDER BY created_at DESC LIMIT 50;
+
+INSERT INTO audit_holds (store, record_id, record, basis, custodian, review_at)
+SELECT 'audit_log', a.id::text, to_jsonb(a), 'CASE', 'CUSTODIAN', now() + interval '30 days'
+FROM audit_log a WHERE a.id = 'RECORD';
 ```
 
 `INSERT 0 1` confirms the hold. `INSERT 0 0` means that the record does not
@@ -808,13 +817,30 @@ needs, and release each other one:
 
 ```sql
 SELECT hold_id, store, basis, custodian, review_at FROM audit_holds WHERE review_at < now();
-UPDATE audit_holds SET review_at = now() + interval '30 days' WHERE hold_id = 'HOLD';
+UPDATE audit_holds SET review_at = now() + interval '30 days', updated_at = now() WHERE hold_id = 'HOLD';
 DELETE FROM audit_holds WHERE hold_id = 'HOLD';
 ```
 
 A release deletes the copy at once. A database backup made during the hold
-still contains it until that backup expires. Nothing releases a hold for you,
+still contains it until you delete that backup. Nothing releases a hold for you,
 and the update cannot be rolled back while a hold exists.
+
+The update that adds holds also starts the removal of records older than 45
+days, at its first start. If an open case needs such a record, copy it out
+before you update. Run this in the same database prompt, with
+`admin_audit_log` for an administrator record:
+
+```sql
+\pset format unaligned
+\pset tuples_only on
+\o /tmp/case.jsonl
+SELECT to_jsonb(a) FROM audit_log a WHERE a.id = 'RECORD';
+\o
+```
+
+Copy the file off the server with
+`docker compose … cp postgres:/tmp/case.jsonl .` and keep it with the case
+evidence. Then delete it in the container.
 
 ## Limits
 

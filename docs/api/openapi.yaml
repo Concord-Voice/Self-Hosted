@@ -11826,7 +11826,7 @@ paths:
         Every invalid class — malformed, unknown, expired, revoked, maxed-out — every
         owner without an avatar, and every object-storage failure returns the same
         silhouette fallback with identical bytes AND identical headers. Responses
-        use Cache-Control: no-store, including the success path. A permanent
+        use Cache-Control: no-store, including the success path. An
         account-erasure tombstone makes the route return the same fallback without
         reading object storage.
         A storage outage therefore cannot turn this route into a validity oracle.
@@ -21191,7 +21191,7 @@ paths:
       - Servers
       summary: Get server audit log
       description: 'Get paginated audit log entries for a server, newest first.
-        An entry ends 45 days after its event. A ban entry holds no reason; the ban list has it.
+        An entry ends 45 days after its event. A new ban entry holds no reason; the ban list has it.
 
         Requires the View Audit Log permission. `page=v1` opts into a sealed cursor
         page (`limit` 1–100) bound to the caller, server and route. Its response adds

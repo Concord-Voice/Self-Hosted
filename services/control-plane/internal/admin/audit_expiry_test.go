@@ -2,6 +2,7 @@ package admin_test
 
 import (
 	"database/sql"
+	"fmt"
 	"testing"
 	"time"
 
@@ -54,6 +55,13 @@ func TestAuditRecordsExpireAt45Days(t *testing.T) {
 	overdue, _, err := admin.OverdueAudit(t.Context(), ts.DB)
 	require.NoError(t, err)
 	assert.EqualValues(t, 2002, overdue)
+	_, err = owner.Exec(`INSERT INTO audit_log (server_id, action, target_type, created_at) VALUES ($1, 'expiry_no_date', 'member', NULL)`, server)
+	require.NoError(t, err)
+	undated, _, err := admin.OverdueAudit(t.Context(), ts.DB)
+	require.NoError(t, err)
+	assert.EqualValues(t, 2003, undated, "a record without a date never expires, so it must be reported")
+	_, err = owner.Exec(`DELETE FROM audit_log WHERE action = 'expiry_no_date'`)
+	require.NoError(t, err)
 	changed, err := admin.SweepExpiredAudit(t.Context(), ts.DB)
 	require.NoError(t, err)
 	assert.EqualValues(t, 2002, changed)
@@ -62,6 +70,53 @@ func TestAuditRecordsExpireAt45Days(t *testing.T) {
 	assert.Zero(t, overdue)
 	assert.Equal(t, 1, countRow(t, ts.DB, `SELECT count(*) FROM audit_log WHERE action = 'expiry_kept'`))
 	assert.Equal(t, 1, countRow(t, ts.DB, `SELECT count(*) FROM admin_audit_log WHERE event_type = 'expiry_kept'`))
+}
+
+// A calendar day follows the caller's TimeZone, and any role may set a zone whose
+// clock jumped by 14 days. The age limit must not follow it.
+func TestAuditExpiryIgnoresTheCallersTimeZone(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	owner := ownerPool(t)
+	_, err := owner.Exec(`INSERT INTO admin_audit_log (ts, event_type, result) VALUES (now() - interval '32 days', 'expiry_zone', 'success')`)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_, err := owner.Exec(`DELETE FROM admin_audit_log WHERE event_type = 'expiry_zone'`)
+		assert.NoError(t, err)
+	})
+	// Jn never counts February 29, so take the day number from a common year.
+	day := func(offset int) int {
+		at := time.Now().UTC().AddDate(0, 0, offset)
+		return time.Date(2025, at.Month(), at.Day(), 0, 0, 0, 0, time.UTC).YearDay()
+	}
+	tx, err := ts.DB.BeginTx(t.Context(), nil)
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback() }()
+	_, err = tx.Exec(`SELECT set_config('TimeZone', $1, true)`, fmt.Sprintf("AAA+167BBB-167,J%d/0,J%d/0", day(-20), day(100)))
+	require.NoError(t, err)
+	var days float64
+	require.NoError(t, tx.QueryRow(`SELECT extract(epoch FROM now() - (now() - interval '45 days')) / 86400`).Scan(&days))
+	require.Less(t, days, 32.0, "the zone must shorten 45 calendar days")
+	_, err = tx.Exec(`SELECT expire_audit_records(1000)`)
+	require.NoError(t, err)
+	require.NoError(t, tx.Commit())
+	assert.Equal(t, 1, countRow(t, ts.DB, `SELECT count(*) FROM admin_audit_log WHERE event_type = 'expiry_zone'`))
+}
+
+// The notice compares created_at with the viewer's last notice once the audit row
+// expired, so a creation that waited must not carry the time it began to wait.
+func TestPendingAdminIsDatedWhenItIsInserted(t *testing.T) {
+	db, cleanup := testhelpers.SetupTestDB(t)
+	t.Cleanup(cleanup)
+	tx, err := db.BeginTx(t.Context(), nil)
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback() }()
+	_, err = tx.Exec(`SELECT now(), pg_sleep(0.2)`)
+	require.NoError(t, err)
+	added, err := admin.NewAdminRepo(db).CreatePendingTx(t.Context(), tx, uniqueAdminUsername("waited"), "unused-hash")
+	require.NoError(t, err)
+	var late bool
+	require.NoError(t, tx.QueryRow(`SELECT created_at >= now() + interval '0.2 seconds' FROM admin_users WHERE id = $1`, added.ID).Scan(&late))
+	assert.True(t, late)
 }
 
 // The commands of the runbook: a hold outlives the ordinary record and the

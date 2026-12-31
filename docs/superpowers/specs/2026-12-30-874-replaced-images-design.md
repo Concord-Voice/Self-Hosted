@@ -18,7 +18,7 @@ Each replaced avatar or banner left a storage key with the user ID in it, and a 
 
 ## Decision
 
-1. The hourly pass releases a key block after a deletion that succeeded 24 hours or more after the block began. It keeps the block for an open upload, for a live record and for the one fixed key of an existing account.
+1. The reclaimer releases the block of a published picture at its first successful deletion, as before. The hourly pass releases every other block after a deletion that succeeded 24 hours or more after the block began. It keeps the block for an open upload, for a live record and for the one fixed key of an existing account.
 2. The same pass deletes the records of retired images that have no block.
 3. Deleting a server deletes its icon and banner after the commit.
 4. The daily scan covers server and group images. It locks the server or group, which uploads also lock, and deletes the object only when the row is gone or shows no image. A record from the last 24 hours keeps the object, because the client sets the address after the upload.

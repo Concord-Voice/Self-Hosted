@@ -21,7 +21,7 @@ No reader needs a row at or below `retired_through_sequence`. That number moves 
 1. Delete the rows up to that number, every hour, in batches of 1,000. This covers the existing history too.
 2. Keep the retirement proof. It has the range, the stream generation, the consumer and the acknowledgement position, and names nobody.
 3. Keep the last published command. The next append must match it, and changing that means a new broker protocol.
-4. Never delete by age. A count of commands stored for more than an hour, and the age of the oldest, goes to the log instead.
+4. Never delete by age. A count of commands stored for more than an hour, except the last published one, and how far the oldest is past that hour, goes to the log instead.
 5. No schema change. An older server never reads the deleted rows, so a rollback works. The comments in migrations 000169 and 000170 still call the rows permanent. Applied migrations are not edited.
 
 The pass runs before the sign-in family cleanup, so a family can go in the same hour.

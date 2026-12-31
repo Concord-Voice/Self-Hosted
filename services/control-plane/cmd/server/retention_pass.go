@@ -15,8 +15,9 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 )
 
-// retentionPassBudget is each pass's share of runCleanup's 30 s: what it has not
-// cleared by then waits for the next hour.
+// retentionPassBudget limits each sweep and each count. It comes from the job's
+// context and not from runCleanup's 30 s, so neither a backlog nor a slow count
+// can take time from another task. What is left waits for the next hour.
 const retentionPassBudget = 5 * time.Second
 
 // retentionPassSlack covers data that reaches its limit between the sweep and
@@ -48,7 +49,9 @@ func (p *retentionPass) run(ctx context.Context, db *sql.DB, log *logger.Logger)
 	sweepCtx, cancel := context.WithTimeout(ctx, retentionPassBudget)
 	changed, sweepErr := p.sweep(sweepCtx, db)
 	cancel()
-	overdue, oldest, countErr := p.overdue(ctx, db)
+	countCtx, cancel := context.WithTimeout(ctx, retentionPassBudget)
+	overdue, oldest, countErr := p.overdue(countCtx, db)
+	cancel()
 	if err := errors.Join(sweepErr, countErr); err != nil || (overdue > 0 && oldest >= retentionPassSlack) {
 		log.Error("Cleanup: data is past its limit or unchecked", "task", p.name, "error", err, logKeyCount, changed,
 			"overdue", overdue, "oldest_overdue_seconds", int64(oldest.Seconds()), "last_success_unix", p.lastSuccess.Load())

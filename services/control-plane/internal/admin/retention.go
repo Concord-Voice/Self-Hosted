@@ -31,9 +31,11 @@ func OverdueAudit(ctx context.Context, db *sql.DB) (count int64, oldest time.Dur
 	var seconds float64
 	if err := db.QueryRowContext(ctx, `
 		SELECT count(*), COALESCE(extract(epoch FROM now() - min(at)), 0) FROM (
-			SELECT ts + interval '45 days' AS at FROM admin_audit_log WHERE ts <= now() - interval '45 days'
+			SELECT ts + interval '1080 hours' AS at FROM admin_audit_log WHERE ts <= now() - interval '1080 hours'
 			UNION ALL
-			SELECT created_at + interval '45 days' FROM audit_log WHERE created_at <= now() - interval '45 days'
+			-- A row without a time is overdue at once. It counts as one day late.
+			SELECT COALESCE(created_at + interval '1080 hours', now() - interval '1 day') FROM audit_log
+			WHERE created_at <= now() - interval '1080 hours' OR created_at IS NULL
 		) due`).Scan(&count, &seconds); err != nil {
 		return 0, 0, fmt.Errorf("count overdue audit records: %w", err)
 	}

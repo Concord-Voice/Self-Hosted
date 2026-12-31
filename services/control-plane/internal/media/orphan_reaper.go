@@ -135,14 +135,28 @@ type OrphanSweepResult struct {
 // but a batch in which EVERY delete failed is not a successful sweep and says so.
 func (r *OrphanReaper) SweepOrphans(ctx context.Context) (OrphanSweepResult, error) {
 	var res OrphanSweepResult
+	// The two halves are unrelated, so a failure in one does not stop the other.
+	if err := errors.Join(r.sweepUnclaimed(ctx, &res), r.sweepSharedImages(ctx, &res)); err != nil {
+		return res, err
+	}
+	// This is the all-or-nothing case only. The partial case is caught by the
+	// WARN in the worker, not here -- returning an error on a partial failure
+	// would abort a sweep that is mostly working.
+	if res.Failed > 0 && res.Reaped == 0 {
+		return res, fmt.Errorf(
+			"every orphan delete failed (%d attempted); object-store reclaim is not working", res.Failed)
+	}
+	return res, nil
+}
+
+// sweepUnclaimed deletes the attachments, screenshots and emojis that no row
+// claims.
+func (r *OrphanReaper) sweepUnclaimed(ctx context.Context, res *OrphanSweepResult) error {
 	candidates, err := r.listCandidates(ctx)
 	if err != nil {
-		return res, err
+		return err
 	}
-	res.Listed = len(candidates)
-	if err := r.sweepSharedImages(ctx, &res); err != nil {
-		return res, err
-	}
+	res.Listed += len(candidates)
 
 	for start := 0; start < len(candidates); start += orphanClaimBatch {
 		end := min(start+orphanClaimBatch, len(candidates))
@@ -159,7 +173,7 @@ func (r *OrphanReaper) SweepOrphans(ctx context.Context) (OrphanSweepResult, err
 			// the worker logs this at Error every run -- but the message would
 			// not otherwise say that the tail of the bucket has been unreachable
 			// since the first occurrence, so it says it here.
-			return res, fmt.Errorf(
+			return fmt.Errorf(
 				"orphan sweep: claim check failed after %d of %d candidates; "+
 					"every key ordered after this batch is unreclaimed until it succeeds: %w",
 				start, len(candidates), err)
@@ -171,7 +185,7 @@ func (r *OrphanReaper) SweepOrphans(ctx context.Context) (OrphanSweepResult, err
 			// all-failed alarm below with "object-store reclaim is not working"
 			// -- an alertable line describing an orderly shutdown.
 			if ctx.Err() != nil {
-				return res, ctx.Err()
+				return ctx.Err()
 			}
 			if _, ok := claimed[key]; ok {
 				continue
@@ -187,16 +201,7 @@ func (r *OrphanReaper) SweepOrphans(ctx context.Context) (OrphanSweepResult, err
 		}
 	}
 
-	// `res.Failed == res.Orphaned` is implied by `res.Reaped == 0` (every orphan
-	// increments exactly one of the two), so this is the all-or-nothing case
-	// only. The partial case is caught by the WARN in the worker, not here --
-	// returning an error on a partial failure would abort a sweep that is
-	// mostly working.
-	if res.Orphaned > 0 && res.Reaped == 0 {
-		return res, fmt.Errorf(
-			"every orphan delete failed (%d attempted); object-store reclaim is not working", res.Failed)
-	}
-	return res, nil
+	return nil
 }
 
 // sharedImages are the server and group images, each under one fixed key. lock
@@ -231,7 +236,9 @@ func (r *OrphanReaper) sweepSharedImages(ctx context.Context, res *OrphanSweepRe
 				return ctx.Err()
 			}
 			if err != nil {
-				r.log.Warn("orphan sweep: shared image left for the next sweep", "error", err, "kind", kind.prefix)
+				// The storage error names the key, which holds a server or group ID.
+				r.log.Warn("orphan sweep: shared image left for the next sweep", "kind", kind.prefix,
+					"unused", unused, "timed_out", errors.Is(err, context.DeadlineExceeded))
 			}
 			res.countSharedImage(unused, err)
 		}
@@ -240,13 +247,12 @@ func (r *OrphanReaper) sweepSharedImages(ctx context.Context, res *OrphanSweepRe
 }
 
 func (res *OrphanSweepResult) countSharedImage(unused bool, err error) {
-	if !unused {
-		return
+	if unused {
+		res.Orphaned++
 	}
-	res.Orphaned++
 	if err != nil {
 		res.Failed++
-	} else {
+	} else if unused {
 		res.Reaped++
 	}
 }

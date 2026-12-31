@@ -1,6 +1,7 @@
 package media_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"strings"
@@ -28,6 +29,7 @@ type fakeOrphanStore struct {
 	listPrefixes []string
 	listCutoff   time.Time
 	listErr      error
+	failPrefix   string // when set, listErr applies to this prefix only
 	deleteErr    error
 	deleted      []string
 }
@@ -39,7 +41,7 @@ func (f *fakeOrphanStore) ListObjects(
 	defer f.mu.Unlock()
 	f.listPrefixes = append(f.listPrefixes, prefix)
 	f.listCutoff = olderThan
-	if f.listErr != nil {
+	if f.listErr != nil && (f.failPrefix == "" || f.failPrefix == prefix) {
 		return nil, f.listErr
 	}
 	var listed []storage.StoredObject
@@ -368,12 +370,15 @@ func TestOrphanSweepReapsImagesTheirParentNoLongerShows(t *testing.T) {
 	want := []string{"server-icons/" + cleared, "server-icons/" + gone, "server-banners/" + gone, "dm-icons/" + gone}
 	store := &fakeOrphanStore{objects: objectsFor(append([]string{
 		"server-icons/" + shown, "server-banners/" + shown, "server-icons/" + pending, "server-icons/not-an-id"}, want...)...)}
-	reaper := media.NewOrphanReaper(ts.DB, store, string(storage.LegacyBackendID), logger.New("test"))
+	var logs bytes.Buffer
+	reaper := media.NewOrphanReaper(ts.DB, store, string(storage.LegacyBackendID), logger.NewWithWriter(&logs))
 
-	store.deleteErr = errors.New("storage refused")
+	store.deleteErr = errors.New("storage refused " + gone)
 	res, err := reaper.SweepOrphans(t.Context())
 	require.Error(t, err, "nothing could be deleted")
 	assert.Equal(t, 4, res.Failed)
+	assert.Contains(t, logs.String(), "shared image left")
+	assert.NotContains(t, logs.String(), gone, "a storage error names the key, which holds an ID")
 
 	store.deleteErr = nil
 	res, err = reaper.SweepOrphans(t.Context())
@@ -388,4 +393,30 @@ func TestOrphanSweepReapsImagesTheirParentNoLongerShows(t *testing.T) {
 	_, err = media.NewOrphanReaper(ts.DB, other, "r2", logger.New("test")).SweepOrphans(t.Context())
 	require.NoError(t, err)
 	assert.Empty(t, other.deleted, "these images are never on another backend")
+}
+
+// A fault in the image half must not stop attachment reclaim, and an image that
+// could not be checked is a failure and not a clean result.
+func TestOrphanSweepHalvesFailIndependently(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	const orphan = "attachments/orphan-of-nobody"
+	store := &fakeOrphanStore{objects: objectsFor(orphan), listErr: errors.New("listing refused"), failPrefix: "server-icons/"}
+	sweep := func() (media.OrphanSweepResult, error) {
+		return media.NewOrphanReaper(ts.DB, store, string(storage.LegacyBackendID), logger.New("test")).SweepOrphans(t.Context())
+	}
+	res, err := sweep()
+	require.ErrorContains(t, err, "listing refused")
+	assert.Equal(t, 1, res.Reaped)
+	assert.Equal(t, []string{orphan}, store.deleted)
+
+	server := ts.CreateTestServer(t, ts.CreateTestUser(t, "heldimage").ID, "held")
+	tx, err := ts.DB.BeginTx(t.Context(), nil)
+	require.NoError(t, err)
+	defer tx.Rollback() //nolint:errcheck // releases the lock
+	_, err = tx.Exec(`SELECT 1 FROM servers WHERE id = $1 FOR UPDATE`, server)
+	require.NoError(t, err)
+	store.listErr, store.objects = nil, objectsFor("server-icons/"+server)
+	res, err = sweep()
+	require.Error(t, err)
+	assert.Equal(t, 1, res.Failed)
 }

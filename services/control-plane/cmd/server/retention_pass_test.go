@@ -3,8 +3,12 @@ package main
 import (
 	"bytes"
 	"context"
+	"database/sql"
+	"io"
 	"testing"
+	"time"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/loginfamily"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/sessions"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
@@ -45,4 +49,28 @@ func TestRetentionPassReportsProgressAndOverdueWorkWithoutIdentifiers(t *testing
 	ended, cancel := context.WithCancel(t.Context())
 	cancel()
 	assert.Contains(t, run(ended), "past its limit or unchecked")
+}
+
+// The passes run last and on their own time, so a backlog cannot stop the
+// cleanup tasks that share the 30 s, and a count always ends.
+func TestRetentionPassesTakeNoTimeFromOtherTasks(t *testing.T) {
+	db, rdb := loginFamilyCleanupStores(t)
+	before := retentionPasses
+	defer func() { retentionPasses = before }()
+	ownershipRan, bounded := false, 0
+	check := func(ctx context.Context, _ *sql.DB) (int64, error) {
+		assert.True(t, ownershipRan, "a pass ran before the shared tasks")
+		require.NoError(t, ctx.Err(), "the shared budget is used up, and the pass still has its own")
+		deadline, ok := ctx.Deadline()
+		assert.True(t, ok && time.Until(deadline) <= retentionPassBudget)
+		bounded++
+		return 0, nil
+	}
+	retentionPasses = []*retentionPass{{name: "probe", sweep: check, overdue: func(ctx context.Context, db *sql.DB) (int64, time.Duration, error) {
+		_, err := check(ctx, db)
+		return 0, 0, err
+	}}}
+	runCleanupWithLoginFamilySweep(t.Context(), db, rdb, logger.NewWithWriter(io.Discard), func(context.Context) { ownershipRan = true },
+		time.Nanosecond, loginfamily.SweepRetiredEvidence)
+	assert.Equal(t, 2, bounded)
 }

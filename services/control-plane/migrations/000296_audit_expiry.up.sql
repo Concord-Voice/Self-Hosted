@@ -3,7 +3,8 @@
 -- append-only: this migration takes UPDATE and DELETE on audit_log from the
 -- runtime, as 000229 did for admin_audit_log. The only way to remove a row is
 -- expire_audit_records, which decides the age itself and takes no input but a
--- batch size, so its caller cannot choose what goes.
+-- batch size, so its caller cannot choose what goes. The foreign keys still act:
+-- deleting a server deletes its rows, and deleting an account clears its link.
 SET LOCAL lock_timeout = '3s';
 
 CREATE FUNCTION public.expire_audit_records(batch integer)
@@ -13,10 +14,15 @@ SECURITY DEFINER
 SET search_path = pg_catalog, public, pg_temp
 AS $$
 DECLARE
-    cutoff timestamptz := now() - interval '45 days';
+    -- Hours, not days: a calendar day follows the caller's TimeZone, which any
+    -- role may set, and could move the cutoff by almost 14 days.
+    cutoff timestamptz := now() - interval '1080 hours';
     removed bigint;
     total bigint := 0;
 BEGIN
+    IF batch IS NULL OR batch NOT BETWEEN 1 AND 10000 THEN
+        RAISE EXCEPTION 'batch must be between 1 and 10000' USING ERRCODE = '22023';
+    END IF;
     DELETE FROM public.admin_audit_log WHERE id IN (
         SELECT id FROM public.admin_audit_log WHERE ts <= cutoff
         ORDER BY ts LIMIT batch FOR UPDATE SKIP LOCKED);
@@ -43,6 +49,7 @@ CREATE TABLE audit_holds (
     custodian  TEXT NOT NULL CHECK (btrim(custodian) <> ''),
     review_at  TIMESTAMPTZ NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     UNIQUE (store, record_id)
 );
 
@@ -52,7 +59,9 @@ CREATE TABLE audit_holds (
 ALTER TABLE admin_users ADD COLUMN signin_notice_at TIMESTAMPTZ;
 
 -- Start from the newest sign-in that had nothing to show, was acknowledged, or
--- predates the acknowledgement.
+-- predates the acknowledgement. The ALTER above blocks admin sign-in until this
+-- commits. That is short: there are few admins, and idx_admin_audit_event_result_ts
+-- finds their rows.
 UPDATE admin_users u SET signin_notice_at = seen.at
 FROM (
     SELECT l.admin_id, max(l.ts) AS at FROM admin_audit_log l

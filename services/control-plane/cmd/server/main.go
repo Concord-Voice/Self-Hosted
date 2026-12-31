@@ -1342,11 +1342,6 @@ func runCleanupWithLoginFamilySweep(ctx context.Context, db *sql.DB, redisClient
 		log.Info("Cleanup: purged old revoked sessions", logKeyCount, n)
 	}
 
-	// Task 2b: Remove single fields and finished work at their own limits.
-	for _, pass := range retentionPasses {
-		pass.run(taskCtx, db, log)
-	}
-
 	// Task 3: Purge expired step-up tokens (#3509, migration 000162). Each
 	// mint already deletes its own user's expired rows; this catches users who
 	// never mint again. Rows a request holds are skipped, never waited on. The
@@ -1401,6 +1396,11 @@ func runCleanupWithLoginFamilySweep(ctx context.Context, db *sql.DB, redisClient
 	result, sweepErr := sweep(familyCtx, db, 100)
 	logLoginFamilyCleanup(familyCtx, log, result, sweepErr)
 	familyCancel()
+
+	// Task 9: Remove single fields and finished work at their own limits.
+	for _, pass := range retentionPasses {
+		pass.run(ctx, db, log)
+	}
 
 	log.Debug("Cleanup pass finished")
 }

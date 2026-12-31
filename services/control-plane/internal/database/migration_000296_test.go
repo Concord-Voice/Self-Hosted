@@ -47,6 +47,19 @@ func TestMigration000296RoundTrip(t *testing.T) {
 	migrationRequirePQError(t, err, "55000", "")
 	exec(`ROLLBACK TO SAVEPOINT held`)
 	exec(`DELETE FROM audit_holds`)
+
+	canRewrite := func() (can bool) {
+		require.NoError(t, tx.QueryRow(`SELECT has_table_privilege('concord_app_' || left(encode(sha256(convert_to(current_database(), 'UTF8')), 'hex'), 32), 'audit_log', 'DELETE')`).Scan(&can))
+		return can
+	}
 	exec(down)
+	require.True(t, canRewrite(), "the down gives the right back to the older server")
 	exec(up)
+	require.False(t, canRewrite())
+	for _, batch := range []any{nil, 0, 10001} {
+		exec(`SAVEPOINT batch`)
+		_, err = tx.Exec(`SELECT expire_audit_records($1)`, batch)
+		migrationRequirePQError(t, err, "22023", "")
+		exec(`ROLLBACK TO SAVEPOINT batch`)
+	}
 }

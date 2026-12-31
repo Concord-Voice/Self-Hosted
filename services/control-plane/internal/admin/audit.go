@@ -383,7 +383,8 @@ type SignInRecord struct {
 //     no creation row the oldest sign-in bounds the window, and the admins
 //     added before it are the ones a counted first sign-in shows as 0.
 //
-// Audit rows expire after 45 days (#875). An added admin older than that is
+// Audit rows expire after 45 days (#875), written as 1080 hours like in
+// expire_audit_records. An added admin older than that is
 // counted by admin_users.created_at instead, against the time of the viewer's
 // last notice (admin_users.signin_notice_at). A viewer older than that with no
 // floor counts every remaining row: an expired floor is older than each of
@@ -392,7 +393,7 @@ type SignInRecord struct {
 // So a notice that was counted but never shown (a client that disconnected,
 // a commit whose outcome the server never learned) is shown again, and the
 // fallbacks can only over-count. A first sign-in (no login_success row yet)
-// counts 0.
+// counts 0, unless the account is old enough for that row to have expired.
 func (a *AuditLog) AdminsAddedSinceLastSignIn(ctx context.Context, adminID string) (int, error) {
 	notice, err := signInNoticeFor(ctx, a.db, adminID)
 	return notice.AdminsAdded, err
@@ -434,7 +435,7 @@ var signInNoticeQuery = adminsAddedQueryMarker + `
 	WITH floor AS (` + noticeFloorSQL + `
 	), viewer AS (
 	  -- old: this admin's first audit rows, and their floor, may have expired.
-	  SELECT created_at, signin_notice_at, created_at <= now() - interval '45 days' AS old
+	  SELECT created_at, signin_notice_at, created_at <= now() - interval '1080 hours' AS old
 	    FROM admin_users WHERE id = $1
 	), legacy AS (
 	  SELECT id, ts
@@ -485,7 +486,7 @@ var signInNoticeQuery = adminsAddedQueryMarker + `
 	), expired AS (
 	  -- Admins whose creation row may have expired, by their own creation time.
 	  SELECT u.id FROM admin_users u CROSS JOIN viewer v
-	   WHERE u.id <> $1 AND u.created_at <= now() - interval '45 days'
+	   WHERE u.id <> $1 AND u.created_at <= now() - interval '1080 hours'
 	     AND u.created_at > COALESCE(v.signin_notice_at - interval '10 seconds', v.created_at)
 	), counted AS (
 	  SELECT LEAST(
