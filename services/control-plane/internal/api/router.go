@@ -1406,9 +1406,7 @@ func NewRouter(
 	mfaHandler.SetLoginCompleter(authHandler)
 	mfaHandler.SetRecoveryCompleter(authHandler)
 	mfaHandler.SetTokenPairIssuer(authHandler)
-	if hub != nil {
-		mfaHandler.SetFamilyCloser(hub)
-	}
+	mfaHandler.SetFamilyCloser(hub)
 	// A committed factor change bumps the user's permission generation (#3453):
 	// the MFA mask reads P1, so a cached value would otherwise outlive it. It
 	// then tells the user's own clients to re-read (#3456).

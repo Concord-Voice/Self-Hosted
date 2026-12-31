@@ -485,6 +485,25 @@ func TestIntegrationAssessDeviceRisk(t *testing.T) {
 		t.Fatalf("expected known_device_history via ip+ua, got res=%+v err=%v", res, err)
 	}
 
+	// A swept session holds a network, not a device's address.
+	sweptUserID, _ := insertTestUser(t, db)
+	if _, err := db.ExecContext(ctx, `UPDATE users SET created_at = NOW() - INTERVAL '30 days' WHERE id = $1`, sweptUserID); err != nil {
+		t.Fatalf("age account: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `
+		INSERT INTO refresh_tokens (user_id, token_hash, expires_at, revoked_at, ip_address, user_agent, created_at)
+		VALUES ($1, $2, NOW() + INTERVAL '7 days', NOW() - INTERVAL '2 hours', '203.0.113.0/24', 'Web/1.0', NOW() - INTERVAL '30 hours')`,
+		sweptUserID, "hash-"+uuid.NewString(),
+	); err != nil {
+		t.Fatalf("insert swept session: %v", err)
+	}
+	res, err = AssessDeviceRisk(ctx, db, DeviceSignal{
+		UserID: sweptUserID, RefreshTokenID: newSession(sweptUserID, ""), IPAddress: "203.0.113.0", UserAgent: "Web/1.0",
+	})
+	if err != nil || !res.Risky || res.Reason != RiskReasonUnseenDevice {
+		t.Fatalf("expected a network address to match no device, got res=%+v err=%v", res, err)
+	}
+
 	// Young account grace period (<24h) with no other machine_id.
 	youngUserID, _ := insertTestUser(t, db)
 	res, err = AssessDeviceRisk(ctx, db, DeviceSignal{UserID: youngUserID, RefreshTokenID: newSession(youngUserID, "first-device"), MachineID: "first-device"})

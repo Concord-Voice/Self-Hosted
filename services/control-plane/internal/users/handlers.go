@@ -2599,6 +2599,17 @@ func (h *Handler) passwordChangeSession(c *gin.Context, userID uuid.UUID) (sessi
 	return session, h.deviceIsRisky(c, userID, session), true
 }
 
+// finishPasswordChange does what a committed change still owes: it clears the
+// charge of a verified code and announces a recovery window that was opened.
+func (h *Handler) finishPasswordChange(c *gin.Context, userID string, outcome passwordChangeOutcome) {
+	if outcome.mfaVerified {
+		h.clearDangerousMFA(c, userID)
+	}
+	if outcome.recoveryOpened {
+		h.announceRecoveryWindow(c.Request.Context(), outcome.recoveryRecipients)
+	}
+}
+
 // ChangePassword changes the current user's password and re-wraps E2EE keys
 func (h *Handler) ChangePassword(c *gin.Context) {
 	userID, exists := c.Get("user_id")
@@ -2692,12 +2703,7 @@ func (h *Handler) ChangePassword(c *gin.Context) {
 		h.respondChangePasswordError(c, err)
 		return
 	}
-	if outcome.mfaVerified {
-		h.clearDangerousMFA(c, parsedUID.String())
-	}
-	if outcome.recoveryOpened {
-		h.announceRecoveryWindow(c.Request.Context(), outcome.recoveryRecipients)
-	}
+	h.finishPasswordChange(c, parsedUID.String(), outcome)
 
 	// No domain broadcasts: old-key clients reauthenticate through terminal
 	// family authority. The existing epoch evictor targets only the old epoch.

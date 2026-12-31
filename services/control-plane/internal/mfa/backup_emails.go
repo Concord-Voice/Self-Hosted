@@ -1808,6 +1808,27 @@ func (h *Handler) beginEmailChangeFence(ctx context.Context, userID string) (*cr
 	return op, 0, ""
 }
 
+// releasePendingEmailChangeTx drops the caller's own reservation, which must not
+// make its address unavailable. A change begun with the recovery window off has
+// none and never had the device check, so it is refused once the window is on.
+func (h *Handler) releasePendingEmailChangeTx(ctx context.Context, tx *sql.Tx, userID, newEmail string) (int, string) {
+	res, err := tx.ExecContext(ctx, `
+		DELETE FROM user_email_reservations
+		WHERE user_id = $1 AND normalized_email = $2 AND reason = 'pending_change'
+	`, userID, newEmail)
+	if err != nil {
+		return http.StatusInternalServerError, errMsgFailedUpdateEmail
+	}
+	released, err := res.RowsAffected()
+	if err != nil {
+		return http.StatusInternalServerError, errMsgFailedUpdateEmail
+	}
+	if h.acctRecovery != nil && released == 0 {
+		return http.StatusBadRequest, errMsgEmailChangeExpired
+	}
+	return 0, ""
+}
+
 // applyPrimaryEmailChangeTx moves the account to newEmail and rotates the
 // credential epoch. mfaProof names the MFA enable the begin step proved. It is
 // judged again here, under the users row lock: a session that never proved a
@@ -1837,17 +1858,8 @@ func (h *Handler) applyPrimaryEmailChangeTx(ctx context.Context, tx *sql.Tx, use
 		out.recoveryStateErr = err
 		return out, http.StatusForbidden, errMsgFailedUpdateEmail
 	}
-	// The caller's own reservation must not make its address unavailable. A change
-	// begun with the recovery window off has none, and never had the device check.
-	res, err := tx.ExecContext(ctx, `
-		DELETE FROM user_email_reservations
-		WHERE user_id = $1 AND normalized_email = $2 AND reason = 'pending_change'
-	`, userID, newEmail)
-	if err != nil {
-		return out, http.StatusInternalServerError, errMsgFailedUpdateEmail
-	}
-	if reserved, err := res.RowsAffected(); h.acctRecovery != nil && (err != nil || reserved == 0) {
-		return out, http.StatusBadRequest, errMsgEmailChangeExpired
+	if status, msg := h.releasePendingEmailChangeTx(ctx, tx, userID, newEmail); status != 0 {
+		return out, status, msg
 	}
 	if err := auth.CheckAddressAvailableTx(ctx, tx, newEmail, "", ""); err != nil {
 		if errors.Is(err, auth.ErrEmailAddressTaken) {

@@ -134,7 +134,8 @@ func checkSessionSignalMismatch(ctx context.Context, db *sql.DB, userID, refresh
 // checkDeviceHistory looks for the device on a session at least 24 hours old.
 // sessions.SweepRevokedSignals clears the machine ID of a rotated session after
 // an hour, so most devices look new (ADR 0046): the check errs on the strict
-// side, and needs its own record of devices before the switch is turned on.
+// side, and needs its own record of devices before the switch is turned on. The
+// sweep also cuts the address to its network, and such a row matches no device.
 func checkDeviceHistory(ctx context.Context, db *sql.DB, userID, reqMachineID, reqIP, reqUA string) (bool, error) {
 	var seen bool
 	var err error
@@ -155,6 +156,7 @@ func checkDeviceHistory(ctx context.Context, db *sql.DB, userID, reqMachineID, r
 				WHERE user_id = $1
 				  AND COALESCE(machine_id, '') = ''
 				  AND host(ip_address) = $2
+				  AND masklen(ip_address) = CASE family(ip_address) WHEN 4 THEN 32 ELSE 128 END
 				  AND COALESCE(user_agent, '') = $3
 				  AND created_at <= NOW() - INTERVAL '24 hours'
 			)`, userID, reqIP, reqUA).Scan(&seen)
