@@ -89,7 +89,7 @@ describe('media policer wiring contract (#2153)', () => {
     const shutdown = between(
       index,
       'const shutdown = (): Promise<void> => {',
-      "process.on('SIGTERM'"
+      "requestStop = () => {"
     );
     const stoppedAt = shutdown.indexOf('mediaPolicerTick.stop()');
     const closedAt = shutdown.search(/\broomManager\.closeAll\(\s*(?:shutdownNativeDeadline\s*)?\)/);

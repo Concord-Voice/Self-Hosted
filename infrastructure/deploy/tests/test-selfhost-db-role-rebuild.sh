@@ -60,6 +60,8 @@ managed_compose_mutate() {
 }
 managed_compose_build() { log "build ${*: -1}"; }
 voice_enforcement_rollout_preflight_media() { :; }
+selfhost_clear_crashed_media() { return "${CLEAR_RC:-0}"; }
+selfhost_release_orphaned_voice_owner() { return "${RELEASE_RC:-0}"; }
 clear_activity_history_image_selector() { :; }
 privacy_defaults_refuse_foreign_control_plane() { :; }
 activity_history_stop_control_plane() { log drain; }
@@ -89,6 +91,12 @@ if declare -F selfhost_cp_db_step >/dev/null; then
   : >"$LOG"; MIGRATE_RC=1; (voice_enforcement_rollout_deploy) >/dev/null 2>&1; rc=$?; MIGRATE_RC=0
   check "paired rollout: a failed migrate stops before the control-plane up" \
     '[[ $rc != 0 ]] && ! grep -q "^up " "$LOG"'
+  : >"$LOG"; CLEAR_RC=1; (voice_enforcement_rollout_deploy) >/dev/null 2>&1; rc=$?; CLEAR_RC=0
+  check "paired rollout: crashed media that cannot be removed stops before anything changes" \
+    '[[ $rc != 0 && -z "$(calls)" ]]'
+  : >"$LOG"; RELEASE_RC=1; (voice_enforcement_rollout_deploy) >/dev/null 2>&1; rc=$?; RELEASE_RC=0
+  check "paired rollout: ownership that cannot be released stops before the media-plane up" \
+    '[[ $rc != 0 ]] && ! grep -q "^up media-plane" "$LOG"'
 
   # --- activity-history activate and rollback ------------------------------
   : >"$LOG"; activity_history_start_control_plane >/dev/null 2>&1; rc=$?
@@ -150,7 +158,7 @@ check "concord-selfhost up: a failed secrets check stops before the rebuild" \
 
 # The real check on an un-prepared install prints the exact init-secrets line
 # and starts nothing.
-CASE="$(mktemp -d)"; printf 'POSTGRES_PASSWORD=pre-upgrade-fixture\n' >"$CASE/env"
+CASE="$(mktemp -d)"; printf 'POSTGRES_PASSWORD=pre-upgrade-fixture\n' >"$CASE/env"  # pragma: allowlist secret
 out="$(CONCORD_DB_DIR="$CASE/db" bash -c '. "$1" && selfhost_db_roles_require "$2"' _ \
   "$DEPLOY/selfhost-db-roles.sh" "$CASE/env" 2>&1)"; rc=$?
 rm -rf "$CASE"

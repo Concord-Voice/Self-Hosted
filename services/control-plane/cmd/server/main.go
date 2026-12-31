@@ -571,7 +571,7 @@ func runControlPlane() (runErr error) {
 	waitTier1ErasureReclaimer = tier1ErasureReclaimer.Start(cleanupCtx)
 	// The worker checks the shared-disk watermark before legacy-store PUTs.
 	// Pending uploads are staged in PostgreSQL and can expire without object I/O.
-	screenshots, screenshotWatermark := newScreenshotWorker(db, cfg, log)
+	screenshots, screenshotWatermark := newScreenshotWorker(db, cfg, storageRegistry, log)
 	screenshotWatermark.SetSecurityEvents(securityEvents)
 	resolveScreenshotStore := func(backend *string) (feedbackscreenshots.ObjectPutter, error) {
 		store, err := storageRegistry.ResolveRow(backend)

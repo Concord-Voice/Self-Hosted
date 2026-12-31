@@ -131,6 +131,8 @@ The new signing secret invalidates every pre-restore signed access, challenge, a
 
 Expect refresh failures after startup as each client presents a token that restore revoked. Unbound clients emit high-severity refresh-replay security events, and key-bound clients log a "no live successor" warning. Both are the replay defence working as intended.
 
+The server is down for most of a restore. On a small public test server the whole command took about 11 minutes, because it stops and starts every service.
+
 ### What a restore rolls back
 
 Restore returns the database objects in the dump to their backed-up contents. Objects created after the backup, such as a schema or table added by a newer release, can remain. For a release change, follow the pair's reviewed recovery procedure and verify the resulting schema before resuming service. Signing-secret rotation and session revocation still apply. Changes to these backed-up records made after the backup are lost, and the old values work again:
@@ -392,7 +394,11 @@ docker start concordvoice-postgres
 
 `self-hosted_nats-data` is the volume name when the install directory is `self-hosted`; `docker volume ls` shows yours. Create `$HOME/rollback` with mode 0700 first.
 
+PostgreSQL is still running after these commands. Run `stop` once more, which takes a few seconds, and then `down` before you switch to the new release. `down` keeps the volumes; never add `-v`. This order worked for v0.6.0 to v0.7.2 on a public test server.
+
 #### Roll back
+
+These steps are only for going back to a release from before the database roles. v0.6.0 already has the roles: to go back from v0.7.2 to v0.6.0, recover v0.6.0 in a fresh database instead ([Restoring onto a new host](#restoring-onto-a-new-host)).
 
 The rollback discards everything users did on the new release. As the deploy user, in the install directory, on the new release:
 

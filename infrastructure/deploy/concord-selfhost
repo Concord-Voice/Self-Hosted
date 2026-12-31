@@ -95,6 +95,11 @@ guarded_ctl() {
     echo -e "${RED}guarded concord-ctl.sh is missing or not executable${NC}" >&2
     return 1
   fi
+  # Docker answers no question about a container whose ports it opens or closes,
+  # so a rebuild can block at its first check without output.
+  if [[ "${1:-}" == rebuild ]]; then
+    echo 'Checking the containers. This can take 10 minutes without output while Docker opens or closes the voice ports. Let it finish.'
+  fi
   ACTIVITY_HISTORY_CONTRACT_MODE=selfhost \
     COMPOSE_OVERRIDE=docker-compose.production.yml \
     COMPOSE_PROFILES=services \

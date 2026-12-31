@@ -542,8 +542,10 @@ writes the column and never decides acceptance. So the column is not
 "only read by primary key inside the guarded UPDATE"; see
 [`backend.md`](backend.md) § "Policy P1" for its step-precision band. `TOTPVerifySetup` writes it under
 `enabled = FALSE` rather than the step guard — that predicate is its
-compare-and-set against a concurrent double submit. Every other writer advances
-it under the step guard, and none lowers it.
+compare-and-set against a concurrent double submit. `TOTPRotateFinish` writes it
+together with the new secret, under a compare-and-set on the old secret's nonce,
+and may lower it: the new value describes the new secret. Every other writer
+advances it under the step guard, and none of those lowers it.
 
 **The down is unguarded, deliberately, and drops the column outright.** Unlike
 000157's flag, the value is meaningful only while a code is inside its ±1-step
