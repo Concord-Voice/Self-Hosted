@@ -44,7 +44,7 @@ This is the first published release with the [0.7.0 changes](https://github.com/
 
 ## [0.7.1] - 2026-12-30
 
-Version 0.7.1 was not published; 0.7.2 replaces it. It has the [0.7.0 changes](https://github.com/Concord-Voice/Self-Hosted/blob/v0.7.1/CHANGELOG.md#070---2026-12-30), because the installation test of 0.7.0 found the problem fixed here. Sign-in can now work without the app ever sending the password: an account moves over at its next sign-in with Concord Desktop 0.7.0 or the matching phone app, and older apps can no longer sign in to it after that. Before you upgrade from 0.6.0, follow the upgrade steps in the self-host quickstart: keep a backup and a copy of the NATS volume (the only way back), run the one root command for the message broker, and note that new accounts now need a one-time invite.
+Version 0.7.1 was not published; 0.7.2 replaces it. It has the [0.7.0 changes](https://github.com/Concord-Voice/Self-Hosted/blob/v0.7.2/CHANGELOG.md#070---2026-12-30) and the fix below, for a problem that the installation test of 0.7.0 found.
 
 ### Fixed
 
@@ -53,7 +53,7 @@ Version 0.7.1 was not published; 0.7.2 replaces it. It has the [0.7.0 changes](h
 ## [0.7.0] - 2026-12-30
 
 This version was never published, and its contents shipped in 0.7.2.
-Sign-in can now work without the app ever sending the password: an account moves over at its next sign-in with Concord Desktop 0.7.0 or the matching phone app, and older apps can no longer sign in to it after that. New accounts on a self-hosted server now need a one-time invite, and this release also adds custom server emojis and group DMs of up to 25 people. Before you upgrade, take a backup, because restoring it in a fresh database is the only way back to 0.6.0, and read the breaking changes below: the message broker needs one root command before the server starts again.
+Sign-in can now work without the app ever sending the password: an account moves over at its next sign-in with Concord Desktop 0.7.0 or the matching phone app, and older apps can no longer sign in to it after that. New accounts on a self-hosted server now need a one-time invite, and this release also adds custom server emojis and group DMs of up to 25 people. Before you upgrade, take a backup and a copy of the NATS volume, because restoring both with a fresh database is the only way back to 0.6.0, and read the breaking changes below: the message broker needs one root command before the server starts again.
 
 ### Added
 
