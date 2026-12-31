@@ -36,6 +36,10 @@ An authenticator app can now be replaced without turning MFA off, also with a ba
 
 - **Security:** Added replacement of an authenticator app without turning MFA off, through `POST /api/v1/mfa/totp/rotate/{send-code,begin,finish}`. It takes the password and a passkey or security key, or, on an account that has neither, the password and the current code, a backup code, or an enabled email or phone code. The old app works until the new one is confirmed. Also added a name and use times for the authenticator app (migration `000290`, `PATCH /api/v1/mfa/totp`), `POST /api/v1/mfa/totp/reveal` (password and current code), one registration for passkeys and security keys (`allow_passkey_login`), and `POST /api/v1/mfa/webauthn/register/fallback`, which continues a passkey registration as a security key once. Replacing or revealing the authenticator app emails the account. The steps in 0.7.0 for swapping your only factor are no longer needed for an authenticator app.
 
+### Fixed
+
+- **MFA:** Replacing an authenticator app now refreshes the account's permissions even when the database loses the reply that confirms the change. A replacement approved by a backup code or an emailed or phoned code now raises a medium security event instead of an informational one.
+
 ## [0.7.2] - 2026-12-30
 
 This is the first published release with the [0.7.0 changes](https://github.com/Concord-Voice/Self-Hosted/blob/v0.7.2/CHANGELOG.md#070---2026-12-30), because the installation tests of 0.7.0 and 0.7.1 found the problems fixed in 0.7.1 and here. Sign-in can now work without the app ever sending the password: an account moves over at its next sign-in with Concord Desktop 0.7.0 or the matching phone app, and older apps can no longer sign in to it after that. Before you upgrade from 0.6.0, follow the upgrade steps in the self-host quickstart: keep a backup and a copy of the NATS volume (the only way back), run the one root command for the message broker, and note that new accounts now need a one-time invite.
