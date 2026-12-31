@@ -364,6 +364,10 @@ func newFeedbackScreenshotRouterFixtureWithGitHubToken(t *testing.T, instance, r
 		(uploader_id,file_type,media_tier,mime_type,file_size,storage_key)
 		VALUES ($1,'photo',1,'image/jpeg',25,$2)`, feedbackScreenshotUserID, feedbackScreenshotObjectKey)
 	require.NoError(t, err)
+	// Migration 000177 gave every such image a lifecycle row.
+	_, err = db.Exec(`INSERT INTO feedback_screenshot_uploads (object_key,user_id,size_bytes,state,put_completed,published,expires_at)
+		VALUES (substring($2 from 22)::uuid,$1,25,'pinned',TRUE,TRUE,NOW())`, feedbackScreenshotUserID, feedbackScreenshotObjectKey)
+	require.NoError(t, err)
 	store := &feedbackScreenshotStore{objects: map[string][]byte{feedbackScreenshotObjectKey: []byte("owned-previous-screenshot")}}
 	natsURL, busKeys := natstest.DisconnectedBus(t)
 	cfg := &config.Config{
@@ -602,6 +606,41 @@ func TestNewRouter_FeedbackScreenshotModeControls(t *testing.T) {
 			assert.Equal(t, "owned-previous-screenshot", proxy.Body.String())
 			_, gets, _ := f.store.counts()
 			assert.Equal(t, 1, gets)
+		})
+	}
+}
+
+func TestNewRouter_SubmittedScreenshotLimitAndWithdrawal(t *testing.T) {
+	const withdrawPath = "/api/v1/feedback/screenshots/22222222-2222-4222-8222-222222222222"
+	for _, cell := range []struct {
+		instance                     string
+		repo                         string
+		live, aged                   int
+		anonymous, withdrawing, last int
+	}{
+		{"self-hosted", "owned/feedback", http.StatusOK, http.StatusNotFound, http.StatusUnauthorized, http.StatusNoContent, http.StatusNotFound},
+		{"self-hosted", "selfhost/disabled", http.StatusServiceUnavailable, http.StatusServiceUnavailable, http.StatusUnauthorized, http.StatusNoContent, http.StatusServiceUnavailable},
+		{"saas", "owned/feedback", http.StatusOK, http.StatusOK, http.StatusNotFound, http.StatusNotFound, http.StatusOK},
+	} {
+		t.Run(cell.instance+" "+cell.repo, func(t *testing.T) {
+			f := newFeedbackScreenshotRouterFixture(t, cell.instance, cell.repo)
+			live, _ := f.request(http.MethodGet, feedbackScreenshotPublicPath, "", "", "")
+			require.Equal(t, cell.live, live.Code)
+			_, err := f.db.Exec(`UPDATE media_files SET created_at=NOW()-INTERVAL '45 days' WHERE storage_key=$1`, feedbackScreenshotObjectKey)
+			require.NoError(t, err)
+			aged, _ := f.request(http.MethodGet, feedbackScreenshotPublicPath, "", "", "")
+			assert.Equal(t, cell.aged, aged.Code)
+			_, err = f.db.Exec(`UPDATE media_files SET created_at=NOW() WHERE storage_key=$1`, feedbackScreenshotObjectKey)
+			require.NoError(t, err)
+
+			anonymous, _ := f.request(http.MethodDelete, withdrawPath, "", "", "")
+			assert.Equal(t, cell.anonymous, anonymous.Code)
+			again, _ := f.request(http.MethodGet, feedbackScreenshotPublicPath, "", "", "")
+			require.Equal(t, cell.live, again.Code)
+			withdrawn, _ := f.request(http.MethodDelete, withdrawPath, "", "", f.token(t, true))
+			assert.Equal(t, cell.withdrawing, withdrawn.Code, withdrawn.Body.String())
+			last, _ := f.request(http.MethodGet, feedbackScreenshotPublicPath, "", "", "")
+			assert.Equal(t, cell.last, last.Code)
 		})
 	}
 }

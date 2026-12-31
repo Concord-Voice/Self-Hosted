@@ -397,3 +397,28 @@ func TestOnlyStartReturnsRejection(t *testing.T) {
 		assert.NotErrorAs(t, err, &rejection)
 	}
 }
+
+func TestIsUSNumber(t *testing.T) {
+	for number, want := range map[string]bool{
+		"+12025550151":   true,
+		"+17875550151":   true,  // Puerto Rico
+		"+16715550151":   true,  // Guam
+		"+12045550151":   false, // first listed code
+		"+14165550151":   false, // Canada
+		"+18765550151":   false, // last listed code
+		"+442079460000":  false,
+		"+4915112345678": false,
+		"+1202555015":    false,
+		"+10116834000":   false, // +1 011 is not an area code
+		"+11995550151":   false,
+		"":               false,
+	} {
+		assert.Equal(t, want, IsUSNumber(number), number)
+	}
+	for _, code := range strings.Fields("787 939 671 340 684 670") {
+		assert.True(t, IsUSNumber("+1"+code+"5550100"), "United States territory %s", code)
+	}
+	for _, code := range strings.Fields("441 242 246 264 268 284 345 473 649 658 664 721 758 767 784 809 829 849 868 869 876") {
+		assert.False(t, IsUSNumber("+1"+code+"5550100"), "Bermuda or Caribbean %s", code)
+	}
+}

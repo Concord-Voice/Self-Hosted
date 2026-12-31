@@ -7,6 +7,8 @@ and migration path that passed. The [v0.4.0 acceptance receipt](https://github.c
 covers a fresh install under its documented local and temporary-tunnel scope.
 The [v0.6.0 acceptance](selfhost-release.md#v060-acceptance) covers the update from v0.5.0
 and the rollback to v0.5.0 with its backup.
+The [v0.7.2 acceptance](selfhost-release.md#v072-acceptance) covers the update from v0.6.0.
+It does not cover going back to v0.6.0.
 The migration-bearing v0.3.0 upgrade and its paired backup and restore remain unverified.
 
 `concord-selfhost update --to TAG` is the separate
@@ -112,8 +114,11 @@ verified identities differ from the release record.
    migration-bearing recovery, follow the [coordinated recovery capture](selfhost-backup-restore.md#capturing-a-coordinated-recovery-set)
    before moving either tree. It requires a stopped JetStream copy, quiesced
    bundled MinIO or BYO S3, and the required PostgreSQL cluster role metadata.
-   Leave PostgreSQL running so the wrapper can capture its dump. Use an
-   independent, private backup destination.
+   Leave PostgreSQL running so the wrapper can capture its dump. For an
+   update on the same host, use the order in
+   [keep a rollback point](selfhost-backup-restore.md#before-the-update-keep-a-rollback-point):
+   stop, copy NATS, start only PostgreSQL, back up. Use an independent,
+   private backup destination.
 
    ```bash
    "$install_root/infrastructure/deploy/concord-selfhost" backup --out "$backup_dir" --json
@@ -202,7 +207,8 @@ target-only changes in the staged `.env` and retain its mode.
 If the coordinated recovery capture already completed the prior release's
 stop sequence, use the same selected model to stop PostgreSQL after the
 dump. Otherwise stop the stack with the prior wrapper. Continue only after
-the applicable stop completes successfully.
+the applicable stop completes successfully. If v0.6.0's `stop` times out on
+a slow server, see the [v0.7.2 update notes](selfhost-quickstart.md#existing-upgrade-instructions).
 
 ```bash
 "$install_root/infrastructure/deploy/concord-selfhost" stop

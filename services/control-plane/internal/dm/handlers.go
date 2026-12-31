@@ -4142,7 +4142,8 @@ WHERE m.id = $1 AND m.conversation_id = $2
 // the own-rule setting and whether the message is past the edit grace window.
 // None of those soft-lock inputs are consulted before the 404/403 checks (I7).
 func (h *Handler) authorizeDMMessageUpdate(c *gin.Context, convID, messageID, userID string) (dmMessageUpdatePreflight, bool) {
-	var authorID, messageType string
+	var authorID sql.NullString
+	var messageType string
 	var preflight dmMessageUpdatePreflight
 	graceSecs := int(stepup.EditSoftLockGraceWindow / time.Second)
 	if err := h.db.QueryRow(dmMessageUpdatePreflightQuery, messageID, convID, userID, graceSecs).Scan(
@@ -4156,7 +4157,7 @@ func (h *Handler) authorizeDMMessageUpdate(c *gin.Context, convID, messageID, us
 		return dmMessageUpdatePreflight{}, false
 	}
 
-	if authorID != userID || messageType != "user" {
+	if !authorID.Valid || authorID.String != userID || messageType != "user" {
 		c.JSON(http.StatusForbidden, gin.H{"error": "You can only edit your own messages"})
 		return dmMessageUpdatePreflight{}, false
 	}
@@ -4224,7 +4225,8 @@ func (h *Handler) prepareDMMessageCiphertextAttempt(c *gin.Context, tx *sql.Tx, 
 }
 
 func (h *Handler) lockDMMessageForCiphertextUpdate(c *gin.Context, tx *sql.Tx, convID, messageID, userID string) bool {
-	var authorID, messageType string
+	var authorID sql.NullString
+	var messageType string
 	//nolint:gosec // G202: the filter is a compile-time constant; all values are parameterized.
 	if err := tx.QueryRowContext(c.Request.Context(),
 		`SELECT m.user_id, m.type FROM dm_messages m WHERE m.id = $1 AND m.conversation_id = $2`+hiddenRangeFilter(3)+` FOR UPDATE`,
@@ -4239,7 +4241,7 @@ func (h *Handler) lockDMMessageForCiphertextUpdate(c *gin.Context, tx *sql.Tx, c
 	}
 	// System rows (type != 'user') are server-authored and never user-editable,
 	// even when they record the acting user as user_id.
-	if authorID != userID || messageType != "user" {
+	if !authorID.Valid || authorID.String != userID || messageType != "user" {
 		c.JSON(http.StatusForbidden, gin.H{"error": "You can only edit your own messages"})
 		return false
 	}
@@ -4464,7 +4466,7 @@ func (h *Handler) DeleteMessage(c *gin.Context) {
 	// rechecks participation and authorship under the topology locks. It exists
 	// because the soft-lock counts before that transaction opens, so a
 	// non-author or a missing row must be refused here, uncounted.
-	var authorID string
+	var authorID sql.NullString
 	var ownRule bool
 	//nolint:gosec // G202: the filter is a compile-time constant; all values are parameterized.
 	if err := h.db.QueryRow(`SELECT m.user_id,
@@ -4479,7 +4481,7 @@ func (h *Handler) DeleteMessage(c *gin.Context) {
 		return
 	}
 
-	if authorID != userID {
+	if !authorID.Valid || authorID.String != userID {
 		c.JSON(http.StatusForbidden, gin.H{"error": "You can only delete your own messages"})
 		return
 	}
