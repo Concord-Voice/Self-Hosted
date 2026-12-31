@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strconv"
 	"sync"
 	"testing"
@@ -194,11 +193,8 @@ func TestVoiceEntitlementsResolve_OmitsMissingChannelAndKeepsUnboostedServerBase
 }
 
 func TestEntitlementFanout_TwoReplicasOverNATS(t *testing.T) {
-	natsURL := os.Getenv("NATS_URL")
-	if natsURL == "" {
-		natsURL = "nats://localhost:4222"
-	}
-	nc := natstest.Connect(t, natsURL)
+	natsURL, fixture := natstest.Integration(t)
+	nc := natstest.ConnectRole(t, natsURL, fixture, natstest.ServiceControlPlane)
 	ts := testhelpers.SetupTestServer(t)
 
 	uid := uuid.New()

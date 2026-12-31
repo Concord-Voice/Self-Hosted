@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"sync"
@@ -74,9 +75,12 @@ func TestFinishPermitRetriesOneFailure(t *testing.T) {
 	hook, wrapped := stmthook.Open(t)
 	hook.Arm([]string{"MERGE INTO phone_mfa_dispatch_permits"}, nil, stmthook.ErrInjected)
 
-	require.NoError(t, (&PhoneOperations{db: wrapped}).finishPermit(t.Context(), d))
+	var evidence [][]byte
+	p := &PhoneOperations{db: wrapped, writeEvidence: evidenceCollector(&evidence)}
+	require.NoError(t, p.finishPermit(t.Context(), d))
 	assert.Zero(t, permitCount(t, db, d.nonce))
 	assert.NotContains(t, logged.String(), "phone_dispatch_permit_finish")
+	assert.Empty(t, evidence, "a successful retry leaves no terminal-failure proof")
 }
 
 func TestFinishPermitLogsWhatResolveNeeds(t *testing.T) {
@@ -90,12 +94,28 @@ func TestFinishPermitLogsWhatResolveNeeds(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
-	require.Error(t, (&PhoneOperations{db: closed}).finishPermit(ctx, d))
+	var evidence [][]byte
+	p := &PhoneOperations{db: closed, writeEvidence: func(name string, line []byte) error {
+		assert.Equal(t, "phone-dispatch.jsonl", name)
+		return evidenceCollector(&evidence)(name, line)
+	}}
+	finishErr := p.finishPermit(ctx, d)
+	require.Error(t, finishErr)
 	assert.Equal(t, 1, permitCount(t, db, d.nonce), "the permit stays: the gate fails closed")
 	line := logged.String()
 	assert.Contains(t, line, "failure_class=phone_dispatch_permit_finish")
-	assert.Contains(t, line, "dispatch_id="+d.nonce)
-	assert.Contains(t, line, "revision=")
+	assert.NotContains(t, line, d.nonce)
+	assert.NotContains(t, line, "dispatch_id=")
+	assert.NotContains(t, line, "revision=")
+	assert.NotContains(t, line, finishErr.Error(), "the runbook needs the dispatch coordinates, never the raw database error")
+	assert.NotContains(t, line, "error=")
+	require.Len(t, evidence, 1)
+	assert.NotContains(t, string(evidence[0]), finishErr.Error())
+	var proof phoneDispatchEvidence
+	require.NoError(t, json.Unmarshal(evidence[0], &proof))
+	assert.Equal(t, d.nonce, proof.DispatchID)
+	assert.Equal(t, d.revision, proof.Revision)
+	assert.Equal(t, "phone_dispatch_permit_finish", proof.FailureClass)
 }
 
 func TestPhoneGateErrorQuietOnClosedGate(t *testing.T) {
@@ -108,6 +128,8 @@ func TestPhoneGateErrorQuietOnClosedGate(t *testing.T) {
 	require.ErrorIs(t, err, ErrPhoneMFAUnavailable)
 	require.ErrorIs(t, err, boom)
 	assert.Contains(t, logged.String(), "failure_class=phone_dispatch_admit")
+	assert.NotContains(t, logged.String(), boom.Error())
+	assert.NotContains(t, logged.String(), "error=")
 }
 
 func TestPhonePolicyCheckLogsAdapterErrorsOnly(t *testing.T) {

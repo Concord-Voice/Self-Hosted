@@ -110,6 +110,24 @@ func (s *Service) canCancelServerBillingTx(ctx context.Context, tx *sql.Tx, serv
 	return isPayer, nil
 }
 
+// requireServerBillingTx turns one of the checks above into the authorization
+// step of enforceServerBillingMFA, judged against the owner the gate has locked.
+func requireServerBillingTx(
+	ctx context.Context, serverUUID, userUUID uuid.UUID,
+	can func(ctx context.Context, tx *sql.Tx, serverUUID, userUUID uuid.UUID, ownerID string) (bool, error),
+) func(tx *sql.Tx, g mfaenforce.Gate) error {
+	return func(tx *sql.Tx, g mfaenforce.Gate) error {
+		allowed, err := can(ctx, tx, serverUUID, userUUID, g.OwnerID)
+		if err != nil {
+			return err
+		}
+		if !allowed {
+			return errServerBillingForbidden
+		}
+		return nil
+	}
+}
+
 type serverBillingMeta struct {
 	ownerID                   string
 	allowRoleSubscriptionMgmt bool
@@ -117,6 +135,7 @@ type serverBillingMeta struct {
 	isMember                  bool
 	effectivePerms            rbac.Permission
 	hasLiveSubscription       bool
+	checkoutSlotReserved      bool
 	hasAnyStripeHistory       bool
 	subID                     string
 	subTier                   string
@@ -189,6 +208,11 @@ func (s *Service) loadServerBillingMeta(ctx context.Context, serverID, userID st
 	)
 	if err == nil {
 		meta.hasLiveSubscription = true
+		// A member's bundle boost yields to a paid subscription (upsertServerSubTx
+		// displaces it when the payment lands). The owner's or caller's own does
+		// not, so neither pays twice for one server by accident.
+		meta.checkoutSlotReserved = meta.subSource != "bundle_slot" ||
+			meta.subPayerID.String == meta.ownerID || meta.subPayerID.String == userID
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return meta, fmt.Errorf("load live server subscription: %w", err)
 	}
@@ -341,7 +365,7 @@ func (s *Service) ServerBillingStatus(c *gin.Context) {
 		"tier":                               tier,
 		"allow_role_subscription_management": meta.allowRoleSubscriptionMgmt,
 		"allow_afterburner":                  meta.allowAfterburner,
-		"can_setup_subscription":             canSetup && !meta.hasLiveSubscription,
+		"can_setup_subscription":             canSetup && !meta.checkoutSlotReserved,
 		"subscription":                       buildServerSubscriptionDTO(meta, userUUID.String()),
 	})
 }
@@ -379,20 +403,12 @@ func (s *Service) ServerCheckoutSession(c *gin.Context) {
 		abortWebhook(c, http.StatusForbidden, serverBillingErrForbidden)
 		return
 	}
-	if meta.hasLiveSubscription {
+	if meta.checkoutSlotReserved {
 		writeServerActiveSubConflict(c)
 		return
 	}
-	if !s.enforceServerBillingMFA(c, serverUUID, userUUID, stepup.PurposeServerBillingCheckout, req.MFACode, func(tx *sql.Tx, g mfaenforce.Gate) error {
-		allowed, authErr := s.canSetupServerBillingTx(ctx, tx, serverUUID, userUUID, g.OwnerID)
-		if authErr != nil {
-			return authErr
-		}
-		if !allowed {
-			return errServerBillingForbidden
-		}
-		return nil
-	}) {
+	if !s.enforceServerBillingMFA(c, serverUUID, userUUID, stepup.PurposeServerBillingCheckout, req.MFACode,
+		requireServerBillingTx(ctx, serverUUID, userUUID, s.canSetupServerBillingTx)) {
 		return
 	}
 
@@ -492,7 +508,7 @@ func (s *Service) runLockedServerCheckout(c *gin.Context, serverUUID, userUUID u
 		abortWebhook(c, http.StatusForbidden, serverBillingErrForbidden)
 		return nil, false
 	}
-	if recheck.hasLiveSubscription {
+	if recheck.checkoutSlotReserved {
 		writeServerActiveSubConflict(c)
 		return nil, false
 	}
@@ -723,16 +739,8 @@ func (s *Service) ServerCancelSubscription(c *gin.Context) {
 		abortWebhook(c, http.StatusNotFound, serverBillingErrNoSubscription)
 		return
 	}
-	if !s.enforceServerBillingMFA(c, serverUUID, userUUID, stepup.PurposeServerBillingCancel, stepUp.MFACode, func(tx *sql.Tx, g mfaenforce.Gate) error {
-		allowed, authErr := s.canCancelServerBillingTx(ctx, tx, serverUUID, userUUID, g.OwnerID)
-		if authErr != nil {
-			return authErr
-		}
-		if !allowed {
-			return errServerBillingForbidden
-		}
-		return nil
-	}) {
+	if !s.enforceServerBillingMFA(c, serverUUID, userUUID, stepup.PurposeServerBillingCancel, stepUp.MFACode,
+		requireServerBillingTx(ctx, serverUUID, userUUID, s.canCancelServerBillingTx)) {
 		return
 	}
 

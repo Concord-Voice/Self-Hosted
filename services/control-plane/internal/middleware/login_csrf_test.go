@@ -17,7 +17,7 @@ func TestLoginCSRFGuard(t *testing.T) {
 	auth := r.Group("/api/v1/auth")
 	auth.Use(middleware.LoginCSRF([]string{allowed, "*", "null", allowed + ", https://evil.example"}))
 	paths := []string{
-		"/register/confirm", "/login", "/mfa/verify",
+		"/register/confirm", "/login", "/mfa/verify", "/credential-settings", "/credential-upgrade",
 		"/sso/:provider/session", "/sso/:provider/complete-link", "/sso/:provider/complete-registration",
 	}
 	for _, path := range paths {

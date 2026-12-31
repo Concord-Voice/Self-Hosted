@@ -254,6 +254,7 @@ gcloud-service-key.json
 /.sessions/
 /sessions/
 .dev-data/
+/.dev/nats/
 snapshots/
 
 # Claude Code per-branch transient state (e.g., hook-bypass markers from

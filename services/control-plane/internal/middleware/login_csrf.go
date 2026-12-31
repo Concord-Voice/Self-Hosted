@@ -10,10 +10,11 @@ import (
 
 const desktopAppOrigin = "app://concord"
 
-// LoginCSRF guards the public POST routes that can establish a refresh cookie.
+// LoginCSRF guards the public POST routes of the sign-in: the ones that can set
+// a refresh cookie, and the ones an app calls before or after them.
 func LoginCSRF(allowedOrigins []string) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		if c.Request.Method != http.MethodPost || !loginCookieRoute(c.FullPath()) {
+		if c.Request.Method != http.MethodPost || !signInRoute(c.FullPath()) {
 			c.Next()
 			return
 		}
@@ -77,10 +78,12 @@ func hasAllowedLoginOrigin(r *http.Request, allowedOrigins []string) bool {
 	return false
 }
 
-func loginCookieRoute(path string) bool {
+func signInRoute(path string) bool {
 	switch path {
 	case "/api/v1/auth/register/confirm",
 		"/api/v1/auth/login",
+		"/api/v1/auth/credential-settings",
+		"/api/v1/auth/credential-upgrade",
 		"/api/v1/auth/mfa/verify",
 		"/api/v1/auth/sso/:provider/session",
 		"/api/v1/auth/sso/:provider/complete-link",

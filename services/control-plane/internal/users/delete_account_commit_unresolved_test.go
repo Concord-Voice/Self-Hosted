@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"os"
 	"testing"
 	"time"
 
@@ -61,12 +60,9 @@ const unresolvedErasureClearTestSecret = "synthetic-test-secret" // pragma: allo
 // assuming the AccountService's publisher was wired.
 func observeErasureClear(t *testing.T, expectedUserID uuid.UUID) (*natsclient.Client, <-chan map[string]interface{}) {
 	t.Helper()
-	natsURL := os.Getenv("NATS_URL")
-	if natsURL == "" {
-		natsURL = "nats://localhost:4222"
-	}
-	publisher := natstest.Connect(t, natsURL)
-	observer := natstest.Connect(t, natsURL)
+	natsURL, fixture := natstest.Integration(t)
+	publisher := natstest.ConnectRole(t, natsURL, fixture, natstest.ServiceControlPlane)
+	observer := natstest.ConnectRole(t, natsURL, fixture, natstest.ServiceControlPlane)
 	clears := make(chan map[string]interface{}, 1)
 	subscription, err := observer.Subscribe(NATSSubjectPresenceErasureCleared, func(data []byte) {
 		var payload map[string]interface{}

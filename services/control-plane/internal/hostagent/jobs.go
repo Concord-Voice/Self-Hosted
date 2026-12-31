@@ -119,7 +119,7 @@ func (s *Server) EnableWrites(r Runner, backups, marker string) {
 const backupAdmissionFile = "backup-last-admitted"
 
 // backupAdmissionPath keeps the backup admission state in the audit's own
-// root-only directory under /var/log, not beside the marker in /run: /run is
+// root-only directory, not beside the marker in /run: /run is
 // a tmpfs, so a reboot would hand out a fresh backup window. Failing closed on
 // a missing state file instead would refuse every backup and update for an
 // hour after each reboot and on a new install, which blocks recovery, so the
@@ -596,21 +596,7 @@ func (s *Server) handleWrite(w http.ResponseWriter, r *http.Request, action stri
 
 // refuseAuthorization records why the proof failed without exposing the reason to the caller.
 func (s *Server) refuseAuthorization(w http.ResponseWriter, name, adminID string, err error) {
-	reason := "assertion_denied"
-	switch {
-	case errors.Is(err, ErrAuthorizationReplay):
-		reason = "replay_denied"
-	case errors.Is(err, errCloneDetected):
-		reason = "clone_detected"
-	case errors.Is(err, errCounterStale):
-		reason = "counter_stale"
-	case errors.Is(err, errNoActionCredential):
-		reason = "no_action_credential"
-	case errors.Is(err, ErrAuthorizerUnavailable):
-		// Trusted verification could not run; the assertion was not judged.
-		reason = "authorizer_unavailable"
-	}
-	s.auditDenial(AuditEvent{Action: name, Outcome: "denied", Reason: reason, AdminID: adminID})
+	s.auditDenial(AuditEvent{Action: name, Outcome: "denied", Reason: authorizationDenialReason(err), AdminID: adminID})
 	if errors.Is(err, ErrAuthorizerUnavailable) {
 		refuse(w, http.StatusServiceUnavailable, "authorizer_unavailable")
 		return

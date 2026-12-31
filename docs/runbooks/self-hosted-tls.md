@@ -208,6 +208,27 @@ nginx's stock default site serves `/var/www/html` for the challenge. The
 mode is a wizard answer or CLI argument. Nothing writes it to `.env`, because it is
 a deploy-time choice, not runtime config.
 
+## Internal NATS credentials
+
+Keep the internal broker CA separate from the public nginx and coturn certificates. From the release root, run the command printed by the installer or by `concord-selfhost up`. It requires root to assign private keys to the runtime users. The provisioning command is `sudo ./infrastructure/deploy/selfhost-nats-credentials.sh ensure PATH`, where `PATH` is the installation environment file printed by the wrapper. The host needs Python 3, `flock` and OpenSSL with Ed25519 and P-256 support.
+
+```sh
+./infrastructure/deploy/concord-selfhost up
+./infrastructure/deploy/concord-selfhost health
+```
+
+The default directory is `/opt/concord/certs/nats`. Keep a protected backup of the CA and the installation environment. The broker requires TLS 1.3, a client certificate from the internal CA and a service NKey. Each client receives its own read-only certificate, key and CA file at `/run/concord/nats/`. The CA private key stays on the host. The control and media planes also receive `BUS_MAC_KEYRING`. Keep it independent of `JWT_SECRET`.
+
+Repeat the printed `sudo` command to renew leaves with less than a year remaining. The wrapper checks credentials before building and health warns within 60 days of expiry. A changed public certificate changes the corresponding Compose service label so that Compose recreates the consumer. If the CA key is lost, restore the matching protected backup before renewal. For planned CA replacement, schedule downtime, back up the old tree, issue a full new set in a fresh directory and switch all services together. Verify the broker and both application services before retiring the old tree.
+
+### Rotate the bus signing key
+
+The keyring uses comma-separated `id:key` entries. The first key signs and all listed keys verify. Use distinct lowercase alphanumeric IDs of at most 16 characters and at least 32 random bytes per key, encoded as unpadded base64url. Edit the protected installation environment with tracing disabled. Never paste the keyring into logs.
+
+1. Append the new key after the current key. Run `concord-selfhost up` and confirm both application services accept the new ring.
+2. Move the new key to the first position, keeping the old key second. Run `up` again. Confirm both services restarted and that fresh joins, heartbeats and leaves work.
+3. After the last old signer has stopped and all in-flight messages have passed the freshness window, remove the old entry. Run `up` and `health` again.
+
 ## Completion and recovery
 
 The installer only configures the selected source path and prints the pending status.

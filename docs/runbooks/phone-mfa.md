@@ -25,7 +25,7 @@ control-plane configuration.
 | PHONE_MFA_TERMS_URL | Absolute public HTTPS Terms URL. |
 | PHONE_MFA_PRIVACY_URL | Absolute public HTTPS Privacy URL. |
 | PHONE_MFA_MOBILE_POLICY_URL | Absolute public HTTPS Mobile Verification Policy URL (defaults to `https://concordvoice.com/mobile-terms`). |
-| PHONE_MFA_CONSENT_RETENTION_DAYS | Consent-receipt retention after termination. Defaults to 30 and accepts 1 through 3650. |
+| PHONE_MFA_CONSENT_RETENTION_DAYS | How long a consent record, including its phone number, is kept after the consent ends. Defaults to 30 and accepts 1 through 3650. |
 
 Text asks Twilio Verify for SMS. Twilio can upgrade delivery to RCS or fall back
 to SMS, so describe it as Text message and disclose that SMS can arrive.
@@ -38,6 +38,8 @@ Before anyone requests a code, the client must show the phone-number use,
 message-and-data-rates disclosure, Terms, Privacy, and Mobile Verification Policy links, and a way to
 withdraw consent. The operator owns the legal text and the current
 PHONE_MFA_CONSENT_VERSION. Record a new version before changing its meaning.
+Your privacy notice must say that each consent record keeps the phone number,
+IP address, client application and client version, and for how long.
 
 ## Enable
 
@@ -209,18 +211,46 @@ exist.
 ## What the service stores
 
 Concord Voice encrypts the enrolled E.164 number and uses a separate keyed
-digest to serialize live delivery work. It records the consent version, route
-and timestamp. Verification codes, full numbers, API secrets and raw provider
-responses are excluded from normal application logs and public responses.
+digest to serialize live delivery work. Verification codes, full numbers, API
+secrets and raw provider responses are excluded from normal application logs and
+public responses.
 
-Pending enrollment consent expires with its ceremony. Revocation and expiry
-clear abandoned consent material. Withdrawing or replacing a number stops
-future sends and removes the routable value. The server retains a
-pseudonymous consent or withdrawal receipt for
-PHONE_MFA_CONSENT_RETENTION_DAYS, then purges it. A hash-only destination fence
-can remain until the provider-safety window expires, so a late provider response
-cannot authorize a new account. It contains no routable number, account ID,
-consent record, or provider verification ID.
+Each consent writes one record per route before the first message:
+
+| Field | Source |
+|---|---|
+| Phone number | Encrypted with the phone key and bound to this record. It is not on a withdrawal |
+| Route, consent version, Terms and Privacy URLs, time | The server |
+| IP address | The connection, by `TRUSTED_PROXY_CIDRS`. With a wrong value every record holds the proxy's address, so first sign in from a known external address and check that the newest `refresh_tokens.ip_address` row for that account holds it. No server log holds client addresses |
+| Client application (`desktop`, `ios`, `android`, `web`) and version | The client's own claim. Empty when it is missing or malformed. The web client sends no version |
+
+Removing or replacing a number stops future sends and deletes the number from
+the sign-in factor. It also writes a withdrawal record for each route, with that
+request's own address, application and version, and the ID of the consent it
+ends. The consent record then has no account link, but it keeps the encrypted
+number for PHONE_MFA_CONSENT_RETENTION_DAYS as evidence. Then the server purges
+both. Account deletion has the same effect without a withdrawal record. An
+enrollment that is abandoned after a code was sent keeps its record for the same
+time. When the server confirms that the first message was not sent, it deletes
+the record, because the number can be a typing error. If the server stops or
+cannot confirm this, the record stays for the retention period. Each record
+keeps the retention period it was written with, so a new value applies to new
+records only.
+
+A consent recorded before migration 287 has none of the new fields, and they are
+not filled in later. A withdrawal of it still records its own request.
+
+There is no command that reads a consent record. Reading one needs database
+access and the MFA encryption key.
+
+A STOP reply does not create a withdrawal record. The provider handles it, and
+the server learns of it only if a later send is refused with `phone_opted_out`.
+The factor stays on, so an opt-out cannot lock the owner out. To withdraw
+consent, the owner removes the phone in Settings.
+
+A hash-only destination fence can remain until the provider-safety window
+expires, so a late provider response cannot authorize a new account. It contains
+no routable number, account ID, consent record, or provider verification ID.
 
 An enabled verified number takes priority over another account's enrollment.
 If a sign-in or recovery challenge expires while the verification is still
@@ -254,12 +284,19 @@ phone MFA, drain every replica, confirm there are no enabled factors or live
 destination fences, then wait at least 15 minutes after the last Redis window
 before changing the key.
 
-To rotate the MFA encryption key, roll the new active key and the old decrypt-only
-key to every serving replica and drain writers that still use the old active
-version. Run `mfa-rekey` to re-encrypt verified phone factors. A pending phone
+To rotate the MFA encryption key, roll the new active key and the old
+decrypt-only key to every serving replica and drain writers that still use the
+old active version. Run `mfa-rekey` from the same release as the server or
+later, because an older one does not know about consent records and can report
+success too early. It re-encrypts verified phone factors and the numbers in
+consent records, including records whose account is gone. A pending phone
 enrollment or replacement can still need the old key until it finishes or
 expires. Keep the decrypt-only key available and rerun `mfa-rekey` until it
-exits successfully with no factors or live enrollments requiring that key.
+exits successfully with no factors, consent records or live enrollments
+requiring that key. If you retire a key too early, the numbers it sealed cannot
+be read. `mfa-rekey` names each record it cannot decrypt and fails on every run
+until that record is purged. Restore the missing key instead of removing the
+record.
 
 ## Delivery, retries, and provider uncertainty
 
@@ -283,9 +320,10 @@ user starts a fresh ceremony or uses another eligible factor.
 A documented refusal is different: Twilio rejects the request and sends nothing.
 A refused first send frees the number at once. A refused retry keeps the earlier
 code and its reservation. The service counts the attempt and returns a `code`
-that the app can explain. It logs one warning
-with `failure_class=phone_provider_rejected`, the reason, the route and
-`provider_code`. The log never holds the number or the account.
+that the app can explain. The ordinary warning carries only the fixed
+`phone_provider_rejected` failure class. Authorized operators can check
+the [restricted refusal record](#restricted-dispatch-evidence) for the
+reason, route and provider code. A refusal cannot prove the sender stopped.
 
 | Response `code` | Meaning | Provider codes | What to check |
 |---|---|---|---|
@@ -318,6 +356,65 @@ factor through the ordinary MFA step-up route when the provider is disabled.
 After an operator disable, use the last status response's
 `withdrawal_available` value as the owner-facing availability signal; do not
 advertise a new phone enrollment or delivery route.
+
+## Restricted dispatch evidence
+
+Before enabling phone traffic, run the existing
+[security-event provisioning step](../../infrastructure/deploy/selfhost-security-event-logging.sh)
+on each sending host. Verify both files in
+`/var/log/concord-security/control-plane/` on every replica with synthetic
+fixtures. Never send to a real recipient for these checks.
+
+| File | Exact fields | Use |
+| --- | --- | --- |
+| `phone-dispatch.jsonl` | UTC `time`, `failure_class=phone_dispatch_permit_finish`, one-use `dispatch_id`, original permit `revision` | Confirm a specific local invocation ended and permit cleanup failed after retries. Delivery can still be unknown. |
+| `phone-refusal.jsonl` | UTC `time`, `failure_class=phone_provider_rejected`, closed `route` and `reason`, matching numeric `provider_code` | Diagnose a documented rejection. This invocation sent nothing. |
+
+The directory must be `2710 root:10001`. Check that each active file is a
+single-link regular file at `0620 root:10001` and archives are `0600 root:root`.
+Limit read access to authorized root operators. Verify group membership,
+ACLs, bind mounts and collector exclusions. Keep these files out of ordinary
+logs, forwarding, support exports and general backups. Check that existing
+alerts still receive the fixed failure classes.
+
+Each JSON line occupies 512 bytes, including spaces before the final newline.
+The writer checks the file size under an exclusive lock before each append.
+A short write fails even when the writer can remove its partial record.
+If the file ends between record boundaries, every writer refuses further
+appends, including after a restart. Keep dispatch closed and rotate the
+damaged file under the same access and expiry rules. Verify the replacement
+before resuming. Never pad a fragment or count it as terminal evidence.
+A size check alone cannot prove that a record is valid.
+
+The minute timer checks for daily rotation even when idle or at a 19 MiB
+size threshold. Check for five archives at most and `maxage 6`. The writer
+reopens on each event and refuses an append above 20 MiB. If validation,
+locking or persistence fails, `phone_dispatch_evidence_unavailable` is the
+only additional warning. No fallback record is written. Keep dispatch closed
+during recovery, repair the destination and verify it before resuming.
+
+**Operators enforce expiry.** Logrotate works on files. It cannot enforce a
+deadline for individual records or catch up all missed rotations automatically.
+Before rollout, assign an operator and verify a cleanup schedule for each
+host and copy. Apply this procedure at least daily, before the earliest
+deadline, and before using evidence after downtime, restart or restore.
+
+1. Inspect each record's original UTC `time` in the active files, archives
+   and any retained copies. Reject missing, malformed or future times.
+   File modification time, restore time and retry time cannot establish age.
+2. Use the earlier of seven days from that event and any stricter limit.
+   Schedule disposal before the oldest record reaches its deadline.
+   For mixed ages, retire the whole affected file early if individual
+   records cannot be removed safely. Never re-date surviving records.
+3. If cleanup failed, keep dispatch closed, isolate the affected files
+   and reconcile outstanding permits independently. Remove invalid and
+   overdue records from every copy before returning the files to use.
+   Recheck writer permissions, rotation and the oldest remaining event.
+   Record only the verification time, result and aggregate counts.
+
+Keep the gate closed and isolate older replicas and their logs before any
+rollback that could restore identifying stdout. A disabled phone feature
+requires no new application startup setting.
 
 ## Disable and rollback
 
@@ -369,23 +466,32 @@ Closure commits before waiting for previously admitted senders. Require a
 successful command with `admission_open=false` and `pending=0` at the closed
 revision. A timeout leaves confirmation pending. Check status again.
 
-A sender's permit is normally removed within ten seconds of its admission.
-The server retries a failed removal briefly, then logs
-`failure_class=phone_dispatch_permit_finish` with the dispatch ID and revision
-and leaves the permit in place, which keeps the gate fail-closed. To recover a
-stuck permit:
+A sender's permit is normally removed within ten seconds of admission.
+After the final failed cleanup attempt the server reports
+`phone_dispatch_permit_finish` without identifiers on ordinary output.
+Treat the permit as outstanding until the database confirms removal.
+To recover safely, follow these steps.
 
-1. Keep dispatch closed. Confirm from that log line, or from the provider's
-   records for the dispatch ID, that the sender is gone: its replica stopped or
-   its request finished.
-2. Run `control-plane phone-mfa resolve --revision <closed-revision>`. It only
-   removes permits older than one minute, and only while the gate is closed at
-   that revision, so a sender still inside its ten-second window is never
-   removed. Keep its output: each `permit resolved dispatch_id=… revision=…
-   created_at=…` line is the record of a permit removed by hand. If it ends
-   with `permits still outstanding: N`, those permits are younger than one
-   minute: wait and run it again.
-3. Run `status` and require `pending=0` before `reopen`.
+1. Keep dispatch closed. Check the current closed revision and pending
+   count. With authorized read-only database access, inspect only
+   `SELECT dispatch_id, revision FROM phone_mfa_dispatch_permits` in the
+   deployment's schema. Keep the result in the restricted operator session.
+2. Account for **every** outstanding sender across all replicas. Match each
+   UUID and **original permit revision** to a complete, unexpired terminal
+   record. The local UUID never reaches the provider and cannot be looked up
+   as a Verify SID. If proof is missing, expired, incomplete or ambiguous,
+   require independent evidence that the specific sender has stopped, such
+   as verified termination of all replicas that could own it. Provider
+   delivery status alone is insufficient. If uncertain, stop here. Never
+   replay a send.
+3. Recheck closure and pending permits. Run
+   `control-plane phone-mfa resolve --revision <closed-revision>` only
+   after the preceding checks. Supply the current **closed gate revision**.
+   The resolver checks closure and age and removes all permits older than
+   one minute. It does not check the evidence. Protect its per-permit output
+   under the same access and original-event deadline. If permits remain,
+   repeat the checks before resolving again.
+4. Require `pending=0` from `status` before reopening.
 
 Never resolve a permit on age alone while its replica may still be running.
 A provider timeout may leave delivery unknown after the sender has finished.
@@ -434,6 +540,25 @@ to discard live factors, pending phone or recovery-proof authority, retained
 consent receipts, or an unexpired destination-fence quarantine; drain those
 states before retrying it. Keep the additive schema while compatible readers
 are still serving.
+
+Apply migration 287 before the binary that writes consent evidence.
+
+The steps below need `cmd/migrate` from a source checkout and a `DATABASE_URL`
+that reaches the database (`./migrate -command=down -steps=1`,
+`./migrate -command=force -force-version=N`). A standard self-host install has
+neither. There, recover the previous release from its pre-update captures, as in
+[Backup and restore](selfhost-backup-restore.md).
+
+- **To roll back before the first consent:** stop the control plane, run the 287
+  down from this release's source, then start the older image. An older image
+  cannot start while 287 is recorded.
+- **After the first consent:** recover by rolling forward. The down refuses while
+  any record holds a number, address, application, version or grant link.
+- **A failed up** (usually the 3-second lock timeout, `55P03`) rolls back whole and
+  leaves 287 dirty. If `phone_mfa_consent_events.phone_ciphertext` does not exist,
+  fix the cause, force **286**, and migrate again.
+- **A refused or timed-out down** leaves 286 dirty with the schema still at 287. If
+  the column exists, force **287**.
 
 ## Policy-aware rollout
 

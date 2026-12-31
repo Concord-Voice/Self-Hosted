@@ -16,7 +16,6 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/users"
 	concordws "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/websocket"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
-	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/nats/natstest"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -178,8 +177,8 @@ func TestServerVoiceMoveFencesTheRemovedChannelTerminalDelivery(t *testing.T) {
 }
 
 func TestServerVoiceCrossServerMoveFencesTheRemovedChannelTerminalDelivery(t *testing.T) {
-	publisher := natstest.Connect(t, natsTestURL())
-	observer := natstest.Connect(t, natsTestURL())
+	publisher := connectControlPlaneNATS(t)
+	observer := connectMediaPlaneNATS(t)
 	disconnects := make(chan map[string]interface{}, 1)
 	subscription, err := observer.Subscribe(natsSubjectEnforceDisconnectForTest, func(data []byte) {
 		var payload map[string]interface{}
@@ -204,10 +203,11 @@ func TestServerVoiceCrossServerMoveFencesTheRemovedChannelTerminalDelivery(t *te
 	hub, baseURL := newVoiceReplicaHub(t, ts)
 	sub := newTestSubscriberWithHubAndNATS(ts, hub, publisher)
 	joinedAt := time.Now().Add(-time.Minute).UTC().Truncate(time.Microsecond)
-	sub.HandleJoined(mustJSON(t, map[string]interface{}{
+	oldJoin := map[string]interface{}{
 		"channelId": oldChannelID, "userId": participant.ID, "username": participant.Username,
 		"timestamp": joinedAt.Format(time.RFC3339Nano),
-	}))
+	}
+	handleAdmittedServerJoin(t, ts, sub, oldJoin)
 	require.True(t, voiceParticipantExists(t, ts.DB, oldChannelID, participant.ID))
 	admissionID := uuid.New()
 	const socketID = "cross-server-move-a1-socket"

@@ -9,6 +9,7 @@
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/../../.." && pwd)"
+source "$HERE/nats-fixture.sh"
 WORK="$(mktemp -d)"; trap 'rm -rf "$WORK"' EXIT
 PASS=0; FAIL=0
 ok()  { echo "PASS: $1"; PASS=$((PASS+1)); }
@@ -38,6 +39,7 @@ envline() { printf '%s=%s\n' "$1" "$2"; }
   envline TRUSTED_PROXY_CIDRS 10.0.0.0/8
   envline WS_EVENT_BUDGET_ENABLED true
   envline WS_EVENT_BUDGET_SCALE_PERCENT 100
+  printf '%s\n' "${nats_render_env[@]}"
   for k in "REDIS_PASS""WORD" "JWT_SEC""RET" "TURN_SEC""RET" \
            "MINIO_ROOT_USER" "MINIO_ROOT_PASS""WORD" "FEEDBACK_PAT" "MFA_ENCRYPTION_KEY"; do
     envline "$k" ph
@@ -98,7 +100,11 @@ if mode == "selfhost":
     need(cp_url.password == app_value, "control-plane URL does not carry POSTGRES_APP_PASSWORD")
     need(cp_url.hostname == "postgres" and cp_url.path == "/concord", "control-plane URL target changed")
     need("MIGRATIONS_MODE" not in cp_env, "control-plane sets MIGRATIONS_MODE")
-    need(not cp.get("secrets"), "control-plane mounts a secret")
+    need(sorted((entry["source"], entry["target"]) for entry in cp.get("secrets", [])) == [
+        ("nats_ca", "/run/concord/nats/ca.crt"),
+        ("nats_control_plane_cert", "/run/concord/nats/cert.pem"),
+        ("nats_control_plane_key", "/run/concord/nats/key.pem"),
+    ], "control-plane must mount only its NATS trust root and client identity")
 
     pg = services.get("postgres", {})
     pg_env = pg.get("environment") or {}
@@ -177,6 +183,26 @@ if render "$WORK/base.json" docker-compose.yml; then
 else
   bad "the base render failed: $(head -c 400 "$WORK/err")"
 fi
+
+# The control plane refuses a self-host policy on its default SaaS instance type
+# and exits, so the base file and .env.example must not choose one (#935).
+policies() { # RENDER
+  python3 -I -c 'import json, sys
+env = json.load(open(sys.argv[1]))["services"]["control-plane"]["environment"]
+print(env["INSTANCE_TYPE"], env["EMAIL_POLICY"], env["AGE_POLICY"], sep="|")' "$1"
+}
+[[ "$(policies "$WORK/base.json")" == "saas||" ]] \
+  && ok "the base file leaves the account policies to the control plane" \
+  || bad "the base file sets an account policy: $(policies "$WORK/base.json")"
+[[ "$(policies "$WORK/selfhost.json")" == "self-hosted|optional|disabled" ]] \
+  && ok "the self-host overlay keeps its account policies" \
+  || bad "the self-host account policies changed: $(policies "$WORK/selfhost.json")"
+grep -qE '^(EMAIL|AGE)_POLICY=' "$ROOT/.env.example"
+case $? in
+  0) bad ".env.example sets an account policy" ;;
+  1) ok ".env.example leaves the account policies unset" ;;
+  *) bad ".env.example could not be read" ;;
+esac
 
 # Mutants: each breaks one rule and the checker must refuse it.
 if command -v jq >/dev/null 2>&1; then

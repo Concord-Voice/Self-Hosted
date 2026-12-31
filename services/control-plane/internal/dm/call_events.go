@@ -25,6 +25,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/reservationquota"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/websocket"
 	"github.com/google/uuid"
+	"github.com/lib/pq"
 )
 
 // CallEventStatus classifies a DM voice call. The terminal values are persisted
@@ -81,6 +82,9 @@ type CallEventRow struct {
 	MessageID uuid.UUID        `json:"message_id"`
 	CreatedAt time.Time        `json:"created_at"`
 	Payload   CallEventPayload `json:"call_event_payload"`
+	// ExpiresAt is the stored row's expiry, nil for a live state. The frame carries
+	// it; the snapshot holds live states only.
+	ExpiresAt *time.Time `json:"-"`
 	// Respawned lists the participants whose hidden conversation this row
 	// revealed. The caller publishes them.
 	Respawned []uuid.UUID `json:"-"`
@@ -88,6 +92,11 @@ type CallEventRow struct {
 
 // Message builds the dm_call_event frame for a conversation's participants.
 func (r *CallEventRow) Message(convID uuid.UUID) websocket.OutgoingMessage {
+	expiresAt := r.ExpiresAt
+	if expiresAt != nil {
+		utc := expiresAt.UTC()
+		expiresAt = &utc
+	}
 	return websocket.OutgoingMessage{
 		Type: dmCallEventType,
 		Data: map[string]any{
@@ -95,6 +104,7 @@ func (r *CallEventRow) Message(convID uuid.UUID) websocket.OutgoingMessage {
 			"message_id":         r.MessageID.String(),
 			"created_at":         r.CreatedAt.UTC(),
 			"call_event_payload": r.Payload,
+			"expires_at":         expiresAt,
 		},
 	}
 }
@@ -131,6 +141,14 @@ type CompletedCallSummary struct {
 	ParticipantUserIDs []uuid.UUID
 	StartedAt          time.Time
 	EndedAt            time.Time
+	proof              callParticipation
+}
+
+// Only the lease verifier creates this proof. The message ID of a terminal
+// summary is its call ID. Never carry participation across calls or rooms.
+type callParticipation struct {
+	conversationID, callID uuid.UUID
+	users                  map[uuid.UUID]bool
 }
 
 // Call-event history is best effort after the voice transition. Keep a
@@ -179,8 +197,8 @@ func (h *Handler) insertCallEvent(ctx context.Context, convID uuid.UUID, payload
 			       CASE WHEN $6::integer IS NULL THEN NULL ELSE timestamps.created_at + make_interval(secs => $6) END
 			FROM timestamps
 			ON CONFLICT (id) DO NOTHING
-			RETURNING created_at
-		`, row.MessageID, convID, payload.CallerUserID, dmMessagesCallEventType, payloadJSON, windowSeconds).Scan(&row.CreatedAt)
+			RETURNING created_at, expires_at
+		`, row.MessageID, convID, payload.CallerUserID, dmMessagesCallEventType, payloadJSON, windowSeconds).Scan(&row.CreatedAt, &row.ExpiresAt)
 		if errors.Is(err, sql.ErrNoRows) {
 			row = nil
 			return nil
@@ -327,12 +345,62 @@ func loadLiveDMCallParticipants(
 	return participants, startedAt, nil
 }
 
+// ErrCallParticipantMismatch reports a completed-call summary whose caller or
+// listed participants lack both current membership and exact-call proof.
+// Nothing is written.
+var ErrCallParticipantMismatch = errors.New("dm: completed call names a non-participant")
+
+// CheckCompletedCallParticipants checks a terminal roster without waiting for
+// heartbeat row locks. The history write repeats the check under its own locks.
+func CheckCompletedCallParticipants(ctx context.Context, db *sql.DB, convID uuid.UUID, summary CompletedCallSummary) error {
+	return requireCallParticipants(ctx, db, convID, summary.CallID, summary.CallerUserID, summary.ParticipantUserIDs, &summary)
+}
+
+func requireCallParticipants(
+	ctx context.Context,
+	q dmRowQuerier,
+	convID, callID, callerID uuid.UUID,
+	participants []uuid.UUID,
+	summary *CompletedCallSummary,
+) error {
+	named := make(map[uuid.UUID]struct{}, len(participants)+1)
+	named[callerID] = struct{}{}
+	for _, participantID := range participants {
+		named[participantID] = struct{}{}
+	}
+	// A departed member must have committed presence in this exact call.
+	// Everyone else, including the caller, still needs a membership row.
+	if summary != nil && summary.proof.conversationID == convID && summary.proof.callID == callID {
+		for id := range summary.proof.users {
+			delete(named, id)
+		}
+	}
+	if len(named) == 0 {
+		return nil
+	}
+	ids := make([]string, 0, len(named))
+	for participantID := range named {
+		ids = append(ids, participantID.String())
+	}
+	var matched int
+	if err := q.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM dm_participants
+		WHERE conversation_id = $1 AND user_id = ANY($2::uuid[])
+	`, convID, pq.Array(ids)).Scan(&matched); err != nil {
+		return fmt.Errorf("check completed call participants: %w", err)
+	}
+	if matched != len(named) {
+		return ErrCallParticipantMismatch
+	}
+	return nil
+}
+
 func insertCompletedCallEvent(
 	ctx context.Context,
 	db *sql.DB,
 	convID, messageID uuid.UUID,
 	payload CallEventPayload,
-	replaceExisting bool,
+	terminal *CompletedCallSummary,
 ) (*CallEventRow, error) {
 	payloadJSON, err := json.Marshal(payload)
 	if err != nil {
@@ -345,6 +413,9 @@ func insertCompletedCallEvent(
 		if err != nil {
 			return err
 		}
+		if err := requireCallParticipants(ctx, tx, convID, messageID, payload.CallerUserID, payload.ParticipantUserIDs, terminal); err != nil {
+			return err
+		}
 		// Call-event metadata has no ciphertext epoch; 1 is only its schema placeholder.
 		query := `
 			WITH timestamps AS (SELECT $6::timestamptz AS created_at)
@@ -354,9 +425,9 @@ func insertCompletedCallEvent(
 			       CASE WHEN $7::integer IS NULL THEN NULL ELSE timestamps.created_at + make_interval(secs => $7) END
 			FROM timestamps
 			ON CONFLICT (id) DO NOTHING
-			RETURNING created_at
+			RETURNING created_at, expires_at
 		`
-		if replaceExisting {
+		if terminal != nil {
 			// An exact heartbeat fallback can arrive before the media plane's richer
 			// room-empty snapshot. The authoritative snapshot upgrades that same call
 			// row; a later fallback uses DO NOTHING and cannot downgrade it.
@@ -372,13 +443,15 @@ func insertCompletedCallEvent(
 				  call_event_payload = EXCLUDED.call_event_payload
 				WHERE dm_messages.conversation_id = EXCLUDED.conversation_id
 				  AND dm_messages.type = 'call_event'
-				RETURNING created_at
+				  AND (dm_messages.user_id, dm_messages.call_event_payload)
+				      IS DISTINCT FROM (EXCLUDED.user_id, EXCLUDED.call_event_payload)
+				RETURNING created_at, expires_at
 			`
 		}
 		err = tx.QueryRowContext(
 			ctx, query, messageID, convID, payload.CallerUserID,
 			dmMessagesCallEventType, payloadJSON, payload.EndedAt, windowSeconds,
-		).Scan(&row.CreatedAt)
+		).Scan(&row.CreatedAt, &row.ExpiresAt)
 		if errors.Is(err, sql.ErrNoRows) {
 			row = nil
 			return nil
@@ -432,7 +505,7 @@ func InsertCompletedCallEvent(
 		Status:             status,
 		DurationSeconds:    durationSeconds,
 	}
-	return insertCompletedCallEvent(ctx, db, convID, summary.CallID, payload, true)
+	return insertCompletedCallEvent(ctx, db, convID, summary.CallID, payload, &summary)
 }
 
 // InsertCompletedCallEventForDMHeartbeat persists an exact, idempotent
@@ -474,7 +547,7 @@ func InsertCompletedCallEventForDMHeartbeat(
 		Status:             status,
 		DurationSeconds:    int(endedAt.Sub(startedAt).Seconds()),
 	}
-	return insertCompletedCallEvent(ctx, db, convID, callID, payload, false)
+	return insertCompletedCallEvent(ctx, db, convID, callID, payload, nil)
 }
 
 // InsertCompletedCallEventForDMRoom is a best-effort fallback for a legacy media
@@ -524,7 +597,7 @@ func InsertCompletedCallEventForDMRoom(ctx context.Context, db *sql.DB, convID u
 	if messageID == uuid.Nil {
 		messageID = uuid.New()
 	}
-	return insertCompletedCallEvent(ctx, db, convID, messageID, payload, false)
+	return insertCompletedCallEvent(ctx, db, convID, messageID, payload, nil)
 }
 
 // callEventCanceled constructs a CallEventPayload for the caller-canceled

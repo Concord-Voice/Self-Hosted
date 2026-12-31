@@ -15,7 +15,7 @@ import { ServerActions } from "./ServerActions";
 import { server } from "./test/server";
 
 const base = "http://localhost/admin/api/v1/server";
-const id = "0123456789abcdef0123456789abcdef";
+const id = "0123456789abcdef0123456789abcdef"; // pragma: allowlist secret
 const archive = "concord-backup-20261105T010203Z.tar.gz";
 const started = "2026-11-07T06:00:00Z";
 

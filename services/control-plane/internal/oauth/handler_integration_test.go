@@ -493,8 +493,8 @@ func TestCompleteRegistrationKeyMaterialLimitPreservesToken(t *testing.T) {
 				"wrapped_private_key": base64.StdEncoding.EncodeToString([]byte("wrapped")),
 				"key_derivation_salt": base64.StdEncoding.EncodeToString([]byte("salt")),
 				"public_key":          testhelpers.E2EETestPublicKey,
-		"terms_accepted":      true,
-		"privacy_accepted":    true,
+				"terms_accepted":      true,
+				"privacy_accepted":    true,
 			}
 			body[test.field] = test.value
 			encoded, err := json.Marshal(body)

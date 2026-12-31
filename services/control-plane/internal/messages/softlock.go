@@ -72,11 +72,6 @@ const (
 	failureClassDeleteLockConflict  = "delete_lock_conflict"
 )
 
-// softLockStepUpCopy is the own rule's password-path copy on every soft-locked
-// route, shared with the password mint (stepup.OwnRuleCopy). It names no
-// setting and no server state (H3). The three purposes share one copy.
-var softLockStepUpCopy = stepup.OwnRuleCopy(stepup.PurposeMessageDelete)
-
 // softLockGate is one request's soft-lock state: who is acting, where, which
 // rules apply to them, and the factor the request carried.
 type softLockGate struct {
@@ -364,7 +359,7 @@ func (h *Handler) verifyOwnRuleTx(ctx context.Context, tx *sql.Tx, g softLockGat
 	if g.grace.Covers(g.purpose, stepup.GraceOwnRule, subj) {
 		return softLockResult{outcome: mfaenforce.GraceCovered}, nil
 	}
-	route := stepup.OwnRuleRoute{Purpose: g.purpose, Copy: softLockStepUpCopy}
+	route := stepup.OwnRuleRoute{Purpose: g.purpose, Copy: stepup.OwnRuleCopy(g.purpose)}
 	if e := stepup.VerifyOwnRuleTx(ctx, tx, h.mfaVerifier, g.userID, route, g.input, subj); e != nil {
 		return softLockResult{}, e
 	}

@@ -66,15 +66,18 @@ func TestSSOCookieRouteInventory(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Equal(t, map[string]int{
-		"auth/handlers.go:issueSessionTokens":       1, // register/confirm
-		"auth/handlers.go:completeLogin":            1, // login and mfa/verify
-		"auth/handlers.go:rotateAndRespond":         1, // refresh exemption
-		"auth/handlers.go:handleGracePeriodRefresh": 1, // refresh exemption
-		"auth/handlers.go:Logout":                   1, // logout exemption, clear only
-		"auth/sso_link.go:completeSSOLink":          1, // mfa/verify link completion
-		"oauth/handler.go:respondExistingSSO":       2, // provider/session
-		"oauth/handler.go:CompleteRegistration":     1, // provider/complete-registration
-		"oauth/handler.go:CompleteLink":             1, // provider/complete-link
+		"auth/handlers.go:ConfirmRegistration":                     1, // register/confirm (self-hosted single-tx invite consume)
+		"auth/handlers.go:issueSessionTokens":                      1, // register/confirm
+		"auth/register_policy.go:registerDirectNoEmail":            1, // register direct no-email (EMAIL_POLICY=optional|disabled)
+		"auth/handlers.go:completeLogin":                           1, // login and mfa/verify
+		"auth/handlers.go:rotateAndRespond":                        1, // refresh exemption
+		"auth/handlers.go:handleGracePeriodRefresh":                1, // refresh exemption
+		"auth/handlers.go:Logout":                                  1, // logout exemption, clear only
+		"auth/sso_link.go:completeSSOLink":                         1, // mfa/verify link completion
+		"oauth/handler.go:respondExistingSSO":                      2, // provider/session
+		"oauth/service_invite_sso.go:respondExistingSSOWithInvite": 1, // provider/session (self-hosted create-intent fallback)
+		"oauth/handler.go:CompleteRegistration":                    1, // provider/complete-registration
+		"oauth/handler.go:CompleteLink":                            1, // provider/complete-link
 	}, writers)
 }
 

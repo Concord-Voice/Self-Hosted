@@ -14,7 +14,7 @@ vi.mock('nats', async (original) => ({
   connect: vi.fn(async () => transport),
   JSONCodec: () => ({ encode: transport.encode, decode: transport.decode }),
 }));
-vi.mock('../src/config/index.js', () => ({ config: { natsUrl: 'nats://test.invalid:4222' } }));
+vi.mock('../src/config/index.js', () => ({ config: { natsUrl: 'tls://test.invalid:4222', natsNkeySeed: 'SUFAKESEED', natsTlsCaFile: '/test/ca', natsTlsCertFile: '/test/cert', natsTlsKeyFile: '/test/key', busMacKeyring: 'a:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' } }));
 import { NatsService } from '../src/lib/nats.js';
 import { createVoiceEnforcementSessionEjectionHandler } from '../src/lib/forceDisconnect.js';
 import * as protocol from '../src/lib/voiceAuthProtocol.js';

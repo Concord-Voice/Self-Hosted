@@ -901,7 +901,7 @@ func TestRenewObservedLease_SkewBeyondTheBoundIsNotRenewed(t *testing.T) {
 func TestRenewObservedLease_ReplayedHeartbeatDoesNotExtendANormalLease(t *testing.T) {
 	ts := testhelpers.SetupTestServer(t)
 	sub := newTestSubscriber(ts)
-	ctx := context.Background()
+	ctx := voice.WithLifecycleOriginForTest(context.Background(), voice.TestMediaBootID, time.Now())
 
 	owner := ts.CreateTestUser(t, "lease-replay-owner")
 	server := ts.CreateTestServer(t, owner.ID, "lease-replay-server")
@@ -928,13 +928,13 @@ func TestRenewObservedLease_ReplayedHeartbeatDoesNotExtendANormalLease(t *testin
 		case "ahead":
 			_, err = ts.DB.Exec(
 				`UPDATE voice_participants
-				 SET lifecycle_event_at = clock_timestamp() + interval '30 seconds'
-				 WHERE channel_id = $1 AND user_id = $2`, channel, userID)
+				 SET media_boot_id = $3, lifecycle_event_at = clock_timestamp() + interval '30 seconds'
+				 WHERE channel_id = $1 AND user_id = $2`, channel, userID, voice.TestMediaBootID)
 		default:
 			_, err = ts.DB.Exec(
 				`UPDATE voice_participants
-				 SET lifecycle_event_at = clock_timestamp() - interval '10 minutes'
-				 WHERE channel_id = $1 AND user_id = $2`, channel, userID)
+				 SET media_boot_id = $3, lifecycle_event_at = clock_timestamp() - interval '10 minutes'
+				 WHERE channel_id = $1 AND user_id = $2`, channel, userID, voice.TestMediaBootID)
 		}
 		require.NoError(t, err)
 		ageObservedLease(t, ts.DB, channel, userID)
@@ -998,15 +998,16 @@ func TestRenewObservedLease_FailureDegradesInsteadOfAbortingTheHeartbeat(t *test
 	// at the end is genuinely eligible -- otherwise this test would pass for the
 	// wrong reason, the ceiling rather than the cancelled context.
 	_, err := ts.DB.Exec(
-		`UPDATE voice_participants SET lifecycle_event_at = clock_timestamp() + interval '30 seconds'
-		 WHERE channel_id = $1 AND user_id = $2`, channel, member.ID)
+		`UPDATE voice_participants SET media_boot_id = $3, lifecycle_event_at = clock_timestamp() + interval '30 seconds'
+		 WHERE channel_id = $1 AND user_id = $2`, channel, member.ID, voice.TestMediaBootID)
 	require.NoError(t, err)
 	_, err = ts.DB.Exec(
 		`UPDATE voice_participants SET lifecycle_observed_at = $1
 		 WHERE channel_id = $2 AND user_id = $3`, pinned, channel, member.ID)
 	require.NoError(t, err)
 
-	cancelled, cancel := context.WithCancel(context.Background())
+	ctx := voice.WithLifecycleOriginForTest(context.Background(), voice.TestMediaBootID, time.Now())
+	cancelled, cancel := context.WithCancel(ctx)
 	cancel()
 	sub.RenewObservedLeaseForFutureStampedRowsForTest(cancelled, channelID, []uuid.UUID{memberID})
 
@@ -1028,7 +1029,7 @@ func TestRenewObservedLease_FailureDegradesInsteadOfAbortingTheHeartbeat(t *test
 		"a cancelled context is the convergent class: the next heartbeat repairs it")
 
 	// The contract: a healthy renewal afterwards still works.
-	sub.RenewObservedLeaseForFutureStampedRowsForTest(context.Background(), channelID, []uuid.UUID{memberID})
+	sub.RenewObservedLeaseForFutureStampedRowsForTest(ctx, channelID, []uuid.UUID{memberID})
 	require.NoError(t, ts.DB.QueryRow(
 		`SELECT lifecycle_observed_at FROM voice_participants WHERE channel_id = $1 AND user_id = $2`,
 		channel, member.ID).Scan(&observed))

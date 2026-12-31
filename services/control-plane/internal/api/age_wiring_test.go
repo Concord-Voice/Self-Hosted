@@ -23,6 +23,6 @@ func (fakeAgeHub) DisconnectFamilyContext(context.Context, uuid.UUID, uuid.UUID)
 // buildAgeHandler delegates to age.NewHandler, which stores its deps without
 // dialing, so nil db/rdb are acceptable for this construction-only check.
 func TestBuildAgeHandler(t *testing.T) {
-	h := buildAgeHandler(nil, nil, fakeAgeHub{}, logger.New("test"))
+	h := buildAgeHandler(nil, nil, fakeAgeHub{}, "", logger.New("test"))
 	require.NotNil(t, h)
 }

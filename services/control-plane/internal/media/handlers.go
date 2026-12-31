@@ -126,6 +126,7 @@ var dmAttachmentDownloadAccessQuery = `
 				FROM dm_message_attachments dma
 				INNER JOIN dm_messages dm ON dm.id = dma.message_id
 				WHERE dma.file_id = $1 AND dm.conversation_id = $3
+				  AND erasure_history_can_read('dm', dm.id, $2)
 				` + dmvisibility.HiddenRangeFilterForViewerExpr("dm", "$2") + `
 			) OR (
 				$2 = $4
@@ -580,6 +581,7 @@ func (h *Handler) DownloadAttachment(c *gin.Context) {
 
 	// Fetch file metadata and verify access
 	var storageKey, mimeType, uploaderID string
+	var uploaderDeparted bool
 	var e2eeFormat *string
 	var fileSize int64
 	var channelID, conversationID *string
@@ -591,11 +593,19 @@ func (h *Handler) DownloadAttachment(c *gin.Context) {
 	// closed — it is the value every pre-cutover object carries forever.
 	var storageBackend *string
 
-	query := `SELECT storage_key, mime_type, file_size, channel_id, conversation_id, key_version, storage_backend, uploader_id, e2ee_format
+	query := `SELECT storage_key, mime_type, file_size, channel_id, conversation_id, key_version, storage_backend, COALESCE(uploader_id::text,''), e2ee_format,
+	                 erasure_history_departed('file', media_files.id)
 	          FROM media_files
-	          WHERE id = $1 AND deleted_at IS NULL AND media_tier = 2`
-	err := h.db.QueryRow(query, fileID).
-		Scan(&storageKey, &mimeType, &fileSize, &channelID, &conversationID, &keyVersion, &storageBackend, &uploaderID, &e2eeFormat)
+	          WHERE id = $1 AND deleted_at IS NULL AND media_tier = 2
+	            AND erasure_history_can_read('file', media_files.id, $2::uuid)
+	            AND (conversation_id IS NOT NULL OR NOT erasure_history_departed('file', media_files.id)
+	              OR EXISTS (
+	                SELECT FROM message_attachments a JOIN messages m ON m.id=a.message_id
+	                WHERE a.file_id=media_files.id AND m.channel_id=media_files.channel_id
+	                  AND (m.expires_at IS NULL OR m.expires_at>statement_timestamp())
+	                  AND erasure_history_can_read('channel',m.id,$2::uuid)))`
+	err := h.db.QueryRowContext(c.Request.Context(), query, fileID, userID).
+		Scan(&storageKey, &mimeType, &fileSize, &channelID, &conversationID, &keyVersion, &storageBackend, &uploaderID, &e2eeFormat, &uploaderDeparted)
 	if err == sql.ErrNoRows {
 		writeAttachmentNotFound(c)
 		return
@@ -655,7 +665,13 @@ func (h *Handler) DownloadAttachment(c *gin.Context) {
 	// check. The DB's tier-2 XOR constraint supplies exactly one scope, but the
 	// reader must authenticate agreement with its enclosing message before using
 	// any of these values as AAD.
-	c.Header(middleware.FileUploaderIDHeader, uploaderID)
+	if !uploaderDeparted || e2eeFormat != nil {
+		c.Header(middleware.FileUploaderIDHeader, uploaderID)
+	}
+	if uploaderDeparted {
+		// Legacy rows require no verification identity after departure.
+		c.Header(middleware.FileUploaderDisplayHeader, "Deleted account")
+	}
 	if channelID != nil {
 		c.Header(middleware.FileScopeHeader, "channel")
 		c.Header(middleware.FileScopeIDHeader, *channelID)

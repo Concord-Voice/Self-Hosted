@@ -45,7 +45,7 @@ func (h *Handler) PhoneChallengeSend(c *gin.Context) {
 	}
 	used, err := h.redis.Exists(c.Request.Context(), fmt.Sprintf(redisKeyMFAChallengeUsed, claims.ID)).Result()
 	if err != nil {
-		h.verifyDependencyFailed(c, claims.UserID, fmt.Errorf("check phone MFA challenge use: %w", err))
+		h.verifyDependencyFailed(c, fmt.Errorf("check phone MFA challenge use: %w", err))
 		return
 	}
 	if used != 0 {
@@ -122,7 +122,7 @@ func (h *Handler) verifyPhoneChallenge(ctx context.Context, c *gin.Context, req 
 		return
 	}
 	if h.phone == nil || (state.purpose != PurposeLogin && state.purpose != PurposeRecoveryChallenge) {
-		h.refuseWrongCode(ctx, c, req.Method, claims.UserID, state.lockoutKey, state.attempt)
+		h.refuseWrongCode(ctx, c, req.Method, state.lockoutKey, state.attempt)
 		return
 	}
 	if state.purpose == PurposeLogin && !h.allowDelivery(c, claims, claims.EmailPhoneHardened, true) {
@@ -138,12 +138,12 @@ func (h *Handler) verifyPhoneChallenge(ctx context.Context, c *gin.Context, req 
 	if err != nil {
 		switch {
 		case errors.Is(err, ErrPhoneMFAUnavailable), errors.Is(err, ErrPhoneMFAUncertain):
-			h.verifyDependencyFailed(c, claims.UserID, err)
+			h.verifyDependencyFailed(c, err)
 		case errors.Is(err, ErrPhoneMFACooldown):
 			setPhoneRetryAfter(c, err)
 			c.JSON(http.StatusTooManyRequests, gin.H{"error": errMsgTooManyAttempts})
 		default:
-			h.refuseWrongCode(ctx, c, req.Method, claims.UserID, state.lockoutKey, state.attempt)
+			h.refuseWrongCode(ctx, c, req.Method, state.lockoutKey, state.attempt)
 		}
 		return
 	}
@@ -157,7 +157,7 @@ func (h *Handler) verifyPhoneChallenge(ctx context.Context, c *gin.Context, req 
 func (h *Handler) completeVerifiedPhoneLogin(ctx context.Context, c *gin.Context, claims *ChallengeClaims, proof PhoneProof, rememberMe bool) {
 	claimed, err := h.redis.SetNX(ctx, fmt.Sprintf(redisKeyMFAChallengeUsed, claims.ID), "1", challengeTTL).Result()
 	if err != nil {
-		h.verifyDependencyFailed(c, claims.UserID, err)
+		h.verifyDependencyFailed(c, err)
 		return
 	}
 	if !claimed {
@@ -211,21 +211,21 @@ func (h *Handler) completeVerifiedPhoneLogin(ctx context.Context, c *gin.Context
 func (h *Handler) completeVerifiedRecoveryPhone(ctx context.Context, c *gin.Context, claims *ChallengeClaims, proof PhoneProof, includeRemaining bool) {
 	tx, err := h.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
-		h.verifyDependencyFailed(c, claims.UserID, fmt.Errorf("begin phone recovery proof: %w", err))
+		h.verifyDependencyFailed(c, fmt.Errorf("begin phone recovery proof: %w", err))
 		return
 	}
 	defer func() { _ = tx.Rollback() }()
 	if err := h.phone.RecordRecoveryPhoneProofTx(ctx, tx, proof); err != nil {
-		h.verifyDependencyFailed(c, claims.UserID, err)
+		h.verifyDependencyFailed(c, err)
 		return
 	}
 	ready, outstanding, err := h.phone.recoveryProofProgressTx(ctx, tx, claims.UserID, claims.ID, claims.CredentialEpoch)
 	if err != nil {
-		h.verifyDependencyFailed(c, claims.UserID, err)
+		h.verifyDependencyFailed(c, err)
 		return
 	}
 	if err := tx.Commit(); err != nil {
-		h.verifyDependencyFailed(c, claims.UserID, fmt.Errorf("commit phone recovery proof: %w", err))
+		h.verifyDependencyFailed(c, fmt.Errorf("commit phone recovery proof: %w", err))
 		return
 	}
 	if !ready {

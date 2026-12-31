@@ -374,7 +374,11 @@ func TestPinAware_MovesLeaveAStampExactlyAtTheCutoff(t *testing.T) {
 
 			// The apply fragment's eligibility draws the same line.
 			atCutoffApply := ps.insert(t, cutoff.Add(-time.Hour), true, &cutoff, nil)
-			_, err = f.db.Exec(ps.scope.reconcileApplySQL, ps.id, cutoff, window, true)
+			args := []any{ps.id, cutoff, window, true}
+			if ps.scope.hasAuthorScope {
+				args = append(args, nil)
+			}
+			_, err = f.db.Exec(ps.scope.reconcileApplySQL, args...)
 			require.NoError(t, err)
 			requireStamps(t, f.db, ps.table, atCutoffApply, &cutoff, nil, "apply: a stamp equal to C is due, not eligible")
 			requireIHeld(t, f.db)

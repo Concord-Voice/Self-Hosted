@@ -323,6 +323,14 @@ func refusal(status int, contentType, body string) *http.Response {
 	return response
 }
 
+func TestRejectionKnownRequiresExactAllowlistedPair(t *testing.T) {
+	var missing *Rejection
+	assert.False(t, missing.Known())
+	assert.True(t, (&Rejection{Reason: ReasonNumberUnsupported, Code: 60205}).Known())
+	assert.False(t, (&Rejection{Reason: ReasonNumberUnsupported, Code: 99999}).Known())
+	assert.False(t, (&Rejection{Reason: ReasonRouteUnavailable, Code: 60205}).Known())
+}
+
 func TestStartClassifiesDefiniteRefusals(t *testing.T) {
 	for code, reason := range startRejections {
 		t.Run(fmt.Sprint(code), func(t *testing.T) {

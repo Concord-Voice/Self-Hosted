@@ -4,11 +4,123 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
 	"regexp"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/coreos/go-oidc/v3/oidc"
+	"golang.org/x/oauth2"
 )
+
+const (
+	defaultJWKSRefreshCooldown = 15 * time.Second
+	defaultOIDCHTTPTimeout     = 5 * time.Second
+	maxJWKSResponseBytes       = 256 << 10
+)
+
+var errJWKSRefreshCooldown = errors.New("oidc: jwks refresh cooldown active")
+
+type boundedReadCloser struct {
+	io.Reader
+	io.Closer
+}
+
+type cooldownRoundTripper struct {
+	base        http.RoundTripper
+	minInterval time.Duration
+	now         func() time.Time
+
+	mu          sync.Mutex
+	lastAttempt time.Time
+}
+
+func (rt *cooldownRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	nowFn := rt.now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	rt.mu.Lock()
+	now := nowFn()
+	if !rt.lastAttempt.IsZero() && now.Sub(rt.lastAttempt) < rt.minInterval {
+		rt.mu.Unlock()
+		return nil, errJWKSRefreshCooldown
+	}
+	rt.lastAttempt = now
+	rt.mu.Unlock()
+
+	base := rt.base
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	resp, err := base.RoundTrip(req)
+	if err != nil {
+		return nil, err
+	}
+	if resp.Body != nil {
+		resp.Body = &boundedReadCloser{
+			Reader: io.LimitReader(resp.Body, maxJWKSResponseBytes),
+			Closer: resp.Body,
+		}
+	}
+	return resp, nil
+}
+
+type boundedBodyRoundTripper struct {
+	base http.RoundTripper
+}
+
+func (rt *boundedBodyRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	base := rt.base
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	resp, err := base.RoundTrip(req)
+	if err != nil {
+		return nil, err
+	}
+	if resp.Body != nil {
+		resp.Body = &boundedReadCloser{
+			Reader: io.LimitReader(resp.Body, maxJWKSResponseBytes),
+			Closer: resp.Body,
+		}
+	}
+	return resp, nil
+}
+
+func buildDiscoveryHTTPClient(ctx context.Context) *http.Client {
+	var client http.Client
+	if base, ok := ctx.Value(oauth2.HTTPClient).(*http.Client); ok && base != nil {
+		client = *base
+	}
+	client.Timeout = defaultOIDCHTTPTimeout
+	baseTransport := client.Transport
+	if baseTransport == nil {
+		baseTransport = http.DefaultTransport
+	}
+	client.Transport = &boundedBodyRoundTripper{base: baseTransport}
+	return &client
+}
+
+func buildJWKSHTTPClient(ctx context.Context, cooldown time.Duration, nowFn func() time.Time) *http.Client {
+	var client http.Client
+	if base, ok := ctx.Value(oauth2.HTTPClient).(*http.Client); ok && base != nil {
+		client = *base
+	}
+	client.Timeout = defaultOIDCHTTPTimeout
+	baseTransport := client.Transport
+	if baseTransport == nil {
+		baseTransport = http.DefaultTransport
+	}
+	client.Transport = &cooldownRoundTripper{
+		base:        baseTransport,
+		minInterval: cooldown,
+		now:         nowFn,
+	}
+	return &client
+}
 
 // subjectPrefixShape requires a fully-qualified repository SubjectPrefix.
 // Defence-in-depth: pkg/config enforces the same shape at startup, but the
@@ -67,13 +179,18 @@ type OIDCVerifier struct {
 // otherwise bypass the security check at runtime. Per finding #BLOCK-3 of
 // the #1264 review.
 func NewOIDCVerifier(ctx context.Context, cfg OIDCConfig) (*OIDCVerifier, error) {
+	return newOIDCVerifierWithCooldown(ctx, cfg, defaultJWKSRefreshCooldown, time.Now)
+}
+
+func newOIDCVerifierWithCooldown(ctx context.Context, cfg OIDCConfig, cooldown time.Duration, nowFn func() time.Time) (*OIDCVerifier, error) {
 	if err := validateOIDCConfig(cfg); err != nil {
 		return nil, err
 	}
-	p, err := oidc.NewProvider(ctx, cfg.Issuer)
+	p, err := oidc.NewProvider(oidc.ClientContext(ctx, buildDiscoveryHTTPClient(ctx)), cfg.Issuer)
 	if err != nil {
 		return nil, fmt.Errorf("oidc provider: %w", err)
 	}
+	jwksClient := buildJWKSHTTPClient(ctx, cooldown, nowFn)
 	return &OIDCVerifier{
 		cfg:      cfg,
 		provider: p,
@@ -102,7 +219,7 @@ func NewOIDCVerifier(ctx context.Context, cfg OIDCConfig) (*OIDCVerifier, error)
 		// v3.21.0 (verify.go, newVerifier) and GitHub's live discovery document
 		// on 2026-09-08; re-check on a dependency bump. The TestOIDCVerifier_*
 		// fixture tests are the enforcement.
-		verifier: p.Verifier(&oidc.Config{
+		verifier: p.VerifierContext(oidc.ClientContext(ctx, jwksClient), &oidc.Config{
 			ClientID:             cfg.Audience,
 			SupportedSigningAlgs: []string{oidc.RS256},
 		}),

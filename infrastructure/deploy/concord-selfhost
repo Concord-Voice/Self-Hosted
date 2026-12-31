@@ -20,6 +20,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly SCRIPT_DIR
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 readonly PROJECT_ROOT
+readonly SELFHOST_ENV_PATH="$PROJECT_ROOT/.env"
 CONCORD_CTL="${CONCORD_CTL_OVERRIDE:-$SCRIPT_DIR/concord-ctl.sh}"
 readonly CONCORD_CTL
 
@@ -41,6 +42,11 @@ readonly SERVICES=(control-plane media-plane postgres redis nats minio coturn)
 # root-only `selfhost-security-event-logging.sh security-event-logging` creates them (#3561).
 SECURITY_LOG_ROOT="${CONCORD_SECURITY_LOG_ROOT_OVERRIDE:-/var/log/concord-security}"
 readonly SECURITY_LOG_ROOT
+
+# Compose shell variables take precedence over the operator's persisted identities.
+unset NATS_CERTS_DIR BUS_MAC_KEYRING NATS_CONTROL_PLANE_NKEY_PUBLIC NATS_CONTROL_PLANE_NKEY_SEED \
+  NATS_MEDIA_PLANE_NKEY_PUBLIC NATS_MEDIA_PLANE_NKEY_SEED NATS_OPS_AGENT_NKEY_PUBLIC NATS_OPS_AGENT_NKEY_SEED \
+  NATS_SERVER_TLS_REVISION NATS_CONTROL_PLANE_TLS_REVISION NATS_MEDIA_PLANE_TLS_REVISION NATS_OPS_AGENT_TLS_REVISION
 
 # ── Helpers ────────────────────────────────────────────────────────────
 
@@ -263,7 +269,8 @@ Verbs:
                follow logs, or return a completed sample with --no-follow
                --no-follow rejects explicit follow flags
   health       probe control-plane over 127.0.0.1, check live port bindings
-               and proxy gateway provenance, then prove the coturn
+               and proxy gateway provenance, verify NATS credentials,
+               warn within 60 days of leaf expiry, then prove the coturn
                TLS listener serves the selected certificate on port 5349,
                and, once authority init has run, warn from 21 days before
                the authority delegation expires (fail once it has)
@@ -402,6 +409,21 @@ health_checks() {
     health_record proxy_provenance 1
     rc=1
   fi
+  local nats_rc=0
+  "$SCRIPT_DIR/selfhost-nats-credentials.sh" check "$SELFHOST_ENV_PATH" || nats_rc=$?
+  case "$nats_rc" in
+    0) health_record nats_credentials 0 ;;
+    2)
+      health_record nats_credentials 0
+      HEALTH_WARNINGS+=(nats_certificate_expiring)
+      print_nats_provisioning_command
+      ;;
+    *)
+      health_record nats_credentials 1
+      print_nats_provisioning_command
+      rc=1
+      ;;
+  esac
   tls_helper="$SCRIPT_DIR/selfhost-tls.sh"
   if [[ -f "$tls_helper" ]]; then
     # Source the dependency only for health: status and recovery remain usable
@@ -586,14 +608,29 @@ authority_lifecycle() {
 require_db_roles_secrets() {
   # shellcheck source=selfhost-db-roles.sh
   { declare -F selfhost_db_roles_require >/dev/null || source "$SCRIPT_DIR/selfhost-db-roles.sh"; } \
-    && selfhost_db_roles_require "$PROJECT_ROOT/.env"
+    && selfhost_db_roles_require "$SELFHOST_ENV_PATH"
 }
 
 # ── Verb dispatch ──────────────────────────────────────────────────────
 
+# The operator remains unprivileged. Never launch a root process from up.
+print_nats_provisioning_command() {
+  printf '%s\n' 'concord-selfhost: broker credentials require provisioning or renewal. Run as root, then retry up:' >&2
+  printf '    sudo %q ensure %q\n' "$SCRIPT_DIR/selfhost-nats-credentials.sh" "$SELFHOST_ENV_PATH" >&2
+}
+
+require_nats_credentials() {
+  local helper="$SCRIPT_DIR/selfhost-nats-credentials.sh" env_file="$SELFHOST_ENV_PATH"
+  if [[ -x "$helper" ]] && "$helper" verify "$env_file"; then
+    return 0
+  fi
+  print_nats_provisioning_command
+  return 1
+}
+
 main() {
   case "${1:-}" in
-    up)         require_security_log_boundary && require_db_roles_secrets && guarded_ctl rebuild && authority_lifecycle up ;;
+    up)         require_security_log_boundary && require_db_roles_secrets && require_nats_credentials && guarded_ctl rebuild && authority_lifecycle up ;;
     activity-history-activate)
       shift
       guarded_ctl activity-history-activate "$@"
@@ -609,7 +646,7 @@ main() {
       }
       # shellcheck source=selfhost-db-roles.sh
       { declare -F selfhost_db_roles_rollback >/dev/null || source "$SCRIPT_DIR/selfhost-db-roles.sh"; } \
-        && COMPOSE_CMD=compose selfhost_db_roles_rollback "$PROJECT_ROOT/.env" \
+        && COMPOSE_CMD=compose selfhost_db_roles_rollback "$SELFHOST_ENV_PATH" \
         && echo 'Next: check out the earlier release, put back its NATS volume copy, then run its restore with the backup taken before the update (see the backup and restore runbook).'
       ;;
     down)       compose down && authority_lifecycle down ;;

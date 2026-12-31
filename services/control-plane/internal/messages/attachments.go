@@ -9,20 +9,45 @@ import (
 
 // loadAttachmentsForMessages batch-loads attachment summaries for a set of messages.
 // Returns a map from message ID to its attachment summaries. Avoids N+1 queries.
-func loadAttachmentsForMessages(db *sql.DB, messageIDs []string) (map[string][]models.AttachmentSummary, error) {
+func loadAttachmentsForMessages(db *sql.DB, messageIDs []string, viewerID string) (map[string][]models.AttachmentSummary, error) {
 	if len(messageIDs) == 0 {
 		return nil, nil
 	}
 
 	rows, err := db.Query(`
 		SELECT ma.message_id, mf.id, mf.file_type, mf.mime_type, mf.file_size,
-		       mf.uploader_id, mf.key_version, mf.channel_id, mf.conversation_id, mf.e2ee_format
+		       COALESCE(mf.uploader_id::text,''), erasure_history_departed('file', mf.id), mf.key_version, mf.channel_id, mf.conversation_id, mf.e2ee_format
 		FROM message_attachments ma
 		INNER JOIN media_files mf ON ma.file_id = mf.id
 		WHERE ma.message_id = ANY($1::uuid[])
 		  AND mf.deleted_at IS NULL
+		  AND erasure_history_can_read('file', mf.id, $2::uuid)
 		ORDER BY ma.message_id, ma.position
-	`, pq.Array(messageIDs))
+	`, pq.Array(messageIDs), viewerID)
+	if err != nil {
+		return nil, err
+	}
+	return ScanAttachmentSummaries(rows)
+}
+
+// LoadDMAttachmentsForMessagesForViewer is the reader-safe DM attachment loader.
+// It preserves the existing DM helper for non-reader callers while requiring the
+// item-level historical grant whenever a DM response is being constructed.
+func LoadDMAttachmentsForMessagesForViewer(db *sql.DB, messageIDs []string, viewerID string) (map[string][]models.AttachmentSummary, error) {
+	if len(messageIDs) == 0 {
+		return nil, nil
+	}
+
+	rows, err := db.Query(`
+		SELECT ma.message_id, mf.id, mf.file_type, mf.mime_type, mf.file_size,
+		       COALESCE(mf.uploader_id::text,''), erasure_history_departed('file', mf.id), mf.key_version, mf.channel_id, mf.conversation_id, mf.e2ee_format
+		FROM dm_message_attachments ma
+		INNER JOIN media_files mf ON ma.file_id = mf.id
+		WHERE ma.message_id = ANY($1::uuid[])
+		  AND mf.deleted_at IS NULL
+		  AND erasure_history_can_read('file', mf.id, $2::uuid)
+		ORDER BY ma.message_id, ma.position
+	`, pq.Array(messageIDs), viewerID)
 	if err != nil {
 		return nil, err
 	}
@@ -31,29 +56,11 @@ func loadAttachmentsForMessages(db *sql.DB, messageIDs []string) (map[string][]m
 
 // LoadDMAttachmentsForMessages batch-loads attachment summaries for a set of DM
 // messages. Returns a map from message ID to its attachment summaries. Avoids
-// N+1 queries. It is the one loader of DM attachment summaries: the DM message
-// list in internal/dm and the DM pin list in this package both read through it.
-//
-// It performs no access check. A caller passes only message IDs that a query
-// gated on the viewer's participation has already returned.
+// N+1 queries. Reader responses must use LoadDMAttachmentsForMessagesForViewer
+// so item-level historical grants restrict linked files. This compatibility
+// helper preserves legacy rows but denies every scoped file without a viewer.
 func LoadDMAttachmentsForMessages(db *sql.DB, messageIDs []string) (map[string][]models.AttachmentSummary, error) {
-	if len(messageIDs) == 0 {
-		return nil, nil
-	}
-
-	rows, err := db.Query(`
-		SELECT ma.message_id, mf.id, mf.file_type, mf.mime_type, mf.file_size,
-		       mf.uploader_id, mf.key_version, mf.channel_id, mf.conversation_id, mf.e2ee_format
-		FROM dm_message_attachments ma
-		INNER JOIN media_files mf ON ma.file_id = mf.id
-		WHERE ma.message_id = ANY($1::uuid[])
-		  AND mf.deleted_at IS NULL
-		ORDER BY ma.message_id, ma.position
-	`, pq.Array(messageIDs))
-	if err != nil {
-		return nil, err
-	}
-	return ScanAttachmentSummaries(rows)
+	return LoadDMAttachmentsForMessagesForViewer(db, messageIDs, "00000000-0000-0000-0000-000000000000")
 }
 
 // ScanAttachmentSummaries consumes rows of
@@ -72,9 +79,12 @@ func ScanAttachmentSummaries(rows *sql.Rows) (map[string][]models.AttachmentSumm
 		var a models.AttachmentSummary
 		if err := rows.Scan(
 			&msgID, &a.ID, &a.FileType, &a.MimeType, &a.FileSize,
-			&a.UploaderID, &a.KeyVersion, &a.ChannelID, &a.ConversationID, &a.E2EEFormat,
+			&a.UploaderID, &a.UploaderDeleted, &a.KeyVersion, &a.ChannelID, &a.ConversationID, &a.E2EEFormat,
 		); err != nil {
 			return nil, err
+		}
+		if a.UploaderDeleted && a.E2EEFormat == nil {
+			a.UploaderID = ""
 		}
 		result[msgID] = append(result[msgID], a)
 	}

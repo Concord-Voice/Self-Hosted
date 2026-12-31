@@ -46,6 +46,8 @@ sudo ./infrastructure/deploy/selfhost-db-roles.sh init-secrets
 
 `up` refuses to start anything until the files exist, and prints the same command. Keep `/etc/concord-db/secrets` in your host backup. If it is lost while the database volume is kept, the command writes a new owner password that the existing database does not accept, and the migration step fails to log in.
 
+The authenticated broker requires Python 3, `flock` and OpenSSL with Ed25519 and P-256 support. Run the installer’s broker command as root to provision the internal CA and the three service identities. Run it again when `up` requests renewal. [Internal NATS credentials](self-hosted-tls.md#internal-nats-credentials) describes the key files and recovery procedure.
+
 ```sh
 ./infrastructure/deploy/concord-selfhost up
 ./infrastructure/deploy/concord-selfhost health
@@ -68,6 +70,17 @@ For network layout and settings, see the [architecture](../architecture.md) and 
 ## Requirements
 
 Start with the tested host and software in [Fresh installation](#fresh-installation). The packaged preflight checks operating system, Docker and Compose versions, CPU, memory, disk, log rotation and available ports.
+
+### Environment and secret requirements
+
+Both the control plane and media plane default `ENVIRONMENT` to `production` when unset. Secret guards run in **every** environment except explicit `development` or `test` (including `staging`, `prod`, `production`, and empty values):
+
+- `JWT_SECRET` and `TURN_SECRET`: at least 32 bytes; example/placeholder values are refused.
+- `DATABASE_URL` password (unless using `passfile=`), `REDIS_URL` password (in `legacy` mode), and `STORAGE_SECRET_KEY`: at least 16 bytes; example/placeholder values are refused.
+- `MFA_ENCRYPTION_KEY`: 64 hexadecimal characters (32 decoded bytes) and not all zeros.
+- `REDEMPTION_ADMIN_TOKEN` and `DIRECTORY_ADMIN_TOKEN`: at least 32 characters when set.
+
+Generate unique values with `openssl rand -hex 32`. See `.env.example` for the full list of variables.
 
 ## Firewall and Docker publish boundary
 
@@ -93,11 +106,83 @@ The last command must show both ranges. If the host already reserves other ports
 
 Before public use, check the intended DNS records and permitted and forbidden listeners from a separate network. Use the [manual public-host checklist](selfhost-public-acceptance.md#manual-public-host-lane) for the external checks.
 
+### Check the proxy logs
+
+The supplied nginx virtual hosts log these four fields, for example:
+
+```text
+2026-12-30T06:08+00:00 route=api status=200 latency=lt_100ms
+```
+
+They write no address, path, header or account, and they discard nginx error lines, because those quote the request. Health checks and blocked scanner paths are not logged. A request from a known scanner can be in both `scanner.log` and `access.log`. A WebSocket is logged when it closes.
+
+`status=502` or `status=504` means that nginx could not reach a service in time, or that the control plane reported a failed dependency. `route=signaling` is the media plane. If a request reached the control plane, its [request log](../architecture.md#routine-control-plane-output) shows the route. If that log has no matching line, check that the service is running.
+
+If you use the Admin Console virtual host, update both files together. Each file uses log variables that the other version does not have, so `nginx -t` fails when only one is new. `concord-ctl.sh nginx-reload` replaces both and restores the old files if the test fails. If you copy files by hand and the test fails, put the old file back: nginx cannot restart with a file that fails the test.
+
+After you update the virtual hosts and reload nginx, count all lines, the lines that do not have this shape, and the error lines that name a client:
+
+```bash
+sudo sh -c 'cd /var/log/nginx && zcat -f *access.log* scanner.log*' | awk '
+  !/^[0-9T:-]+(Z|[+-][0-9:]+) route=(auth|websocket|signaling|upload|updates|api|admin_api|admin_ui|acme|unmatched) status=[0-9]+ latency=(lt_100ms|100ms_to_1s|1s_to_5s|ge_5s)$/ { other++ }
+  END { print "all lines:", NR; print "not this shape:", other + 0 }'
+sudo sh -c 'cd /var/log/nginx && zcat -f error.log*' | grep -c 'client:' | sed 's/^/error lines with a client: /'
+```
+
+The count of all lines must be more than `0`. The other two must be `0` once files from before the change are gone. Lines from an older version still hold paths and, for the Admin Console, addresses and account names. Copies that you forward or back up do too.
+
+Delete the old files when you no longer need them, and within 45 days of the oldest entry. After you delete a file that nginx still writes to, run `sudo systemctl reload nginx`. Otherwise nginx keeps the old data on disk and writes new lines to a file that you cannot see.
+
+New lines in the old format have two possible causes:
+
+- **An nginx worker from before the reload.** It keeps its open WebSocket connections and writes the old format when they close. Wait and check again, or restart nginx, which disconnects those users.
+- **Another site on this nginx.** The distribution's default site is a common source: it logs addresses and full request lines for any host name that Concord Voice does not serve, and for requests that nginx rejects before it reads the host name. Remove `/etc/nginx/sites-enabled/default` once the Concord Voice virtual host is installed, or set `access_log off;` and `error_log /dev/null;` in it.
+
+A line with `route=admin_api` or `route=admin_ui` and status `301` or `444` is a redirect or a refused host name. It is not an administrator action.
+
 ## Object storage (bundled or BYO S3)
 
 The acceptance run used bundled storage. If you choose your own S3-compatible storage, verify connectivity and your storage backup and recovery separately.
 
 ## If a start fails partway
+
+### Check media startup
+
+When you run `concord-selfhost up` or restore a backup, the wrapper uses GNU Coreutils
+`timeout` to limit the media-plane Compose start to 900 seconds. It allows
+10 seconds for termination and up to 6 seconds for a status query.
+This limit applies to that start step. It excludes image builds, the rest
+of the restore and separate readiness checks. Docker can continue work after
+the client exits. Check the container state before you retry.
+
+On one Ubuntu 24.04 arm64 guest with four virtual CPUs and 8 GiB of RAM,
+Docker published the 2,000 UDP ports twice during one start. The container
+reached healthy status after 230 seconds with the userland proxy off.
+With the proxy enabled on a guest of the same size, the full range used
+about 4,000 Docker proxy processes. The guest ran out of memory. Linux
+stopped several processes, including PostgreSQL, MinIO and Docker Compose.
+These tests do not establish minimum host resources or call capacity.
+
+If several services restart during startup, check the kernel log for
+out-of-memory events with `sudo journalctl -k -b`. Check available memory
+and the health of PostgreSQL and MinIO before you retry the operation.
+A longer timeout cannot resolve a memory shortage.
+
+- **Created** means Docker has yet to start the process. Check available
+  memory, process limits, Docker logs and [port reservations](#reserve-the-media-and-turn-ports).
+  With the userland proxy enabled, publishing many ports can start many processes.
+- **Running** means the process started. Check media-plane logs and readiness.
+- **Exited** or **Restarting** means you should check application startup errors.
+- **Unavailable** means the wrapper could not confirm the state or UDP bindings.
+  Check the Docker service and access to its socket.
+
+The reported UDP range comes from the resolved Compose configuration. It does not
+prove that Docker finished binding the ports. Keep UDP 40000-41999 for media
+and UDP 49152-49252 for TURN. A test call with fewer ports does not establish
+capacity or a safe minimum for your host. Keep signaling on loopback and
+backing services private.
+
+### Recover from a partial start
 
 If `up` fails before the media plane finishes starting, the media plane can be left stopped or restarting. Then `stop` and a second `up` refuse with "media-plane lacks its exact retired association" or "media-plane has no retirement route". This guard protects voice enforcement, so do not work around it. Remove the containers, fix the cause (often the [port reservation](#reserve-the-media-and-turn-ports)), then start again:
 
@@ -110,6 +195,22 @@ If `up` fails before the media plane finishes starting, the media plane can be l
 
 ## Updating
 
+### Broker authentication
+
+When updating from a release that predates broker authentication, keep the pre-update backup and NATS volume copy. Use the **new release’s** printed root command to provision the credentials, then rerun `up`. The wrapper verifies the set before building. For rollback, use the previous release with its corresponding pre-update backup and volume copy. Rehearse the exact release pair on a disposable host.
+
+### Collection pagination and write limits
+
+New installations and upgrades default to `COLLECTION_LIMITS_ENABLED=false`. The installer writes this setting to the installation’s root configuration file. Both Compose configurations pass it to the control plane. A missing value also defaults to false. The server can advertise `features.collectionPagesV1` and serve paged reads while the write limits are off.
+
+Before migrations 000271 and 000272, run the [read-only storage checks](collection-pagination-preflight.sql) against the target database. Retain only the counts. The migrations preserve existing data and can skip an incompatible check. Verify both constraints after the upgrade. Resolve any skipped check with a reviewed, data-preserving migration before enabling limits.
+
+Leave the flag off until the operator has reviewed existing collection sizes, confirmed the workload and rollback budgets, and verified that all supported clients can page collections and move channel groups atomically. Enabling the flag on every control-plane instance limits growth to 20 distinct reactions per message, 100 permission targets per channel or category, and 500 channel groups per server. Active bans and the number of group conversations a person belongs to remain uncapped. The flag leaves group participant limits unchanged.
+
+To suspend enforcement, restore `false` in the installation’s root configuration file and recreate all control-plane instances with that configuration. This keeps paging and stored rows intact. Storage checks remain in effect.
+
+### Existing upgrade instructions
+
 The migration-bearing update from v0.3.0 and its paired backup and restore are unverified. Keep the existing deployment in place while you rehearse the exact version pair on a disposable host. See [self-host archive update and recovery](selfhost-archive-update.md) for the rehearsal procedure. The `concord-selfhost update --to` command applies to Git checkouts.
 
 The update that adds the split database roles (migrations 000229-000230) needs one root step. Before it, keep a rollback point: a backup plus a copy of the NATS volume ([how](selfhost-backup-restore.md#before-the-update-keep-a-rollback-point)). After you install the new release, `up` refuses and prints `sudo ./infrastructure/deploy/selfhost-db-roles.sh init-secrets`. That command copies `.env` byte for byte to `.env.pre-db-roles`, moves the current owner password into the secret files, writes the fixed value `owner-password-in-secret-file` in its place and adds a new `POSTGRES_APP_PASSWORD`. The database owner password does not change. Then run `up` again. Keep `.env.pre-db-roles` (mode 0600) while you might roll back or restore a backup taken before the update, and delete it after that. On the updated release, run restore as root: `sudo ./infrastructure/deploy/concord-selfhost restore ARCHIVE --confirm`. Restore reads the owner password from the secret file itself. A restore that does not run as root changes nothing and prints that line. Restore accepts only a backup taken by the same release; to restore a backup taken before the update, roll back first. For the checks and the rollback steps, see [Migrations 000229-000230](selfhost-backup-restore.md#migrations-000229-000230-database-roles).
@@ -118,6 +219,16 @@ The update from v0.5.0 to v0.6.0, and the rollback to v0.5.0 with its backup, [p
 
 - `UPLOAD_MAX_SIZE` is now enforced as written, as the largest file each user can send: whole bytes, from `1048576` (1 MiB) to `4294967296` (4 GiB). The control plane refuses to start on any other value. Leave it unset for the 1 GiB default. Update `docker-compose.yml` together with the images, because the old file always passes `26214400`, which would now limit files to 25 MiB.
 - Concord Desktop older than 0.4.4 can no longer send channel or conversation encryption keys. Ask people who use it to update.
+
+For v0.7.2, do or check these things first:
+
+- Keep a rollback point: a backup plus a copy of the NATS volume ([how](selfhost-backup-restore.md#before-the-update-keep-a-rollback-point)). After v0.7.2 has started once, v0.6.0 refuses to start on that database. The only way back is to restore the rollback point on v0.6.0 in a fresh database, which loses everything newer ([migration 000289](selfhost-backup-restore.md#migration-000289-sign-in-without-the-password)).
+- Provision the broker once as root, with the command that `up` prints (see [Broker authentication](#broker-authentication)).
+- Ask everyone to update to Concord Desktop 0.7.0 and the matching phone app. An account moves to the new sign-in the first time it signs in with one of them. It is then signed out on every device, and older apps can no longer sign in to it.
+- Check your secrets against the [secret requirements](#environment-and-secret-requirements). The control plane and the media plane refuse to start with one that is too short or still holds a value from `.env.example`. Two of them need more than an edit of `.env`: a new database password must also be set in PostgreSQL, and a new `MFA_ENCRYPTION_KEY` needs the old one kept until [`mfa-rekey`](phone-mfa.md) finishes. Leave `owner-password-in-secret-file` as it is.
+- New accounts need a one-time invite. See [service admission invites](service-admission-invites.md).
+- If you use phone verification, set up the [restricted record files](phone-mfa.md#restricted-dispatch-evidence) and add the new consent fields to your privacy notice.
+- If accounts are bound to an account authority, keep the four `ACCOUNT_AUTHORITY_*` variables set. The first start stops without them.
 
 ### Trusted proxy gateway provenance
 
@@ -245,3 +356,13 @@ supplies no restart or deployment authorization.
 ## TLS
 
 Run the certificate provisioning command printed by the installer before testing and starting nginx. Keep self-signed certificates on a trusted local network. Before public use, verify certificate issuance, renewal and Desktop system-CA trust separately.
+
+## Service identity and client compatibility descriptor
+
+Control-plane exposes the public pre-auth endpoint `GET /api/v1/service/descriptor` (rate-limited at 30 req/min/IP, `Cache-Control: no-store`). Existing `/api/v1/client/config` and `/api/v1/server/capabilities` remain available for older clients.
+
+Optional environment variables (soft-defaulted; invalid non-empty values fail startup):
+
+- `SERVICE_DISPLAY_NAME`: operator-chosen display name (1–64 chars, no control or bidi characters; default `"Concord Voice"`). Shown alongside the canonical origin; never grants trust.
+- `CLIENT_MIN_IPC_CONTRACT`: optional minimum Desktop IPC contract (`0..1000000`, default `0` = unenforced). Distinct from SaaS's `SPA_IPC_CONTRACT`.
+- `CLIENT_MIN_SPA_VERSION`: optional minimum stable `X.Y.Z` SPA version (default empty = unenforced).

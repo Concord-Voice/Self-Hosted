@@ -25,6 +25,18 @@ ACTIVITY_HISTORY_CLUSTER_ENABLED=false
 CONTROL_PLANE_REPLICA_COUNT=1
 ACTIVITY_HISTORY_OPERATOR_NAME=fixture-operator
 ACTIVITY_HISTORY_PRIVACY_POLICY_URL=https://example.invalid/privacy
+NATS_CERTS_DIR=/fixture/nats
+BUS_MAC_KEYRING=fixture-keyring
+NATS_CONTROL_PLANE_NKEY_PUBLIC=fixture-cp-public
+NATS_CONTROL_PLANE_NKEY_SEED=fixture-cp-seed
+NATS_MEDIA_PLANE_NKEY_PUBLIC=fixture-media-public
+NATS_MEDIA_PLANE_NKEY_SEED=fixture-media-seed
+NATS_OPS_AGENT_NKEY_PUBLIC=fixture-ops-public
+NATS_OPS_AGENT_NKEY_SEED=fixture-ops-seed
+NATS_SERVER_TLS_REVISION=server-1
+NATS_CONTROL_PLANE_TLS_REVISION=cp-1
+NATS_MEDIA_PLANE_TLS_REVISION=media-1
+NATS_OPS_AGENT_TLS_REVISION=ops-1
 ENVFILE
 cp "$PROJECT/.env" "$PROJECT/infrastructure/deploy/deploy.env.local"
 : >"$TMP/calls"
@@ -86,6 +98,9 @@ RAIL_ENV="$RAIL_PROJECT/infrastructure/deploy/deploy.env.local"
 RAIL_MARKER="$RAIL_PROJECT/infrastructure/deploy/.control-plane-cutover.local"
 PLAIN_ENV="$PROJECT/infrastructure/deploy/deploy.env.local"
 PLAIN_MARKER="$PROJECT/infrastructure/deploy/.control-plane-cutover.local"
+# Mirror the shell-quoted NATS entries in the managed deploy writer.
+sed -E "s/^(NATS_[A-Z_]+|BUS_MAC_KEYRING)=(.*)$/\\1='\\2'/" "$PLAIN_ENV" >"$TMP/quoted"
+mv "$TMP/quoted" "$PLAIN_ENV"
 cp -R "$PROJECT" "$RAIL_PROJECT"
 printf '%s\n' "CONTROL_PLANE_DEPLOY_PROFILE='control-plane-bluegreen'" >>"$RAIL_ENV"
 # No-flock twin in the rail project: rewrite 6 points the rail's flock probe
@@ -257,7 +272,7 @@ char_wait_healthy_curl_argv() {
 
 # sha256 of the shipped vhost rendered with the default HSTS policy, recorded
 # from an unmodified-tree run.
-NGINX_RENDER_SHA256='e7df9628501bac82a25555c9e098f9b07a1d0cebeb89ce4d7931d49cfadabd76'  # pragma: allowlist secret -- sha256 of a rendered fixture, not a secret
+NGINX_RENDER_SHA256='988b01f58083376a4edc535f767cbf63b5ef2318846221c7eca4bf2b9e0005fd'  # pragma: allowlist secret -- sha256 of a rendered fixture, not a secret
 HSTS_DEFAULT_VALUE='max-age=63072000; includeSubDomains; preload'
 AOP_FRAGMENT="$ROOT/infrastructure/deploy/nginx/cloudflare-aop-client-ip.conf"
 AOP_CA=/etc/concord/nginx/cloudflare-aop-ca.pem
@@ -829,7 +844,7 @@ flip_argument_without_reentry_is_usage_error() {
   # Mutation: accept the three-argument form without the flip flag (for
   # example whenever the rail is on).
   if [[ "$rc" == 2 ]] && grep -qFx 'Usage: concord-ctl.sh nginx-reload' "$TMP/out"; then
-    pass "flip_argument_without_reentry_is_usage_error"
+    pass "flip_argument_without_reentry_is_usage_error"  # pragma: allowlist secret -- a test name
   else
     fail "flip_argument_without_reentry_is_usage_error rc=$rc: $(head -c 400 "$TMP/out" | tr '\n' ';')"
   fi

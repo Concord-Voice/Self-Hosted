@@ -31,7 +31,7 @@ func TestModerationPurge_IncludePinned(t *testing.T) {
 				ts := setupTS(t)
 				owner := ts.CreateTestUser(t, "pinmod_owner")
 				victim := ts.CreateTestUser(t, "pinmod_victim")
-				serverID := ts.CreateTestServer(t, owner.ID, "S")
+				serverID := ts.CreateTestServer(t, owner.ID, "srv-1")
 				ch := ts.CreateTestChannel(t, serverID, "general")
 				ts.AddMemberToServer(t, serverID, victim.ID, "member")
 				pinned := ts.CreateTestMessage(t, ch, victim, "pinned")

@@ -18,6 +18,29 @@ func TestVoiceParticipantLockHelpers_RejectInvalidInputs(t *testing.T) {
 	assert.Error(t, err)
 }
 
+func TestVoiceParticipantUserLockIDs(t *testing.T) {
+	first, second := uuid.UUID{1}, uuid.UUID{2}
+	input := []uuid.UUID{second, first, second}
+	unique, raw, err := voiceParticipantUserLockIDs(input)
+	assert.NoError(t, err)
+	assert.Equal(t, []uuid.UUID{first, second}, unique)
+	assert.Equal(t, []string{first.String(), second.String()}, raw)
+	assert.Equal(t, []uuid.UUID{second, first, second}, input, "keep caller order intact")
+
+	_, _, err = voiceParticipantUserLockIDs([]uuid.UUID{first, uuid.Nil})
+	assert.Error(t, err)
+	ids := make([]uuid.UUID, maxServerVoiceParticipantIDs+1)
+	for i := range ids {
+		ids[i] = uuid.New()
+	}
+	_, _, err = voiceParticipantUserLockIDs(ids)
+	assert.Error(t, err)
+	ids[len(ids)-1] = ids[0]
+	unique, _, err = voiceParticipantUserLockIDs(ids)
+	assert.NoError(t, err, "the limit applies to distinct participants")
+	assert.Len(t, unique, maxServerVoiceParticipantIDs)
+}
+
 func TestPrivateVoiceParticipantUnionWithinLimit_DeduplicatesSharedMembers(t *testing.T) {
 	shared := uuid.New()
 	assert.True(t, privateVoiceParticipantUnionWithinLimit(

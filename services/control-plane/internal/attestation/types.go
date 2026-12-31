@@ -8,8 +8,49 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"strings"
 	"time"
+
+	"github.com/google/uuid"
 )
+
+// Field-length and format bounds for attestation verify and publish inputs.
+const (
+	MaxVersionBytes    = 64
+	MaxSpaVersionBytes = 64
+	MaxHashBytes       = 128
+)
+
+var (
+	verifyVersionPattern    = regexp.MustCompile(`^[0-9A-Za-z._+-]{1,64}$`)
+	verifySpaVersionPattern = regexp.MustCompile(`^[0-9A-Za-z._-]{1,64}$`)
+)
+
+// TokenKey returns the canonical Redis key for a session's attestation token.
+func TokenKey(sessionID string) string { return "attestation:" + sessionID }
+
+// CanonicalMachineID parses raw as a standard 36-character non-nil UUID and
+// returns its canonical lowercase spelling.
+func CanonicalMachineID(raw string) (string, bool) {
+	if len(raw) != 36 {
+		return "", false
+	}
+	parsed, err := uuid.Parse(raw)
+	if err != nil || parsed == uuid.Nil || !strings.EqualFold(parsed.String(), raw) {
+		return "", false
+	}
+	return parsed.String(), true
+}
+
+// HashMachineID returns the lowercase hex SHA-256 digest of a machine ID, or
+// "" when machineID is empty.
+func HashMachineID(machineID string) string {
+	if machineID == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(strings.ToLower(machineID)))
+	return hex.EncodeToString(sum[:])
+}
 
 // hashFormatPattern matches sha256:<64 lowercase hex chars>. Used by
 // ValidateHash to gate publish payloads at the handler boundary so malformed
@@ -223,10 +264,12 @@ type ReleaseSPA struct {
 // corresponding verify-handler assignment can be removed. Tracked by
 // the #677 follow-up surface in ADR-0010 D13.
 type TokenRecord struct {
-	Token      string    `json:"token"`
-	Version    string    `json:"version"`
-	SpaVersion string    `json:"spa_version"`
-	IssuedAt   time.Time `json:"issued_at"`
+	Token         string    `json:"token"`
+	Version       string    `json:"version"`
+	SpaVersion    string    `json:"spa_version"`
+	Platform      Platform  `json:"platform"`
+	MachineIDHash string    `json:"machine_id_hash,omitempty"`
+	IssuedAt      time.Time `json:"issued_at"`
 	// UserID binds the token to the authenticated user that minted it
 	// (CV-CAN-013), so a token issued for one user cannot satisfy enforcement
 	// for another. It stores HashUserID(user_id), a SHA-256 digest rather than

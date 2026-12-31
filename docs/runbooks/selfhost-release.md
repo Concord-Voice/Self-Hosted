@@ -12,6 +12,16 @@ attestations. The [version-tag ruleset](https://github.com/Concord-Voice/Self-Ho
 protects version refs from updates and deletion. **Publish Self-Hosted**
 checks the verified asset digests and leaves the Git tag in place.
 
+## Authenticated broker release checks
+
+Record fresh installation, upgrade and rollback for the exact release pair on an isolated host. Check the Ed25519 and P-256 prerequisites, run the printed root provisioning command, then run `up` and `health`. Confirm the broker has no published host ports. Verify the separate service identities, test a voice join, reconnect and terminal event, and repeat after leaf renewal. A long broker outage can cause a short burst of `origin_proof` rejections as expired events arrive. Verify that current heartbeats and joins converge after recovery.
+
+For a schema downgrade, stop new writers and drain stamped participants first. Archive and clear remaining terminal records only after confirming they are no longer needed. The migration refuses to discard either form of state. Rehearse rollback with the previous release, its pre-upgrade backup and the saved broker volume. Record public ingress, TURN and client compatibility separately. Earlier release results below do not cover this cutover.
+
+### Managed deployment prerequisite
+
+The self-host helper owns only the installation environment. A managed deployment must first provision the broker CA, four service leaves and three NKeys through its own configuration writer. Keep automated managed rollout paused until both environment files carry the certificate directory, four TLS revisions, three public keys, three seeds and the bus keyring. The controller compares raw Compose entries with the shell-quoted values before a production rebuild or fresh start. A mismatch stops the operation. Test both a successful render and a rejected mismatched pair before enabling rollout.
+
 ## v0.4.0 publication decision
 
 **2026-12-02 — PUBLISHED.** The immutable [v0.4.0 release](https://github.com/Concord-Voice/Self-Hosted/releases/tag/v0.4.0)
@@ -392,6 +402,11 @@ rehearse and record the exact prior and target pair for the update gate.
    digests and publishes a beta as a GitHub prerelease.
 
 ## Checking a bundle by hand
+
+`selfhost-update.sh` accepts only SSH-format release tag signatures
+(`-----BEGIN SSH SIGNATURE-----`) verified against
+`infrastructure/deploy/release-signers`, and refuses OpenPGP or X.509 tag
+signatures before invoking `git verify-tag`.
 
 ```bash
 git archive --format=tar <sha> | tar -x -C /tmp/tree

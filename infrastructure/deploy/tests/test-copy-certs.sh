@@ -273,16 +273,20 @@ if grep -Eiq "$CONFIG_ERROR_PATTERN" "$TEST_ROOT/coturn.log"; then
 fi
 
 TURN_TEST_SECRET=test-secret
-TURN_TEST_USERNAME="$(( $(date +%s) + 300 )):fixture"
+TURN_TEST_EXPIRY="$(( $(date +%s) + 300 ))"
+TURN_TEST_USERNAME="${TURN_TEST_EXPIRY}:fixture"
 TURN_TEST_CREDENTIAL="$(printf '%s' "$TURN_TEST_USERNAME" | openssl dgst -binary -sha1 -hmac "$TURN_TEST_SECRET" | base64 | tr -d '\n')" || \
   fail "TURN REST fixture credential generation failed"
 run_turn_probe() {
   local label="$1" port="$2" log="$TEST_ROOT/$1-turn.log"
+  local username="${TURN_TEST_EXPIRY}:fixture-${label}" credential
+  credential="$(printf '%s' "$username" | openssl dgst -binary -sha1 -hmac "$TURN_TEST_SECRET" | base64 | tr -d '\n')" || \
+    fail "TURN REST fixture credential generation failed"
   shift 2
   timeout 25s docker run --rm --network "container:$CONTAINER" --entrypoint turnutils_uclient \
-    "$COTURN_TEST_IMAGE" -u "$TURN_TEST_USERNAME" -w "$TURN_TEST_CREDENTIAL" \
+    "$COTURN_TEST_IMAGE" -u "$username" -w "$credential" \
     -p "$port" -n 5 -y "$@" 127.0.0.1 >"$log" 2>&1 || \
-    fail "bounded authenticated $label TURN allocation and relay probe failed"
+    { tail -n 40 "$log" >&2; fail "bounded authenticated $label TURN allocation and relay probe failed"; }
   grep -Eq 'tot_send_msgs=[1-9][0-9]*, tot_recv_msgs=[1-9][0-9]*' "$log" && \
     grep -Eq 'Total lost packets 0 \([^)]*%\)' "$log" || \
     { tail -n 40 "$log" >&2; fail "authenticated $label TURN probe did not report successful relay round trips"; }
@@ -305,7 +309,8 @@ done
 server_ip="192.0.2.$((base + 2))"
 peer_ip="192.0.2.$((base + 3))"
 MANAGED_COMPOSE="$TEST_ROOT/managed-compose.json"
-env PUBLIC_IP="$peer_ip" TURN_SECRET=test-secret TURN_REALM=concordvoice.chat \
+source "$SCRIPT_DIR/nats-fixture.sh"
+env "${nats_render_env[@]}" PUBLIC_IP="$peer_ip" TURN_SECRET=test-secret TURN_REALM=concordvoice.chat \
   POSTGRES_PASSWORD=test REDIS_PASSWORD=test JWT_SECRET=test MINIO_ROOT_USER=test \
   MINIO_ROOT_PASSWORD=test DOMAIN=example.com FEEDBACK_PAT=test FEEDBACK_REPO=fixture/example \
   TRUSTED_PROXY_CIDRS=127.0.0.1/32 MFA_ENCRYPTION_KEY=test \

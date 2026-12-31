@@ -18,7 +18,7 @@ import (
 )
 
 const (
-	testJobID               = "0123456789abcdef0123456789abcdef"
+	testJobID               = "0123456789abcdef0123456789abcdef" // pragma: allowlist secret
 	testAuthorizationHandle = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
 )
 

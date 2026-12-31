@@ -210,12 +210,12 @@ func TestServerVoiceUncleanDisconnectEntersSoftPresenceAndHoldsMoveGrant(t *test
 
 	base := time.Now().UTC().Truncate(time.Microsecond).Add(-10 * time.Second)
 	// Join public VC, then move into restricted VC to receive a move_granted temp override.
-	sub.HandleJoined(mustJSON(t, map[string]interface{}{
+	handleAdmittedServerJoin(t, ts, sub, map[string]interface{}{
 		"channelId": publicVC,
 		"userId":    target.ID,
 		"username":  target.Username,
 		"timestamp": base.Format(time.RFC3339Nano),
-	}))
+	})
 	moveResp := ts.DoRequest(http.MethodPost, voiceEnforcePath(serverID, target.ID, pathMove),
 		map[string]interface{}{"target_channel_id": restrictedVC},
 		testhelpers.AuthHeaders(owner.AccessToken))
@@ -224,12 +224,12 @@ func TestServerVoiceUncleanDisconnectEntersSoftPresenceAndHoldsMoveGrant(t *test
 
 	// Target joins restricted VC, then age granted_at past the 60s move grace.
 	joinedRestrictedAt := base.Add(time.Second)
-	sub.HandleJoined(mustJSON(t, map[string]interface{}{
+	handleAdmittedServerJoin(t, ts, sub, map[string]interface{}{
 		"channelId": restrictedVC,
 		"userId":    target.ID,
 		"username":  target.Username,
 		"timestamp": joinedRestrictedAt.Format(time.RFC3339Nano),
-	}))
+	})
 	_, err = ts.DB.Exec(`
 		UPDATE channel_permission_overrides
 		SET granted_at = clock_timestamp() - INTERVAL '2 minutes'
@@ -320,12 +320,12 @@ func TestServerVoiceUncleanDisconnectEntersSoftPresenceAndHoldsMoveGrant(t *test
 
 	// Review Focus #1: reclaim via voice.joined, then deliver stale unclean voice.left -> fenced out!
 	reclaimAt := uncleanAt.Add(5 * time.Second)
-	sub.HandleJoined(mustJSON(t, map[string]interface{}{
+	handleAdmittedServerJoin(t, ts, sub, map[string]interface{}{
 		"channelId": restrictedVC,
 		"userId":    target.ID,
 		"username":  target.Username,
 		"timestamp": reclaimAt.Format(time.RFC3339Nano),
-	}))
+	})
 	reclaimedFrame := waitForVoiceStateAction(t, v2Conn, "voice_state_update", "joined", target.ID)
 	assert.Equal(t, true, reclaimedFrame.Data["reclaimed"])
 	assert.Equal(t, "connected", reclaimedFrame.Data["connection_state"])
@@ -360,12 +360,12 @@ func TestServerVoiceReclaimEmitsReclaimedTrueAndClearsSoftDisconnect(t *testing.
 	synchronizeVoiceWireClient(t, v2Conn)
 
 	base := time.Now().UTC().Truncate(time.Microsecond).Add(-5 * time.Second)
-	sub.HandleJoined(mustJSON(t, map[string]interface{}{
+	handleAdmittedServerJoin(t, ts, sub, map[string]interface{}{
 		"channelId": channelID,
 		"userId":    owner.ID,
 		"username":  owner.Username,
 		"timestamp": base.Format(time.RFC3339Nano),
-	}))
+	})
 	initialJoin := waitForVoiceStateAction(t, v2Conn, "voice_state_update", "joined", owner.ID)
 	_, hasReclaimed := initialJoin.Data["reclaimed"]
 	assert.False(t, hasReclaimed)
@@ -384,12 +384,12 @@ func TestServerVoiceReclaimEmitsReclaimedTrueAndClearsSoftDisconnect(t *testing.
 	require.True(t, ok)
 
 	reclaimAt := uncleanAt.Add(time.Second)
-	sub.HandleJoined(mustJSON(t, map[string]interface{}{
+	handleAdmittedServerJoin(t, ts, sub, map[string]interface{}{
 		"channelId": channelID,
 		"userId":    owner.ID,
 		"username":  owner.Username,
 		"timestamp": reclaimAt.Format(time.RFC3339Nano),
-	}))
+	})
 	reclaimFrame := waitForVoiceStateAction(t, v2Conn, "voice_state_update", "joined", owner.ID)
 	assert.Equal(t, true, reclaimFrame.Data["reclaimed"])
 	assert.Equal(t, "connected", reclaimFrame.Data["connection_state"])
@@ -422,24 +422,24 @@ func TestCrossScopeJoinAutoDismissesPriorSoftDisconnectAndRevokesTempSBAC(t *tes
 		synchronizeVoiceWireClient(t, ownerConn)
 
 		base := time.Now().UTC().Truncate(time.Microsecond).Add(-10 * time.Second)
-		sub.HandleJoined(mustJSON(t, map[string]interface{}{
+		handleAdmittedServerJoin(t, ts, sub, map[string]interface{}{
 			"channelId": vcPublic,
 			"userId":    target.ID,
 			"username":  target.Username,
 			"timestamp": base.Format(time.RFC3339Nano),
-		}))
+		})
 		moveResp := ts.DoRequest(http.MethodPost, voiceEnforcePath(serverID, target.ID, pathMove),
 			map[string]interface{}{"target_channel_id": vcRestricted},
 			testhelpers.AuthHeaders(owner.AccessToken))
 		require.Equal(t, http.StatusOK, moveResp.Code)
 		require.True(t, moveTempOverrideExists(t, ts, vcRestricted, target.ID))
 
-		sub.HandleJoined(mustJSON(t, map[string]interface{}{
+		handleAdmittedServerJoin(t, ts, sub, map[string]interface{}{
 			"channelId": vcRestricted,
 			"userId":    target.ID,
 			"username":  target.Username,
 			"timestamp": base.Add(time.Second).Format(time.RFC3339Nano),
-		}))
+		})
 		sub.HandleLeft(mustJSON(t, map[string]interface{}{
 			"channelId":      vcRestricted,
 			"userId":         target.ID,
@@ -449,12 +449,12 @@ func TestCrossScopeJoinAutoDismissesPriorSoftDisconnectAndRevokesTempSBAC(t *tes
 		waitForVoiceStateAction(t, ownerConn, "voice_state_update", "soft_disconnected", target.ID)
 
 		// Now target joins vcPublic -> vcRestricted soft-disconnect must be atomically finalized!
-		sub.HandleJoined(mustJSON(t, map[string]interface{}{
+		handleAdmittedServerJoin(t, ts, sub, map[string]interface{}{
 			"channelId": vcPublic,
 			"userId":    target.ID,
 			"username":  target.Username,
 			"timestamp": base.Add(3 * time.Second).Format(time.RFC3339Nano),
-		}))
+		})
 
 		assert.False(t, voiceParticipantExists(t, ts.DB, vcRestricted, target.ID), "prior soft-disconnected VC row must be deleted")
 		assert.True(t, voiceParticipantExists(t, ts.DB, vcPublic, target.ID), "new VC row must be active")
@@ -503,22 +503,22 @@ func TestCrossScopeJoinAutoDismissesPriorSoftDisconnectAndRevokesTempSBAC(t *tes
 		synchronizeVoiceWireClient(t, ownerConn)
 
 		base := time.Now().UTC().Truncate(time.Microsecond).Add(-10 * time.Second)
-		sub.HandleJoined(mustJSON(t, map[string]interface{}{
+		handleAdmittedServerJoin(t, ts, sub, map[string]interface{}{
 			"channelId": vcPublic,
 			"userId":    target.ID,
 			"username":  target.Username,
 			"timestamp": base.Format(time.RFC3339Nano),
-		}))
+		})
 		moveResp := ts.DoRequest(http.MethodPost, voiceEnforcePath(serverID, target.ID, pathMove),
 			map[string]interface{}{"target_channel_id": vcRestricted},
 			testhelpers.AuthHeaders(owner.AccessToken))
 		require.Equal(t, http.StatusOK, moveResp.Code)
-		sub.HandleJoined(mustJSON(t, map[string]interface{}{
+		handleAdmittedServerJoin(t, ts, sub, map[string]interface{}{
 			"channelId": vcRestricted,
 			"userId":    target.ID,
 			"username":  target.Username,
 			"timestamp": base.Add(time.Second).Format(time.RFC3339Nano),
-		}))
+		})
 		sub.HandleLeft(mustJSON(t, map[string]interface{}{
 			"channelId":      vcRestricted,
 			"userId":         target.ID,
@@ -675,9 +675,11 @@ func TestDMVoiceSoftPresenceActivePeerVsLastPeerTermination(t *testing.T) {
 	assert.Equal(t, int32(0), disconnects.Load(), "last active DM peer unclean drop must not disconnect Rich Presence clients")
 
 	roomEmptyAt := leaveB.Add(time.Second)
+	authorizeDMCallHistory(t, ts, convID, peerA.ID, callID.String(), callID.String())
 	sub.HandleRoomEmpty(mustJSON(t, map[string]interface{}{
 		"channelId":          convID,
 		"callId":             callID.String(),
+		"ringId":             callID.String(),
 		"callerUserId":       peerA.ID,
 		"participantUserIds": []string{peerA.ID, peerB.ID},
 		"startedAt":          base.Format(time.RFC3339Nano),
@@ -951,24 +953,24 @@ func TestAuthorizeJoinReapsExpiredSoftDisconnectAndRevokesHeldMoveGrant(t *testi
 	hideVoiceChannel(t, ts, serverID, restrictedVC)
 
 	base := time.Now().UTC().Truncate(time.Microsecond).Add(-10 * time.Second)
-	sub.HandleJoined(mustJSON(t, map[string]interface{}{
+	handleAdmittedServerJoin(t, ts, sub, map[string]interface{}{
 		"channelId": publicVC,
 		"userId":    target.ID,
 		"username":  target.Username,
 		"timestamp": base.Format(time.RFC3339Nano),
-	}))
+	})
 	moveResp := ts.DoRequest(http.MethodPost, voiceEnforcePath(serverID, target.ID, pathMove),
 		map[string]interface{}{"target_channel_id": restrictedVC},
 		testhelpers.AuthHeaders(owner.AccessToken))
 	require.Equal(t, http.StatusOK, moveResp.Code)
 	require.True(t, moveTempOverrideExists(t, ts, restrictedVC, target.ID))
 
-	sub.HandleJoined(mustJSON(t, map[string]interface{}{
+	handleAdmittedServerJoin(t, ts, sub, map[string]interface{}{
 		"channelId": restrictedVC,
 		"userId":    target.ID,
 		"username":  target.Username,
 		"timestamp": base.Add(time.Second).Format(time.RFC3339Nano),
-	}))
+	})
 	_, err := ts.DB.Exec(`
 		UPDATE channel_permission_overrides
 		SET granted_at = clock_timestamp() - INTERVAL '2 minutes'
@@ -1188,12 +1190,12 @@ func TestServerVoiceHeartbeatReclaimsSoftDisconnectedParticipantWithReclaimedTru
 	vc := ts.CreateVoiceChannel(t, serverID, "hb-reclaim-vc")
 
 	base := time.Now().UTC().Truncate(time.Microsecond).Add(-10 * time.Second)
-	sub.HandleJoined(mustJSON(t, map[string]interface{}{
+	handleAdmittedServerJoin(t, ts, sub, map[string]interface{}{
 		"channelId": vc,
 		"userId":    target.ID,
 		"username":  target.Username,
 		"timestamp": base.Format(time.RFC3339Nano),
-	}))
+	})
 	uncleanAt := base.Add(time.Second)
 	sub.HandleLeft(mustJSON(t, map[string]interface{}{
 		"channelId":      vc,
@@ -1282,7 +1284,7 @@ func TestTwoReplicaHubsConvergeSoftDisconnectBroadcasts(t *testing.T) {
 	synchronizeVoiceWireClient(t, loserConn)
 
 	base := time.Now().UTC().Truncate(time.Microsecond).Add(-10 * time.Second)
-	joinedPayload := mustJSON(t, map[string]interface{}{
+	joinedPayload := admittedServerJoin(t, ts, map[string]interface{}{
 		"channelId": vc,
 		"userId":    target.ID,
 		"username":  target.Username,
@@ -1453,12 +1455,12 @@ func TestCrossScopeSoftDisconnectCleanupFencesNewerDisconnects(t *testing.T) {
 	base := time.Now().UTC().Truncate(time.Microsecond).Add(-20 * time.Second)
 
 	// 1. Target joins older VC and soft-disconnects BEFORE join A.
-	sub.HandleJoined(mustJSON(t, map[string]interface{}{
+	handleAdmittedServerJoin(t, ts, sub, map[string]interface{}{
 		"channelId": vcOlder,
 		"userId":    target.ID,
 		"username":  target.Username,
 		"timestamp": base.Format(time.RFC3339Nano),
-	}))
+	})
 	sub.HandleLeft(mustJSON(t, map[string]interface{}{
 		"channelId":      vcOlder,
 		"userId":         target.ID,
@@ -1473,12 +1475,12 @@ func TestCrossScopeSoftDisconnectCleanupFencesNewerDisconnects(t *testing.T) {
 
 	// 2. Target subsequently joins newer server VC B (with a held move_granted
 	// override) and newer DM call, then soft-disconnects from both AFTER joinATriggerAt.
-	sub.HandleJoined(mustJSON(t, map[string]interface{}{
+	handleAdmittedServerJoin(t, ts, sub, map[string]interface{}{
 		"channelId": vcNewerB,
 		"userId":    target.ID,
 		"username":  target.Username,
 		"timestamp": base.Add(7 * time.Second).Format(time.RFC3339Nano),
-	}))
+	})
 	_, err = ts.DB.Exec(`
 		INSERT INTO channel_permission_overrides (channel_id, target_type, target_id, allow, deny, is_temporary, temporary_reason, granted_at)
 		VALUES ($1, 'user', $2, $3, 0, true, 'move_granted', clock_timestamp())

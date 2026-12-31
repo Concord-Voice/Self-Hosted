@@ -71,8 +71,12 @@ func dmCallLifecycleLock(convID uuid.UUID) *sync.Mutex {
 // LockDMCallLifecycle serializes ring, authorization, and NATS lifecycle
 // transitions for one conversation on this replica. A shared Redis lease fences
 // active calls across replicas only after that lease exists; pending rings are
-// intentionally local (see the package comment). The returned function must be
-// deferred by the caller.
+// intentionally local (see the package comment).
+//
+// Lock order: callers MUST acquire LockDMCallLifecycle(convID) before opening
+// any database transaction or acquiring users/dm_conversations row locks, and
+// before PendingCall.mu. Defer the returned unlock immediately so deferred
+// transaction rollbacks release row locks before releasing the lifecycle mutex.
 func LockDMCallLifecycle(convID uuid.UUID) func() {
 	lock := dmCallLifecycleLock(convID)
 	lock.Lock()
@@ -215,6 +219,18 @@ func (p *PendingCall) isCurrentLocked() bool {
 	return loaded && stored == p
 }
 
+// isEnding reports whether an accept, decline, cancel or timeout has claimed this
+// ring. The map keeps the ring until that transition's side effects are done. A
+// held lock counts as ending: transitions hold it across database and Redis work,
+// and a read must not wait for that.
+func (p *PendingCall) isEnding() bool {
+	if !p.mu.TryLock() {
+		return true
+	}
+	defer p.mu.Unlock()
+	return p.terminalOwned
+}
+
 func (p *PendingCall) isExpired(now time.Time) bool {
 	return !now.Before(p.RingStartedAt.Add(time.Duration(DefaultRingTimeoutSeconds) * time.Second))
 }
@@ -319,8 +335,13 @@ func (p *PendingCall) tryTerminate() bool {
 func (p *PendingCall) rollbackTerminate() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.isCurrentLocked() {
-		p.terminalOwned = false
+	if !p.isCurrentLocked() {
+		return
+	}
+	p.terminalOwned = false
+	// The timeout fires once and gives up while another transition owns the ring.
+	if p.TimeoutTimer != nil && p.isExpired(time.Now()) {
+		p.TimeoutTimer.Reset(0)
 	}
 }
 

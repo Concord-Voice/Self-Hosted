@@ -13,17 +13,18 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/credepoch"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dm"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dmblock"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dmlimits"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/entitlements"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/middleware"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
@@ -83,11 +84,8 @@ func subscribeDMVoiceDisconnect(t *testing.T) chan map[string]interface{} {
 
 func subscribeDMVoiceEnforcement(t *testing.T, subject string) chan map[string]interface{} {
 	t.Helper()
-	natsURL := os.Getenv("NATS_URL")
-	if natsURL == "" {
-		natsURL = "nats://localhost:4222"
-	}
-	observer := natstest.Connect(t, natsURL)
+	natsURL, fixture := natstest.Integration(t)
+	observer := natstest.ConnectRole(t, natsURL, fixture, natstest.ServiceMediaPlane)
 	messages := make(chan map[string]interface{}, 8)
 	subscription, err := observer.Subscribe(subject, func(data []byte) {
 		var payload map[string]interface{}
@@ -979,9 +977,9 @@ func TestCreateGroup_TooManyParticipants(t *testing.T) {
 	ts := setupTS(t)
 	creator := ts.CreateTestUser(t, "grpbig")
 
-	// Create 10 other users — exceeds the limit of 9
-	userIDs := make([]string, 10)
-	for i := 0; i < 10; i++ {
+	// One more than a full group, once the creator is counted
+	userIDs := make([]string, dmlimits.MaxGroupParticipants)
+	for i := range userIDs {
 		u := ts.CreateTestUser(t, fmt.Sprintf("grpbig%d", i))
 		userIDs[i] = u.ID
 	}
@@ -993,7 +991,7 @@ func TestCreateGroup_TooManyParticipants(t *testing.T) {
 
 	var body map[string]interface{}
 	testhelpers.ParseJSON(t, w, &body)
-	assert.Contains(t, body["error"], "10 participants")
+	assert.Contains(t, body["error"], "25 participants")
 }
 
 func TestCreateGroup_InvalidUserID(t *testing.T) {
@@ -1024,9 +1022,9 @@ func TestCreateGroup_MaxParticipants(t *testing.T) {
 	ts := setupTS(t)
 	creator := ts.CreateTestUser(t, "grpmax")
 
-	// Create exactly 9 other users — total 10 including creator, at the limit
-	userIDs := make([]string, 9)
-	for i := 0; i < 9; i++ {
+	// A full group: the creator and every other member
+	userIDs := make([]string, dmlimits.MaxGroupParticipants-1)
+	for i := range userIDs {
 		u := ts.CreateTestUser(t, fmt.Sprintf("grpmax%d", i))
 		userIDs[i] = u.ID
 		ts.CreateFriendship(t, creator.ID, u.ID, statusAccepted) // CV-CAN-029: valid targets
@@ -1036,6 +1034,29 @@ func TestCreateGroup_MaxParticipants(t *testing.T) {
 		"user_ids": userIDs,
 	}, testhelpers.AuthHeaders(creator.AccessToken))
 	assert.Equal(t, http.StatusCreated, w.Code)
+}
+
+// A repeated ID, in any spelling, is one member; the caller's own ID is
+// refused in any spelling.
+func TestCreateGroup_RepeatedAndRespelledIDs(t *testing.T) {
+	ts := setupTS(t)
+	creator := ts.CreateTestUser(t, "grpdup")
+	member := ts.CreateTestUser(t, "grpdupm")
+	ts.CreateFriendship(t, creator.ID, member.ID, statusAccepted)
+
+	w := ts.DoRequest("POST", pathDMConversations+pathGroup, map[string]interface{}{
+		"user_ids": []string{member.ID, member.ID, strings.ToUpper(member.ID)},
+	}, testhelpers.AuthHeaders(creator.AccessToken))
+	require.Equal(t, http.StatusCreated, w.Code, w.Body.String())
+	var body map[string]interface{}
+	testhelpers.ParseJSON(t, w, &body)
+	conv := testhelpers.JSONField[map[string]interface{}](t, body, "conversation")
+	assert.Len(t, testhelpers.JSONField[[]interface{}](t, conv, "participants"), 2)
+
+	w = ts.DoRequest("POST", pathDMConversations+pathGroup, map[string]interface{}{
+		"user_ids": []string{member.ID, strings.ToUpper(creator.ID)},
+	}, testhelpers.AuthHeaders(creator.AccessToken))
+	assert.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
 }
 
 func TestCreateGroup_Unauthorized(t *testing.T) {
@@ -1406,7 +1427,7 @@ func readDMHistoryAcrossRemoval(t *testing.T, ts *testhelpers.TestServer, convID
 		queryErr := ts.DB.QueryRow(`SELECT EXISTS (
 			SELECT 1 FROM pg_stat_activity
 			WHERE datname = current_database() AND wait_event_type = 'Lock'
-			  AND query LIKE '%INNER JOIN users u ON u.id = m.user_id%'
+			  AND query LIKE '%LEFT JOIN users u ON u.id = m.user_id%'
 		)`).Scan(&waiting)
 		return queryErr == nil && waiting
 	}, 5*time.Second, 10*time.Millisecond, "the history query should be waiting, past the participant pre-check")
@@ -3253,15 +3274,15 @@ func TestAddMemberMaxParticipants(t *testing.T) {
 	ts := setupTS(t)
 	admin := ts.CreateTestUser(t, "addmax0")
 
-	// Create 9 members (total 10 with admin)
-	members := make([]testhelpers.TestUser, 9)
-	for i := 0; i < 9; i++ {
+	// A full group: the admin and every other member
+	members := make([]testhelpers.TestUser, dmlimits.MaxGroupParticipants-1)
+	for i := range members {
 		members[i] = ts.CreateTestUser(t, fmt.Sprintf("addmax%d", i+1))
 	}
 
 	convID := createTestGroup(t, ts, admin, members...)
 
-	// Try to add an 11th
+	// Try to add one more
 	extra := ts.CreateTestUser(t, "addmaxextra")
 	w := ts.DoRequest("POST", pathDMConversationsPrefix+convID+pathMembers, map[string]interface{}{
 		"user_id": extra.ID,
@@ -3270,7 +3291,49 @@ func TestAddMemberMaxParticipants(t *testing.T) {
 
 	var body map[string]interface{}
 	testhelpers.ParseJSON(t, w, &body)
-	assert.Contains(t, body["error"], "10")
+	assert.Contains(t, body["error"], "25 members")
+}
+
+// Several people added at once to a group with one place left: exactly one gets
+// it, so the group reaches the cap and never passes it.
+func TestAddMemberConcurrentAddsForTheLastPlace(t *testing.T) {
+	ts := setupTS(t)
+	admin := ts.CreateTestUser(t, "addrace0")
+	members := make([]testhelpers.TestUser, dmlimits.MaxGroupParticipants-2)
+	for i := range members {
+		members[i] = ts.CreateTestUser(t, fmt.Sprintf("addrace%d", i+1))
+	}
+	convID := createTestGroup(t, ts, admin, members...)
+
+	const racers = 4
+	codes := make([]int, racers)
+	var wg sync.WaitGroup
+	for i := range racers {
+		extra := ts.CreateTestUser(t, fmt.Sprintf("addracer%d", i))
+		ts.CreateFriendship(t, admin.ID, extra.ID, statusAccepted)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			codes[i] = ts.DoRequest("POST", pathDMConversationsPrefix+convID+pathMembers, map[string]interface{}{
+				"user_id": extra.ID,
+			}, testhelpers.AuthHeaders(admin.AccessToken)).Code
+		}()
+	}
+	wg.Wait()
+
+	added := 0
+	for _, code := range codes {
+		if code < http.StatusMultipleChoices {
+			added++
+		} else {
+			assert.Less(t, code, http.StatusInternalServerError, "a refused add is not a server error")
+		}
+	}
+	assert.Equal(t, 1, added, "statuses: %v", codes)
+	var participants int
+	require.NoError(t, ts.DB.QueryRow(
+		`SELECT COUNT(*) FROM dm_participants WHERE conversation_id = $1`, convID).Scan(&participants))
+	assert.Equal(t, dmlimits.MaxGroupParticipants, participants)
 }
 
 func TestAddMemberAlreadyParticipant(t *testing.T) {
@@ -3771,6 +3834,9 @@ func TestUpdateMemberRoleInvalidRole(t *testing.T) {
 func TestDeleteGroupSuccess(t *testing.T) {
 	ts := setupTS(t)
 	admin := ts.CreateTestUser(t, "delgrp1")
+	_, optErr := ts.DB.Exec(`INSERT INTO privacy_settings (user_id, require_auth_before_purge) VALUES ($1, FALSE)
+		ON CONFLICT (user_id) DO UPDATE SET require_auth_before_purge = FALSE`, admin.ID)
+	require.NoError(t, optErr)
 	member := ts.CreateTestUser(t, "delgrp2")
 
 	convID := createTestGroup(t, ts, admin, member)
@@ -3815,6 +3881,9 @@ func TestDeleteGroupRejectsStaleCredentialEpoch(t *testing.T) {
 func TestDeleteGroupSerializesWithConcurrentKeyRevocation(t *testing.T) {
 	ts := setupTS(t)
 	admin := ts.CreateTestUser(t, "delgrpconcurrent1")
+	_, optErr := ts.DB.Exec(`INSERT INTO privacy_settings (user_id, require_auth_before_purge) VALUES ($1, FALSE)
+		ON CONFLICT (user_id) DO UPDATE SET require_auth_before_purge = FALSE`, admin.ID)
+	require.NoError(t, optErr)
 	member := ts.CreateTestUser(t, "delgrpconcurrent2")
 	convID := createTestGroup(t, ts, admin, member)
 	ts.SeedDMKeyRevocation(t, convID, 1, 2)
@@ -3917,6 +3986,9 @@ func TestAddMemberSerializesBeforeConcurrentGroupDeletion(t *testing.T) {
 	admin := ts.CreateTestUser(t, "adddelconcurrent1")
 	member := ts.CreateTestUser(t, "adddelconcurrent2")
 	target := ts.CreateTestUser(t, "adddelconcurrent3")
+	_, optErr := ts.DB.Exec(`INSERT INTO privacy_settings (user_id, require_auth_before_purge) VALUES ($1, FALSE)
+		ON CONFLICT (user_id) DO UPDATE SET require_auth_before_purge = FALSE`, admin.ID)
+	require.NoError(t, optErr)
 	ts.CreateFriendship(t, admin.ID, target.ID, statusAccepted)
 	convID := createTestGroup(t, ts, admin, member)
 	ts.SeedDMKey(t, convID, admin.ID, 1)
@@ -4018,6 +4090,9 @@ func TestRemoveMemberSerializesBeforeConcurrentGroupDeletion(t *testing.T) {
 	ts := setupTS(t)
 	admin := ts.CreateTestUser(t, "remdelconcurrent1")
 	member := ts.CreateTestUser(t, "remdelconcurrent2")
+	_, optErr := ts.DB.Exec(`INSERT INTO privacy_settings (user_id, require_auth_before_purge) VALUES ($1, FALSE)
+		ON CONFLICT (user_id) DO UPDATE SET require_auth_before_purge = FALSE`, admin.ID)
+	require.NoError(t, optErr)
 	convID := createTestGroup(t, ts, admin, member)
 	ts.SeedDMKey(t, convID, admin.ID, 1)
 
@@ -4310,6 +4385,9 @@ func TestUpdateMemberRoleNonExistentConversation(t *testing.T) {
 func TestDeleteGroupVerifiesAllDataDeleted(t *testing.T) {
 	ts := setupTS(t)
 	admin := ts.CreateTestUser(t, "delvad1")
+	_, optErr := ts.DB.Exec(`INSERT INTO privacy_settings (user_id, require_auth_before_purge) VALUES ($1, FALSE)
+		ON CONFLICT (user_id) DO UPDATE SET require_auth_before_purge = FALSE`, admin.ID)
+	require.NoError(t, optErr)
 	member := ts.CreateTestUser(t, "delvad2")
 
 	convID := createTestGroup(t, ts, admin, member)
@@ -6378,6 +6456,8 @@ func dmLastMessageJSON(t *testing.T, ts *testhelpers.TestServer, token, convID, 
 	switch endpoint {
 	case "list":
 		path = pathDMConversations
+	case "paged":
+		path = pathDMConversations + "?page=v1&limit=1"
 	case "single":
 		path = pathDMConversationsPrefix + convID
 	default:
@@ -6541,7 +6621,7 @@ func TestDMLastMessage_HiddenMessageAttachmentNeverSurfaces(t *testing.T) {
 	// refactor surfacing it under a different key still fails.
 	//
 	// The hidden message must be authored by the peer, not the viewer:
-	// hiddenRangeFilter's anti-join carries `m.user_id <> $viewer` by design
+	// hiddenRangeFilter's anti-join carries `m.user_id IS DISTINCT FROM $viewer` by design
 	// (#1352 — a participant can only hard-delete their own messages, so the
 	// receiver-hide range exists for messages they CANNOT delete-for-both).
 	// A viewer "hiding" their own message would leave the filter's NOT EXISTS
