@@ -91,8 +91,9 @@ _erasure_recovery_quarantine() {
     return 1
   }
   # Restore runs as root, but the deploy user must read the marker: one it can't
-  # read counts as the permanent form. It holds no secret.
-  if ! printf '%s\n' "$record" >"$stage" || ! chmod 0644 -- "$stage" ||
+  # read counts as the permanent form. It holds no secret. Create it exclusively
+  # (no chmod), so root never follows a link planted at this path.
+  if ! rm -f -- "$stage" || ! (umask 022; set -C; printf '%s\n' "$record" >"$stage") ||
       { [[ "$replace" == false ]] && ! ln -T -- "$stage" "$path"; } ||
       { [[ "$replace" == true ]] && ! mv -fT -- "$stage" "$path"; }; then
     rm -f -- "$stage"
