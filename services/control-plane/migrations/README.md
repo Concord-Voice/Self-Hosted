@@ -89,7 +89,7 @@ ALTER TABLE users ADD COLUMN status VARCHAR(20) DEFAULT 'active';
 ALTER TABLE users DROP COLUMN IF EXISTS status;
 ```
 
-## Existing Migrations (000001–000295)
+## Existing Migrations (000001–000296)
 
 Migrations 000243–000244 add custom vanity invite links (`server_vanity_invites`, `server_vanity_invite_holdbacks`, the `BEFORE DELETE ON servers` holdback trigger `record_deleted_server_vanity_holdback`, and the concurrent `idx_server_invites_lower_code` index). The 000243 down migration refuses while any active/in-grace slug or unexpired holdback remains.
 
@@ -431,6 +431,7 @@ Migrations 000243–000244 add custom vanity invite links (`server_vanity_invite
 | 000293 | erasure_holds_and_progress | Isolates held items from normal reads and records per-item progress. Guarded down refuses while any hold or progress exists. |
 | 000294 | erasure_history_mutations | Records the local transaction associated with each witnessed journal position, deployment and writer generation. Guarded down refuses while any receipt exists. |
 | 000295 | erasure_media_reclaim | Fences registered physical generations against new references and persists disposal work with leased retries. Generations outlive the `media_files` row. Guarded down refuses while any generation, reclaim state or obligation exists. |
+| 000296 | runtime_table_grants | States the runtime group's grants on 31 tables in one place. The down does nothing. |
 
 If 000199 finds a zero-generation administrator, keep that account inactive. Purge Redis admin sessions or wait for the 8-hour absolute session cap before assigning a positive generation and re-enrolling; setting zero directly to one while older sessions exist could restore a generation-one session.
 
