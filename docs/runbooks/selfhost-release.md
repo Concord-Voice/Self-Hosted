@@ -204,6 +204,33 @@ decision remains HOLD under [#74](https://github.com/Concord-Voice/Self-Hosted/i
 The beta evidence is retained in the private release-evidence directory under
 `selfhost74-beta-readiness/v0.4.1-beta.1`.
 
+## v0.7.2 acceptance
+
+**2026-12-31: PASS; published.** Protected acceptance
+[run `52896743677`](https://github.com/Concord-Voice/Self-Hosted/actions/runs/52896743677)
+tested the attested v0.7.2 archive from build `52893102151` on KVM. The fresh-host
+receipt holds 32 rows and the upgrade receipt from v0.6.0 holds 25, all `PASS`. The
+upgrade lane makes a v0.6.0 backup, updates, and checks the record counts and a
+second `up`. It does not restore the backup or go back to v0.6.0. Release-Ops
+Publish Self-Hosted published it from verify run `52893250705`. The published
+assets have the digests in the receipts.
+
+Both lanes cover the guest only. Public ingress, internet TURN and media UDP,
+and ACME issuance and renewal were not tested.
+
+The same files passed the fresh-host lane in runs `52893257378` and `52893259596`,
+but the upgrade lane failed there. Run `52893259596` and the second attempt of
+`52893257378` stopped at v0.6.0's own `stop`, before any v0.7.2 code ran. v0.6.0
+stops waiting for the voice ports to close after a fixed time that a slow host can
+exceed. The first attempt of `52893257378` left no evidence, so its cause is
+unknown.
+
+v0.7.0 and v0.7.1 are tagged and were never published. The v0.7.0 fresh-host lane
+failed because the installing user could not read the broker files (fixed in
+#972). The v0.7.1 fresh-host lane failed in four of four runs, three times at the
+voice server's start and once at `stop`, because Docker needed more time for the
+2,000 voice ports than the wrapper and the test allowed (fixed in #975).
+
 ## v0.6.0 acceptance
 
 **2026-12-23: PASS; published.** Protected acceptance

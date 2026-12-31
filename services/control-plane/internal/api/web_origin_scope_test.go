@@ -74,6 +74,7 @@ var webScopeRows = map[string]bool{
 	"/api/v1/auth/sso/:provider/sign-client-secret": false, // desktop app's main process
 	"/api/v1/billing/stripe":                        false, // payment webhook
 	"/api/v1/dm/conversations/:id/voice/authorize":  false, // media plane
+	"/api/v1/feedback/screenshots":                  false, // self-hosted; no client has a withdrawal control yet
 	"/api/v1/media/feedback-screenshots":            false, // GitHub's image proxy
 }
 
@@ -89,7 +90,11 @@ func webScopeRow(route string) (group string, found bool) {
 
 func TestNewRouter_WebOriginScopeCoversEveryRoute(t *testing.T) {
 	recorder := &eventRecorder{}
-	router := newAdminRoutesRouter(t, recorder, func(cfg *config.Config) {
+	selfHosted := newAdminRoutesRouter(t, recorder, func(cfg *config.Config) {
+		cfg.WebClientOrigins = []string{webScopeOrigin}
+		cfg.AllowedOrigins = append(cfg.AllowedOrigins, webScopeOrigin)
+	})
+	hosted := newAdminRoutesRouter(t, recorder, func(cfg *config.Config) {
 		cfg.WebClientOrigins = []string{webScopeOrigin}
 		cfg.AllowedOrigins = append(cfg.AllowedOrigins, webScopeOrigin)
 		// Turn on every group that registers only when configured. A row below
@@ -102,7 +107,19 @@ func TestNewRouter_WebOriginScopeCoversEveryRoute(t *testing.T) {
 	})
 
 	used := map[string]bool{}
-	for _, route := range router.Routes() {
+	routers := map[string]*gin.Engine{}
+	routes := hosted.Routes()
+	for _, route := range routes {
+		routers[route.Method+route.Path] = hosted
+	}
+	for _, route := range selfHosted.Routes() { // Some routes exist only there.
+		if routers[route.Method+route.Path] == nil {
+			routers[route.Method+route.Path] = selfHosted
+			routes = append(routes, route)
+		}
+	}
+	for _, route := range routes {
+		router := routers[route.Method+route.Path]
 		group, found := webScopeRow(route.Path)
 		if !assert.True(t, found, "%s %s is in no route group: add a row to webScopeRows, and to webRouteGroups if the web client may call it", route.Method, route.Path) {
 			continue

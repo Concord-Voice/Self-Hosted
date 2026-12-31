@@ -1,6 +1,6 @@
 # Self-host release guidance
 
-[Self-Hosted v0.6.0](https://github.com/Concord-Voice/Self-Hosted/releases/tag/v0.6.0) is the current release. Use the immutable published archive and this maintained guide. The tag points to `5eefd3bf4045c4cca03857f94678a71d76f77b54` and the archive SHA-256 is `c7c01dedad0cda77f752dd20c03fcc1ae80e0f088744e2399381cc91859ec19d`. See its [acceptance record](selfhost-release.md#v060-acceptance).
+[Self-Hosted v0.7.2](https://github.com/Concord-Voice/Self-Hosted/releases/tag/v0.7.2) is the current release. Use the immutable published archive and this maintained guide. The tag points to `af39d02a551ff2a19f2053f56ba4b0add19fa4cd` and the archive SHA-256 is `066d976858ed290fea8f554a64262e44a89a7f2d5b647abcbc6973b395394ab5`. See its [acceptance record](selfhost-release.md#v072-acceptance).
 
 ## Verify the release
 
@@ -9,14 +9,14 @@ Sign in to GitHub CLI and run these commands from an empty directory. Continue a
 ```sh
 (
   set -eu
-  gh release download v0.6.0 --repo Concord-Voice/Self-Hosted \
-    --pattern concord-selfhost-0.6.0.tar.gz --pattern selfhost-manifest.json \
+  gh release download v0.7.2 --repo Concord-Voice/Self-Hosted \
+    --pattern concord-selfhost-0.7.2.tar.gz --pattern selfhost-manifest.json \
     --pattern SHA256SUMS
-  for asset in concord-selfhost-0.6.0.tar.gz selfhost-manifest.json SHA256SUMS; do
+  for asset in concord-selfhost-0.7.2.tar.gz selfhost-manifest.json SHA256SUMS; do
     gh attestation verify "$asset" --repo Concord-Voice/Self-Hosted \
       --signer-workflow Concord-Voice/Self-Hosted/.github/workflows/release.yml \
-      --source-ref refs/tags/v0.6.0 \
-      --source-digest 5eefd3bf4045c4cca03857f94678a71d76f77b54
+      --source-ref refs/tags/v0.7.2 \
+      --source-digest af39d02a551ff2a19f2053f56ba4b0add19fa4cd
   done
   sha256sum -c SHA256SUMS
 )
@@ -30,9 +30,9 @@ The accepted procedure used a fresh Ubuntu 24.04 amd64 host, Docker Engine and i
 umask go-w
 (
   umask 022
-  tar --extract --gzip --same-permissions --no-same-owner --file concord-selfhost-0.6.0.tar.gz
+  tar --extract --gzip --same-permissions --no-same-owner --file concord-selfhost-0.7.2.tar.gz
 )
-cd concord-selfhost-0.6.0
+cd concord-selfhost-0.7.2
 ./infrastructure/deploy/install-selfhost.sh --preflight-only
 ```
 
@@ -55,9 +55,9 @@ The authenticated broker requires Python 3, `flock` and OpenSSL with Ed25519 and
 
 ## Acceptance scope
 
-The [protected KVM run](https://github.com/Concord-Voice/Self-Hosted/actions/runs/51309501297) passed on the exact published v0.6.0 archive. On a disposable Ubuntu guest it covered installation, the served TLS certificate, port bindings, stopping and restarting with data kept, the update from v0.5.0, and the rollback to v0.5.0 with its backup.
+The [protected KVM run](https://github.com/Concord-Voice/Self-Hosted/actions/runs/52896743677) passed on the exact published v0.7.2 archive. On a disposable Ubuntu guest it covered installation, the served TLS certificate, port bindings, stopping and restarting with data kept, and the update from v0.6.0 with its sample records kept.
 
-These checks are unverified on the v0.6.0 archive:
+These checks are unverified on the v0.7.2 archive:
 
 - Public HTTPS access and TURN relay. Both passed through temporary tunnels or locally on [v0.4.0](https://github.com/Concord-Voice/Self-Hosted/issues/74#issuecomment-7362976816) only.
 - Direct internet TURN and media UDP, including provider firewall and NAT behavior.
@@ -182,16 +182,51 @@ and UDP 49152-49252 for TURN. A test call with fewer ports does not establish
 capacity or a safe minimum for your host. Keep signaling on loopback and
 backing services private.
 
-### Recover from a partial start
+### Recover from a crash or a partial start
 
-If `up` fails before the media plane finishes starting, the media plane can be left stopped or restarting. Then `stop` and a second `up` refuse with "media-plane lacks its exact retired association" or "media-plane has no retirement route". This guard protects voice enforcement, so do not work around it. Remove the containers, fix the cause (often the [port reservation](#reserve-the-media-and-turn-ports)), then start again:
+If the media plane crashes, or the server loses power, voice can stay down: Docker restarts the media plane, but it refuses to start while the crashed process still counts as the owner of voice commands. Run `up` again:
 
 ```bash
-./infrastructure/deploy/concord-selfhost down
 ./infrastructure/deploy/concord-selfhost up
 ```
 
-`down` keeps your volumes, so no data is lost.
+`up` removes the crashed media container, releases its ownership and starts a new one. This took 20 minutes on a server with 4 CPUs, the first 10 almost without output, because Docker opens and closes about 2,000 ports. Let it finish. It never does this to a media plane that serves calls. Your volumes stay.
+
+The same applies when an earlier `up` failed before the media plane finished starting. Fix the cause first, often the [port reservation](#reserve-the-media-and-turn-ports). If `up` still refuses with "media-plane lacks its exact retired association" or "media-plane has no retirement route", do not work around this guard, because it protects voice enforcement. Run `down`, which also keeps your volumes, and then `up`.
+
+### Recover voice after a forced stop
+
+If the media plane is killed, or exits with an error before it can release, it keeps its ownership of voice commands. The next media plane then refuses to start, and its log contains `voice_command_owner_held`. `up` normally clears this ([Recover from a crash](#recover-from-a-crash-or-a-partial-start)). Use these steps only if `up` could not. A restart of the container does not clear it. Ownership has no time limit, because the server cannot know that the old process is gone. You confirm that yourself:
+
+1. Stop the media plane, then check that no media container runs. The second command must print nothing:
+
+   ```bash
+   docker stop concordvoice-media-plane
+   docker ps --quiet --filter name=concordvoice-media-plane
+   ```
+
+2. Read the current owner. The control plane, PostgreSQL and NATS must be running:
+
+   ```bash
+   docker exec concordvoice-control-plane ./main voice-command-owner inspect
+   ```
+
+3. If the output says `phase=released`, nothing is held: go to step 4. If it says `phase=held`, release that exact owner with the `revision` and `node_boot_id` values from the output:
+
+   ```bash
+   docker exec concordvoice-control-plane ./main voice-command-owner recover \
+     --expected-revision REVISION --expected-boot-id NODE_BOOT_ID \
+     --confirm-predecessor-stopped
+   ```
+
+4. Remove the containers and start again. Your volumes stay:
+
+   ```bash
+   ./infrastructure/deploy/concord-selfhost down
+   ./infrastructure/deploy/concord-selfhost up
+   ```
+
+Never run `recover` while a media plane still runs. It could keep forwarding calls that the new one no longer controls.
 
 ## Updating
 
@@ -220,14 +255,15 @@ The update from v0.5.0 to v0.6.0, and the rollback to v0.5.0 with its backup, [p
 - `UPLOAD_MAX_SIZE` is now enforced as written, as the largest file each user can send: whole bytes, from `1048576` (1 MiB) to `4294967296` (4 GiB). The control plane refuses to start on any other value. Leave it unset for the 1 GiB default. Update `docker-compose.yml` together with the images, because the old file always passes `26214400`, which would now limit files to 25 MiB.
 - Concord Desktop older than 0.4.4 can no longer send channel or conversation encryption keys. Ask people who use it to update.
 
-For v0.7.2, do or check these things first:
+The update from v0.6.0 to v0.7.2 [passed](selfhost-release.md#v072-acceptance) on a disposable guest. Going back to v0.6.0 was not tested. For v0.7.2, do or check these things first:
 
 - Keep a rollback point: a backup plus a copy of the NATS volume ([how](selfhost-backup-restore.md#before-the-update-keep-a-rollback-point)). After v0.7.2 has started once, v0.6.0 refuses to start on that database. The only way back is to restore the rollback point on v0.6.0 in a fresh database, which loses everything newer ([migration 000289](selfhost-backup-restore.md#migration-000289-sign-in-without-the-password)).
 - Provision the broker once as root, with the command that `up` prints (see [Broker authentication](#broker-authentication)).
 - Ask everyone to update to Concord Desktop 0.7.0 and the matching phone app. An account moves to the new sign-in the first time it signs in with one of them. It is then signed out on every device, and older apps can no longer sign in to it.
-- Check your secrets against the [secret requirements](#environment-and-secret-requirements). The control plane and the media plane refuse to start with one that is too short or still holds a value from `.env.example`. Two of them need more than an edit of `.env`: a new database password must also be set in PostgreSQL, and a new `MFA_ENCRYPTION_KEY` needs the old one kept until [`mfa-rekey`](phone-mfa.md) finishes. Leave `owner-password-in-secret-file` as it is.
+- Check your secrets against the [secret requirements](#environment-and-secret-requirements). The control plane and the media plane refuse to start with one that is too short or still holds a value from `.env.example`. Two of them need more than an edit of `.env`: a new database owner password must also be set in PostgreSQL (`POSTGRES_APP_PASSWORD` must be 64 lowercase hex characters, and `up` sets it for you), and a new `MFA_ENCRYPTION_KEY` needs the old one kept until [`mfa-rekey`](phone-mfa.md) finishes. Leave `owner-password-in-secret-file` as it is.
 - New accounts need a one-time invite. See [service admission invites](service-admission-invites.md).
 - If you use phone verification, set up the [restricted record files](phone-mfa.md#restricted-dispatch-evidence) and add the new consent fields to your privacy notice.
+- On a slow server, v0.6.0's `stop` can fail before the update, because closing the 2,000 voice ports takes longer than it waits. The server then stays on v0.6.0 with its data. To be safe, run `backup` while the server still runs, before you try `stop`. If `stop` fails, run `down`, which keeps the volumes (never add `-v`), then make the [copy of the NATS volume](selfhost-backup-restore.md#before-the-update-keep-a-rollback-point) before you start v0.7.2. This order is not tested. The backup and the NATS copy are then not from the same moment, so they are a weaker rollback point.
 - If accounts are bound to an account authority, keep the four `ACCOUNT_AUTHORITY_*` variables set. The first start stops without them.
 
 ### Trusted proxy gateway provenance

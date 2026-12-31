@@ -61,6 +61,10 @@ RUN rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack 
 # Same upgrade as the control-plane runtime stage.
 RUN apk --no-cache upgrade zlib busybox ssl_client libcrypto3 libssl3
 
+# As PID 1, Node ignores a SIGTERM that arrives before its handler exists. Docker
+# then kills it after the grace period. tini forwards the signal instead.
+RUN apk --no-cache add tini
+
 # Run as non-root user. UID/GID 10007 is fixed and differs from control-plane
 # (10006) so the managed Redis controller can tell the two apart by peer UID.
 RUN addgroup -S -g 10007 appuser && adduser -S -u 10007 -G appuser appuser
@@ -77,4 +81,5 @@ EXPOSE 3000
 EXPOSE 40000-49999/udp
 
 # Run the application
+ENTRYPOINT ["/sbin/tini", "--"]
 CMD ["node", "dist/index.js"]

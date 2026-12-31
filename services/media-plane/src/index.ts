@@ -962,6 +962,17 @@ function registerJoinRoomHandler(
 }
 
 async function main() {
+  // A stop can arrive before startup ends. Until this process asks for voice
+  // command ownership it has nothing to release, so it exits at once. Waiting
+  // could outlast the container grace period, for example on a Redis outage.
+  let requestStop = (): void => {
+    logger.info('Stopped during startup, before voice command ownership');
+    process.exit(0);
+  };
+  const onStopSignal = (): void => requestStop();
+  process.on('SIGTERM', onStopSignal);
+  process.on('SIGINT', onStopSignal);
+
   // Create Express app
   const app = express();
   const httpServer = createServer(app);
@@ -2487,12 +2498,35 @@ async function main() {
   // Confirm every core/request enforcement subscriber before acquiring the
   // durable owner and binding HTTP. Partial installation is a startup failure.
   await natsService.confirmRequiredSubscriptions();
+  // From here a stop waits for the graceful shutdown below, which releases
+  // ownership. A process killed while it holds ownership blocks every later one.
+  let stopRequested = false;
+  requestStop = () => {
+    stopRequested = true;
+  };
   // Ownership and the required durable consumer are established before listen.
-  await natsService.startVoiceCommandConsumer({
-    owner: voiceCommandOwner,
-    dispatcher: voiceCommandDispatcher,
-    quarantine: quarantineVoiceCommands,
-  });
+  try {
+    await natsService.startVoiceCommandConsumer({
+      owner: voiceCommandOwner,
+      dispatcher: voiceCommandDispatcher,
+      quarantine: quarantineVoiceCommands,
+    });
+  } catch (error) {
+    // Name the one startup failure that only the operator can clear, with the
+    // exact values that `voice-command-owner recover` asks for.
+    const record = await natsService
+      .getVoiceCommandTransport()
+      .then(({ store }) => store.read())
+      .catch(() => null);
+    if (record?.value.phase === 'held' && record.value.nodeBootId !== voiceEnforcementNodeBootId) {
+      logger.error('Voice command ownership is still held by an earlier media-plane process', {
+        error: 'voice_command_owner_held',
+        nodeBootId: record.value.nodeBootId,
+        revision: record.revision,
+      });
+    }
+    throw error;
+  }
 
   // Start server
   const port = config.port;
@@ -2692,8 +2726,10 @@ async function main() {
     return shutdownPromise;
   };
 
-  process.on('SIGTERM', shutdown);
-  process.on('SIGINT', shutdown);
+  requestStop = () => {
+    void shutdown();
+  };
+  if (stopRequested) requestStop();
 }
 
 // Start the application
