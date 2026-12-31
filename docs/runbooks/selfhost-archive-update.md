@@ -106,8 +106,11 @@ verified identities differ from the release record.
    migration-bearing recovery, follow the [coordinated recovery capture](selfhost-backup-restore.md#capturing-a-coordinated-recovery-set)
    before moving either tree. It requires a stopped JetStream copy, quiesced
    bundled MinIO or BYO S3, and the required PostgreSQL cluster role metadata.
-   Leave PostgreSQL running so the wrapper can capture its dump. Use an
-   independent, private backup destination.
+   Leave PostgreSQL running so the wrapper can capture its dump. For an
+   update on the same host, use the order in
+   [keep a rollback point](selfhost-backup-restore.md#before-the-update-keep-a-rollback-point):
+   stop, copy NATS, start only PostgreSQL, back up. Use an independent,
+   private backup destination.
 
    ```bash
    "$install_root/infrastructure/deploy/concord-selfhost" backup --out "$backup_dir" --json
