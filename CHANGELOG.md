@@ -30,7 +30,7 @@ belongs in it, and write it if the section has none. Do not edit the
 
 ## [Prerelease]
 
-An authenticator app can now be replaced without turning MFA off, also with a backup code if the app is lost. Self-hosted servers now delete a submitted feedback screenshot 45 days after its submission.
+An authenticator app can now be replaced without turning MFA off, also with a backup code if the app is lost. Self-hosted servers now delete a submitted feedback screenshot 45 days after its submission. People who stay in a voice channel or call no longer lose their server connection for a moment when someone else leaves.
 
 ### Added
 
@@ -39,6 +39,7 @@ An authenticator app can now be replaced without turning MFA off, also with a ba
 ### Fixed
 
 - **Accounts:** a wrong code when you confirm a new primary email or verify a backup email is now refused with status 400 instead of 401. The apps took the 401 for an ended session, sent the code a second time, and could sign you out after two wrong codes in a row.
+- **Voice:** When someone leaves a voice channel or call, the people who stay keep their connection. Before, the server closed the connection of everyone who could see that person's activity badge, and their apps had to reconnect.
 
 ### Security
 
