@@ -40,7 +40,7 @@ cd concord-selfhost-0.7.2
 
 After preflight passes, run `./infrastructure/deploy/install-selfhost.sh` for the interactive setup. The protected run used `./infrastructure/deploy/install-selfhost.sh --env-file /path/to/answers.env` with a mode-0600 answer file, local TLS and bundled storage. Use your own values for the hostname, network and configuration. The installer prints certificate, nginx and security-event logging setup. Complete those steps before startup and keep the self-signed TLS mode on a trusted local network.
 
-The installer asks for a mail server (SMTP) and does not continue without one. To run without email, set `EMAIL_POLICY=disabled` in the root `.env` before the first `up`. Keep the `SMTP_HOST` and `SMTP_FROM` values there, because Compose refuses empty ones. The server sends no email in that mode. See [registration and email policies](self-hosted-registration-and-recovery.md).
+The installer asks for a mail server (SMTP) and does not continue without one. To run without email, enter a placeholder host such as `smtp.invalid`. Then change the `EMAIL_POLICY=optional` line in the root `.env` to `EMAIL_POLICY=disabled` before the first `up`. Keep the `SMTP_HOST` and `SMTP_FROM` values there, because Compose refuses empty ones. The server sends no email in that mode. See [registration and email policies](self-hosted-registration-and-recovery.md).
 
 The control plane connects to the database as a runtime role that cannot change the schema. A one-shot container runs the migrations as the database owner before each control-plane start. The owner password is not in `.env`: it is kept in two 0400 files under `/etc/concord-db/secrets`, owned by the postgres and control-plane container users. The installer runs as your user and cannot create those files, so it prints one root command for them. Run it once before the first `up`. It is safe to run again: a second run keeps the existing files and changes nothing.
 
@@ -57,7 +57,7 @@ The authenticated broker requires Python 3, `flock` and OpenSSL with Ed25519 and
 ./infrastructure/deploy/concord-selfhost health
 ```
 
-From v0.7.1, nobody can register without a one-time invite. Create the first owner's invite on the server, then use the code to register your own account:
+From v0.7.2, nobody can register without a one-time invite. Create the first owner's invite on the server, then use the code to register your own account:
 
 ```sh
 docker exec concordvoice-control-plane ./main admin service-invite issue --kind owner_bootstrap --ttl 24h --note "initial owner"

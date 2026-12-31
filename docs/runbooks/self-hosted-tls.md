@@ -116,16 +116,17 @@ same `letsencrypt` command; issuance did not complete. After delivery, install a
 validate the rendered nginx vhost, then reload nginx before starting the stack.
 
 **Renewal:** automatic while certbot's systemd timer is active. The timer can be
-disabled on a host, and then the certificate expires. Check it after issuance:
+disabled on a host, and then the certificate expires. Turn it on and check it after
+issuance:
 
 ```bash
-systemctl list-timers --all | grep certbot
 sudo systemctl enable --now certbot.timer
+systemctl list-timers --all | grep certbot
 sudo certbot renew --dry-run
 ```
 
-The first command must show a next run time. The second applies to the Ubuntu
-package; a snap installation has its own timer, `snap.certbot.renew.timer`. The
+The second command must show a next run time. The first applies to the Ubuntu
+package. For a snap installation, enable `snap.certbot.renew.timer` instead. The
 required copy hook delivers this selected lineage on renewal; unrelated lineages
 leave Concord certificates and services untouched.
 
