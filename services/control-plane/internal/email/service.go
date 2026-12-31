@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/mail"
 	"net/smtp"
+	"net/textproto"
 	"net/url"
 	"strings"
 	"time"
@@ -35,6 +36,7 @@ const (
 	headerFrom         = "From: "
 	mimeVersion        = "MIME-Version: 1.0\r\n"
 	contentTypeHTML    = "Content-Type: text/html; charset=UTF-8\r\n"
+	forbiddenAddrChars = "\r\n\x00"
 )
 
 // ErrDeliveryNotConfigured is returned for a send when SMTP is unset outside
@@ -104,10 +106,10 @@ func (s *Service) sendTemplatedEmail(to, subject string, tmpl *template.Template
 		return fmt.Errorf("render email template: %w", err)
 	}
 
-	if strings.ContainsAny(s.from, "\r\n\x00") {
+	if strings.ContainsAny(s.from, forbiddenAddrChars) {
 		return fmt.Errorf(errInvalidFromAddr, errors.New("control character in address"))
 	}
-	if strings.ContainsAny(to, "\r\n\x00") {
+	if strings.ContainsAny(to, forbiddenAddrChars) {
 		return fmt.Errorf(errInvalidToAddr, errors.New("control character in address"))
 	}
 
@@ -141,6 +143,43 @@ func (s *Service) SendVerificationCode(to, code string) error {
 		return nil
 	}
 	return s.sendTemplatedEmail(to, "Your Concord verification code", verificationTmpl, map[string]string{"Code": code})
+}
+
+// SendSecurityNotice sends a plain-HTML security alert email without any
+// embedded code, secret, or credential material.
+func (s *Service) SendSecurityNotice(to, subject, message string) error {
+	subject = stripControlChars(subject)
+	if s.devMode {
+		if !s.logCodes {
+			return ErrDeliveryNotConfigured
+		}
+		s.log.Info("DEV MODE — security notice email", "to", to, "subject", subject)
+		return nil
+	}
+	if strings.ContainsAny(s.from, forbiddenAddrChars) {
+		return fmt.Errorf(errInvalidFromAddr, errors.New("control character in address"))
+	}
+	if strings.ContainsAny(to, forbiddenAddrChars) {
+		return fmt.Errorf(errInvalidToAddr, errors.New("control character in address"))
+	}
+	fromAddr, err := mail.ParseAddress(s.from)
+	if err != nil {
+		return fmt.Errorf(errInvalidFromAddr, err)
+	}
+	toAddr, err := mail.ParseAddress(to)
+	if err != nil {
+		return fmt.Errorf(errInvalidToAddr, err)
+	}
+	htmlBody := "<!DOCTYPE html><html><body><h2>" + template.HTMLEscapeString(subject) +
+		"</h2><p>" + template.HTMLEscapeString(message) + "</p></body></html>"
+	msg := headerFrom + fromAddr.String() + "\r\n" +
+		"To: " + toAddr.String() + "\r\n" +
+		"Subject: " + subject + "\r\n" +
+		mimeVersion +
+		contentTypeHTML +
+		"\r\n" +
+		canonicalizeCRLF(htmlBody)
+	return s.sendMail(fromAddr.Address, toAddr.Address, msg)
 }
 
 // SendRecoveryCode sends a 6-digit account recovery code that expires in
@@ -239,6 +278,20 @@ func canonicalAccountErasureToken(value string) bool {
 	return true
 }
 
+// smtpStepError wraps the error of one SMTP step. Of a server's reply it keeps
+// only the code.
+func smtpStepError(step string, err error) error {
+	var reply *textproto.Error
+	if errors.As(err, &reply) {
+		return fmt.Errorf("%s: server answered %d", step, reply.Code)
+	}
+	var malformed textproto.ProtocolError
+	if errors.As(err, &malformed) {
+		return fmt.Errorf("%s: malformed server reply", step)
+	}
+	return fmt.Errorf("%s: %w", step, err)
+}
+
 // sendMail handles the SMTP connection and message delivery.
 func (s *Service) sendMail(from, to, msg string) error {
 	addr := net.JoinHostPort(s.host, fmt.Sprintf("%d", s.port))
@@ -261,13 +314,13 @@ func (s *Service) sendMail(from, to, msg string) error {
 	client, err := smtp.NewClient(conn, s.host)
 	if err != nil {
 		_ = conn.Close()
-		return fmt.Errorf("create SMTP client: %w", err)
+		return smtpStepError("create SMTP client", err)
 	}
 	defer func() { _ = client.Close() }()
 
 	if ok, _ := client.Extension("STARTTLS"); ok {
 		if err := client.StartTLS(tlsCfg); err != nil {
-			return fmt.Errorf("STARTTLS: %w", err)
+			return smtpStepError("STARTTLS", err)
 		}
 	} else {
 		return fmt.Errorf("SMTP server does not support STARTTLS — refusing to send codes over plaintext")
@@ -275,28 +328,31 @@ func (s *Service) sendMail(from, to, msg string) error {
 
 	if s.username != "" {
 		if err := client.Auth(auth); err != nil {
-			return fmt.Errorf("SMTP auth: %w", err)
+			return smtpStepError("SMTP auth", err)
 		}
 	}
 
 	if err := client.Mail(from); err != nil {
-		return fmt.Errorf("SMTP MAIL FROM: %w", err)
+		return smtpStepError("SMTP MAIL FROM", err)
 	}
 	if err := client.Rcpt(to); err != nil {
-		return fmt.Errorf("SMTP RCPT TO: %w", err)
+		return smtpStepError("SMTP RCPT TO", err)
 	}
 	w, err := client.Data()
 	if err != nil {
-		return fmt.Errorf("SMTP DATA: %w", err)
+		return smtpStepError("SMTP DATA", err)
 	}
 	if _, err := w.Write([]byte(msg)); err != nil {
-		return fmt.Errorf("SMTP write: %w", err)
+		return smtpStepError("SMTP write", err)
 	}
 	if err := w.Close(); err != nil {
-		return fmt.Errorf("SMTP close data: %w", err)
+		return smtpStepError("SMTP close data", err)
 	}
 
-	return client.Quit()
+	if err := client.Quit(); err != nil {
+		return smtpStepError("SMTP QUIT", err)
+	}
+	return nil
 }
 
 // SendOwnershipTransferNotification sends an ownership transfer notification to the server owner.

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"errors"
 	"os"
 	"testing"
 
@@ -14,6 +15,10 @@ import (
 // CommitStatement is the statement text OpenFaulty passes to its fault
 // function when a transaction commits.
 const CommitStatement = "COMMIT"
+
+// ErrCommitLost is a CommitStatement fault that commits for real and still
+// reports the error, like a connection that drops before the server's reply.
+var ErrCommitLost = errors.New("commit reply lost")
 
 // OpenFaulty opens a pool on the test database whose connections pass every
 // statement through fail first. A non-nil result is returned to the caller
@@ -87,6 +92,9 @@ type faultTx struct {
 
 func (t *faultTx) Commit() error {
 	if err := t.fail(CommitStatement); err != nil {
+		if errors.Is(err, ErrCommitLost) {
+			return errors.Join(err, t.Tx.Commit())
+		}
 		_ = t.Rollback()
 		return err
 	}

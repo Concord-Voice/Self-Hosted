@@ -8,6 +8,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/erasurehistory"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/loginfamily"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/erasureproof"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/redistest"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/users"
@@ -35,9 +36,10 @@ func (workerAdapterAttempt) Disable(ctx context.Context, tx *sql.Tx, operationID
 }
 func (workerAdapterAttempt) Finish(context.Context, error) {}
 
-func workerAdapterService(db *sql.DB) *erasurehistory.Service {
+func workerAdapterService(t *testing.T, db *sql.DB) *erasurehistory.Service {
 	return &erasurehistory.Service{
-		DB: db,
+		Journal: erasureproof.FencedJournal(t, db),
+		DB:      db,
 		Contract: erasurehistory.Contract{
 			Realm: "worker-adapter", Operator: "test operator", PolicyURL: "https://policy.example.test",
 			CapabilityVersion: "2", DisclosureVersion: "2026-12-26", Key: make([]byte, 32),
@@ -67,6 +69,11 @@ func workerAdapterServer(t *testing.T, db *sql.DB, owner, subject uuid.UUID) (uu
 
 func reviewedWorkerAdapterOperation(t *testing.T, db *sql.DB, subject uuid.UUID, service *erasurehistory.Service) (context.Context, erasurehistory.Review, erasurehistory.Lease) {
 	t.Helper()
+	return reviewedWorkerAdapterChoice(t, db, subject, service, erasurehistory.KeepEligible)
+}
+
+func reviewedWorkerAdapterChoice(t *testing.T, db *sql.DB, subject uuid.UUID, service *erasurehistory.Service, action erasurehistory.Action) (context.Context, erasurehistory.Review, erasurehistory.Lease) {
+	t.Helper()
 	ctx := testdb.ActorContext(context.Background(), t, db, subject.String())
 	actor, ok := loginfamily.AccessIdentityFromContext(ctx)
 	require.True(t, ok)
@@ -83,7 +90,7 @@ func reviewedWorkerAdapterOperation(t *testing.T, db *sql.DB, subject uuid.UUID,
 	review, err := service.Prepare(ctx, actor, erasurehistory.PrepareRequest{
 		PreviewID: preview.PreviewID, Revision: preview.Revision,
 		CapabilityVersion: preview.CapabilityVersion, DisclosureVersion: preview.DisclosureVersion,
-		Action: erasurehistory.KeepEligible, OperationNonce: uuid.New(), ContextDecisions: decisions,
+		Action: action, OperationNonce: uuid.New(), ContextDecisions: decisions,
 	})
 	require.NoError(t, err)
 	_, err = service.Confirm(ctx, actor, erasurehistory.ConfirmRequest{
@@ -118,7 +125,7 @@ func TestAdvanceHistory_TransitionsReviewedServerDMChannelThenEmitsHandoff(t *te
 	peer := testdb.CreateUser(t, db)
 	serverID, channelID := workerAdapterServer(t, db, owner, subject)
 	conversationID := historyDMFixture(t, db, subject, subject, peer)
-	service := workerAdapterService(db)
+	service := workerAdapterService(t, db)
 	ctx, review, lease := reviewedWorkerAdapterOperation(t, db, subject, service)
 	account, resolver := workerAdapterAccount(t, db)
 
@@ -151,7 +158,7 @@ func TestAdvanceHistory_RejectsRosterDriftBeforeServerDeparture(t *testing.T) {
 	subject := testdb.CreateUser(t, db)
 	owner := testdb.CreateUser(t, db)
 	serverID, channelID := workerAdapterServer(t, db, owner, subject)
-	service := workerAdapterService(db)
+	service := workerAdapterService(t, db)
 	ctx, review, lease := reviewedWorkerAdapterOperation(t, db, subject, service)
 	account, resolver := workerAdapterAccount(t, db)
 

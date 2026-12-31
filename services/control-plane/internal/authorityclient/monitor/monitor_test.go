@@ -3,6 +3,7 @@ package monitor
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"slices"
 	"strings"
@@ -499,6 +500,8 @@ func TestAStopReportsNothing(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	f.answer[listPath] = func(http.ResponseWriter, *http.Request) { cancel() }
 	f.m.Pass(ctx)
+	assert.Empty(t, f.signals)
+	f.m.failed(ctx, io.ErrUnexpectedEOF) // a reply that arrived after the stop
 	assert.Empty(t, f.signals)
 	f.pass(t)
 	assert.Equal(t, []string{ClassRead}, f.signals, "control: the same answer while the server runs")

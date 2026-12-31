@@ -15,7 +15,7 @@ import { ServerActions } from "./ServerActions";
 import { server } from "./test/server";
 
 const base = "http://localhost/admin/api/v1/server";
-const id = "0123456789abcdef0123456789abcdef";
+const id = "0123456789abcdef0123456789abcdef"; // pragma: allowlist secret
 const archive = "concord-backup-20261105T010203Z.tar.gz";
 const started = "2026-11-07T06:00:00Z";
 
@@ -559,6 +559,139 @@ describe("ServerActions", () => {
     expect((actionBody.stepup as { handle: string }).handle).toBe(
       stepUpOptions.handle,
     );
+  });
+
+  it.each([
+    ["update_requires_checkout", "Tag updates require a Git checkout"],
+    ["update_requires_signers", "trusted release keys configured"],
+    [
+      "update_check_failed",
+      "could not verify whether this installation can update",
+    ],
+  ])(
+    "explains update prerequisite refusal %s before requesting a security key",
+    async (code, guidance) => {
+      lists();
+      let actionCalls = 0;
+      const get = vi
+        .spyOn(navigator.credentials, "get")
+        .mockResolvedValue(assertionCredential());
+      server.use(
+        http.post(`${base}/stepup`, () =>
+          HttpResponse.json({ error: code }, { status: 409 }),
+        ),
+        http.post(`${base}/actions/update`, () => {
+          actionCalls += 1;
+          return HttpResponse.json(job("running", { action: "update" }), {
+            status: 202,
+          });
+        }),
+      );
+      const { onSessionError } = renderActions();
+      const user = userEvent.setup();
+      await user.type(
+        await screen.findByRole("textbox", { name: "Update to release tag" }),
+        "v0.3.1",
+      );
+      await user.click(screen.getByRole("button", { name: "Update" }));
+
+      expect(await screen.findByText(new RegExp(guidance, "i"))).toBeVisible();
+      expect(get).not.toHaveBeenCalled();
+      expect(actionCalls).toBe(0);
+      expect(onSessionError).not.toHaveBeenCalled();
+    },
+  );
+
+  it("keeps an unknown update prerequisite refusal on the existing fallback", async () => {
+    lists();
+    const get = vi
+      .spyOn(navigator.credentials, "get")
+      .mockResolvedValue(assertionCredential());
+    server.use(
+      http.post(`${base}/stepup`, () =>
+        HttpResponse.json({ error: "update_not_ready_yet" }, { status: 409 }),
+      ),
+    );
+    const { onSessionError } = renderActions();
+    const user = userEvent.setup();
+    await user.type(
+      await screen.findByRole("textbox", { name: "Update to release tag" }),
+      "v0.3.1",
+    );
+    await user.click(screen.getByRole("button", { name: "Update" }));
+
+    expect(await screen.findByText("session error")).toBeVisible();
+    expect(get).not.toHaveBeenCalled();
+    expect(onSessionError).toHaveBeenCalledWith(
+      expect.objectContaining({ code: "update_not_ready_yet", status: 409 }),
+    );
+  });
+
+  it("explains a final update prerequisite refusal after authorization", async () => {
+    lists();
+    let actionBody: Record<string, unknown> | undefined;
+    const get = vi
+      .spyOn(navigator.credentials, "get")
+      .mockResolvedValue(assertionCredential());
+    server.use(
+      http.post(`${base}/stepup`, () => HttpResponse.json(stepUpOptions)),
+      http.post(`${base}/actions/update`, async ({ request }) => {
+        actionBody = (await request.json()) as Record<string, unknown>;
+        return HttpResponse.json(
+          { error: "update_requires_signers" },
+          { status: 409 },
+        );
+      }),
+    );
+    renderActions();
+    const user = userEvent.setup();
+    await user.type(
+      await screen.findByRole("textbox", { name: "Update to release tag" }),
+      "v0.3.1",
+    );
+    await user.click(screen.getByRole("button", { name: "Update" }));
+
+    expect(
+      await screen.findByText(/trusted release keys configured/i),
+    ).toBeVisible();
+    expect(get).toHaveBeenCalledOnce();
+    expect(actionBody).toEqual({
+      tag: "v0.3.1",
+      stepup: { handle: stepUpOptions.handle, assertion: expect.any(Object) },
+    });
+  });
+
+  it("does not report an update started until the action returns a job", async () => {
+    lists();
+    let release: ((value: Response) => void) | undefined;
+    const pending = new Promise<Response>((resolve) => {
+      release = resolve;
+    });
+    server.use(
+      http.post(`${base}/stepup`, () => HttpResponse.json(stepUpOptions)),
+      http.post(`${base}/actions/update`, () => pending),
+      http.get(`${base}/jobs/${id}`, () =>
+        HttpResponse.json(
+          job("succeeded", { action: "update", finished: started }),
+        ),
+      ),
+    );
+    renderActions();
+    const user = userEvent.setup();
+    await user.type(
+      await screen.findByRole("textbox", { name: "Update to release tag" }),
+      "v0.3.1",
+    );
+    await user.click(screen.getByRole("button", { name: "Update" }));
+    await waitFor(() =>
+      expect(navigator.credentials.get).toHaveBeenCalledOnce(),
+    );
+    expect(screen.queryByText("Update started")).toBeNull();
+
+    release?.(
+      HttpResponse.json(job("running", { action: "update" }), { status: 202 }),
+    );
+    expect(await screen.findByText("Update: succeeded")).toBeVisible();
   });
 
   it("locks the buttons while a job runs elsewhere", async () => {

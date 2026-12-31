@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"testing"
 	"time"
@@ -235,7 +236,7 @@ func (registrationConsumeSignal) ProcessPipelineHook(next redis.ProcessPipelineH
 func (h registrationConsumeSignal) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
 	return func(ctx context.Context, cmd redis.Cmder) error {
 		err := next(ctx, cmd)
-		if cmd.Name() == "getdel" {
+		if err == nil && slices.Contains([]string{"getdel", "evalsha", "eval"}, cmd.Name()) {
 			h.consumed <- struct{}{}
 		}
 		return err

@@ -366,3 +366,64 @@ func TestPhoneRestartRequiresConfirmedTerminalCheck(t *testing.T) {
 		})
 	}
 }
+
+// leavingPhoneProvider ends the client's request during each provider call.
+type leavingPhoneProvider struct {
+	*restartPhoneProvider
+	leave context.CancelFunc
+}
+
+func (p *leavingPhoneProvider) Start(ctx context.Context, r phoneverify.StartRequest) (phoneverify.Verification, error) {
+	p.leave()
+	if ctx.Err() != nil {
+		return phoneverify.Verification{}, ctx.Err()
+	}
+	return p.restartPhoneProvider.Start(ctx, r)
+}
+
+func (p *leavingPhoneProvider) Check(ctx context.Context, r phoneverify.CheckRequest) (phoneverify.CheckResult, error) {
+	p.leave()
+	if ctx.Err() != nil {
+		return phoneverify.CheckResult{}, ctx.Err()
+	}
+	return p.restartPhoneProvider.Check(ctx, r)
+}
+
+func (p *leavingPhoneProvider) Cancel(ctx context.Context, r phoneverify.CancelRequest) error {
+	p.leave()
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return p.restartPhoneProvider.Cancel(ctx, r)
+}
+
+// A provider call that has begun is finished and recorded when the client
+// disconnects, so its outcome is known and the number stays usable.
+func TestPhoneProviderCallOutlivesTheRequest(t *testing.T) {
+	f := newRestartFixture(t)
+	provider := &leavingPhoneProvider{restartPhoneProvider: f.provider}
+	engine := phoneReplica(t, f.ts, provider)
+	request := func() (ctx context.Context) {
+		ctx, provider.leave = context.WithCancel(t.Context())
+		t.Cleanup(provider.leave)
+		return ctx
+	}
+	f.expire(t)
+
+	// The client leaves during the cancellation. Nothing is sent for it.
+	_, _ = engine.StartChallenge(request(), f.fresh())
+	require.Len(t, f.provider.cancellations, 1)
+	require.Equal(t, 1, f.provider.starts)
+
+	// The number takes the next send, whose client leaves too.
+	next := f.fresh()
+	op, err := engine.StartChallenge(request(), next)
+	require.NoError(t, err)
+	require.Equal(t, 2, f.provider.starts)
+
+	f.provider.checkStatus = phoneverify.StatusApproved
+	proof, err := engine.CheckChallenge(request(), mfa.PhoneChallengeCheck{UserID: next.UserID, ChallengeJTI: next.ChallengeJTI,
+		CredentialEpoch: next.CredentialEpoch, Purpose: next.Purpose, Code: "123456"})
+	require.NoError(t, err)
+	require.Equal(t, op.ID, proof.OperationID)
+}

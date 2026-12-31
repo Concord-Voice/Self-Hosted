@@ -2,7 +2,7 @@ import { beforeAll, describe, expect, it, vi } from 'vitest';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { access, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer as httpServer, type IncomingMessage } from 'node:http';
-import { createServer as tcpServer, type Socket as NetworkSocket } from 'node:net';
+import { createServer as tcpServer, type AddressInfo, type Socket as NetworkSocket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -1217,6 +1217,8 @@ describe('actual index voice-command runtime boundaries', () => {
       replacement = await application(f.broker.url, f.redis.url, f.cp.url, false, f.broker);
       await vi.waitFor(() => expect(replacement!.result?.code).toBe(1), { timeout: 10_000 });
       expect(replacement.output).not.toContain('Media Plane server started');
+      expect(replacement.output).toContain('voice_command_owner_held');
+      expect(replacement.output).toContain(before.nodeBootId);
       expect(await f.resources.owner()).toEqual(before);
     } finally {
       app?.child.kill('SIGCONT');
@@ -1224,6 +1226,61 @@ describe('actual index voice-command runtime boundaries', () => {
       await f.close();
     }
   }, 22_000);
+
+  it('exits at once on a stop before ownership, even while a dependency hangs', async () => {
+    const f = await runtime();
+    // Accepts the connection and never answers, so startup waits here.
+    const silentRedis = tcpServer(() => {});
+    await new Promise<void>((resolve) => silentRedis.listen(0, '127.0.0.1', resolve));
+    const { port } = silentRedis.address() as AddressInfo;
+    const app = await application(
+      f.broker.url,
+      `redis://127.0.0.1:${port}`,
+      f.cp.url,
+      false,
+      f.broker
+    );
+    try {
+      await vi.waitFor(() => expect(app.output).toContain('Connected to NATS'), {
+        timeout: 10_000,
+      });
+      app.child.kill('SIGTERM');
+      await vi.waitFor(() => expect(app.result, app.output).toEqual({ code: 0, signal: null }), {
+        timeout: 3_000,
+      });
+      expect((await f.resources.owner()).phase).toBe('released');
+    } finally {
+      await app.close();
+      silentRedis.close();
+      await f.close();
+    }
+  }, 20_000);
+
+  it('releases ownership when a stop arrives right after acquisition, and the next process starts', async () => {
+    const f = await runtime();
+    try {
+      const app = await f.start();
+      await vi.waitFor(async () => expect((await f.resources.owner()).phase).toBe('held'), {
+        timeout: 10_000,
+        interval: 1,
+      });
+      app.child.kill('SIGTERM');
+      await vi.waitFor(() => expect(app.result, app.output).toEqual({ code: 0, signal: null }), {
+        timeout: 12_000,
+      });
+      expect((await f.resources.owner()).phase).toBe('released');
+
+      const next = await application(f.broker.url, f.redis.url, f.cp.url, false, f.broker);
+      try {
+        await next.listening();
+        expect((await f.resources.owner()).phase).toBe('held');
+      } finally {
+        await next.close();
+      }
+    } finally {
+      await f.close();
+    }
+  }, 40_000);
 
   it('releases ownership only after the owned native worker physically exits during graceful shutdown', async () => {
     const f = await runtime();

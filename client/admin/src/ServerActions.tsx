@@ -57,6 +57,12 @@ const REFUSALS: Record<string, string> = {
     "That release is older than the one this server runs. The host agent does not move a server back to an older release.",
   running_version_unknown:
     "The host agent cannot read which release this server runs, so it refused the update. Ask a host-root operator to check the VERSION file in the install folder.",
+  update_requires_checkout:
+    "Tag updates require a Git checkout. Follow the update instructions for your package or archive.",
+  update_requires_signers:
+    "This installation has no trusted release keys configured. Ask the server operator to obtain them from the release publisher.",
+  update_check_failed:
+    "The host agent could not verify whether this installation can update. Check that the agent and CLI come from the matching release, then try again.",
   stepup_unavailable:
     "The host agent could not start a security key check. Try again shortly. If this keeps happening, ask a host operator to check that the agent is running.",
   audit_unavailable:
@@ -261,8 +267,8 @@ export function ServerActions({
     setError(null);
     try {
       const body: Record<string, unknown> = { ...args };
-      setStatus("Touch your security key to confirm");
       const challenge = await serverWriteApi.stepUp(action, args);
+      setStatus("Touch your security key to confirm");
       const credential = await navigator.credentials.get({
         publicKey: decodeRequestOptions(challenge.publicKey),
       });
@@ -272,9 +278,9 @@ export function ServerActions({
         handle: challenge.handle,
         assertion: encodeAssertion(credential as PublicKeyCredential),
       };
-      setStatus(`${ACTION_LABELS[action]} started`);
       const job = await serverWriteApi.run(action, body);
       setCurrent(job);
+      setStatus(`${ACTION_LABELS[action]} started`);
       follow(job.id);
     } catch (cause) {
       setStatus("");
@@ -326,8 +332,8 @@ export function ServerActions({
         <div>
           <h2 id="server-actions-title">Actions</h2>
           <p>
-            One action runs at a time. Every action asks for your security key
-            and is audited.
+            One action runs at a time. Confirm each action with your security
+            key. The host agent records each request.
           </p>
         </div>
       </div>
@@ -375,7 +381,9 @@ export function ServerActions({
         </button>
       </form>
       <p className="server-help" id="server-update-help">
-        The host installs only a tag signed by a Concord release key.
+        Tag updates require a prepared source checkout and trusted Concord
+        release keys. Package and archive installations use their matching
+        release procedure.
       </p>
       <form
         className="series-controls server-log-controls"
