@@ -116,6 +116,102 @@ func started(t *testing.T, rec *httptest.ResponseRecorder) Job {
 	return j
 }
 
+func runnerArgs(f *fakeRunner) [][]string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([][]string(nil), f.args...)
+}
+
+func setRunnerOutput(f *fakeRunner, output string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.checkOut = output
+}
+
+func setRunnerOutputs(f *fakeRunner, outputs ...string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.checkOut = ""
+	f.checkOutputs = append([]string(nil), outputs...)
+}
+
+func TestUpdateEligibilityRefusesBeforeProofWithoutSpendingBackup(t *testing.T) {
+	for _, reason := range []string{"update_requires_checkout", "update_requires_signers", "update_check_failed"} {
+		t.Run(reason, func(t *testing.T) {
+			output := reason + "\n"
+			if reason == "update_check_failed" {
+				output = "not-a-recognized-update-check-result\n"
+			}
+			runner := &fakeRunner{}
+			server, _ := writeServer(t, runner)
+			probe, ok := server.run.(*fakeRunner)
+			require.True(t, ok)
+			setRunnerOutput(probe, output)
+			verifier, ok := server.authorizations.webauthn.(*fakeAgentWebAuthn)
+			require.True(t, ok)
+
+			begin := postBegin(t, server, "update", `{"tag":"v1.2.3"}`)
+			require.Equal(t, http.StatusConflict, begin.Code)
+			require.Contains(t, begin.Body.String(), reason)
+			require.Zero(t, verifier.begins, "a rejected update must not ask for a security key")
+			require.Equal(t, [][]string{{"update", "--check"}}, runnerArgs(probe))
+			require.Empty(t, server.writes.list)
+			_, found, err := server.writes.backupAdmissionTimestamp()
+			require.NoError(t, err)
+			require.False(t, found, "a rejected update must leave backup available")
+
+			// Backup is still admitted immediately. Its runner output is irrelevant.
+			job := started(t, postAuthorized(t, server, "/v1/actions/backup", ""))
+			waitJob(t, server, job.ID)
+			args := runnerArgs(runner)
+			require.Equal(t, []string{"backup", "--json"}, args[len(args)-1])
+		})
+	}
+}
+
+func TestUpdateEligibilityIsRecheckedAfterProofBeforeAdmission(t *testing.T) {
+	for _, reason := range []string{"update_requires_checkout", "update_requires_signers", "update_check_failed"} {
+		t.Run(reason, func(t *testing.T) {
+			runner := &fakeRunner{}
+			server, _ := writeServer(t, runner)
+			probe, ok := server.run.(*fakeRunner)
+			require.True(t, ok)
+			output := reason + "\n"
+			if reason == "update_check_failed" {
+				output = "not-a-recognized-update-check-result\n"
+			}
+			// Begin and the advisory handler gate both see ready. The last response
+			// changes before start's locked admission check, after proof verification.
+			setRunnerOutputs(probe, "ready\n", "ready\n", output)
+			list, err := server.authorizations.authorizers.List()
+			require.NoError(t, err)
+			handle, _, err := server.authorizations.Begin(list[0].AdminID, "update", actionRequest{Tag: "v1.2.3"})
+			require.NoError(t, err)
+
+			rec := post(t, server, "/v1/actions/update", fmt.Sprintf(`{"handle":%q,"assertion":{"test":true}}`, handle))
+			require.Equal(t, http.StatusConflict, rec.Code)
+			require.Contains(t, rec.Body.String(), reason)
+			verifier, ok := server.authorizations.webauthn.(*fakeAgentWebAuthn)
+			require.True(t, ok)
+			require.Equal(t, 1, verifier.finishes, "start's locked admission check runs after proof verification")
+			require.Equal(t, [][]string{{"update", "--check"}, {"update", "--check"}, {"update", "--check"}}, runnerArgs(probe))
+			require.Empty(t, server.writes.list)
+			_, err = os.Stat(server.writes.marker)
+			require.ErrorIs(t, err, os.ErrNotExist)
+			_, found, err := server.writes.backupAdmissionTimestamp()
+			require.NoError(t, err)
+			require.False(t, found)
+			lines := readAuditLines(t, server.audit.path)
+			require.Len(t, lines, 1)
+			require.Equal(t, "request_refused", lines[0]["reason_code"])
+
+			backup := started(t, postAuthorized(t, server, "/v1/actions/backup", ""))
+			waitJob(t, server, backup.ID)
+			require.Len(t, server.writes.list, 1)
+		})
+	}
+}
+
 func TestWritesOffByDefault(t *testing.T) {
 	s := NewServer(&fakeRunner{})
 	for _, p := range []string{"/v1/actions/start", "/v1/jobs"} {

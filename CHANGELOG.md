@@ -40,6 +40,7 @@ An authenticator app can now be replaced without turning MFA off, also with a ba
 ### Changed
 
 - **Backup and recovery:** Backup, restore, control-plane rebuild and server start now refuse to run when the database holds staged account-erasure records or, in the self-host wrapper, when a recovery marker is present. An interrupted restore can be retried with the same archive or another verified backup of the same release. The erasure choice itself stays disabled, so a server without staged records is not affected. [#911](https://github.com/Concord-Voice/Self-Hosted/pull/911)
+- **Host Agent:** The console now explains when a tag update needs a Git checkout or release keys. A failed prerequisite check leaves the backup schedule unchanged.
 
 ### Fixed
 

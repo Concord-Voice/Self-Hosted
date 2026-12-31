@@ -293,6 +293,8 @@ Verbs:
                verify the archive matches this release, storage mode and .env,
                stop the stack, restore the database (and bundled MinIO data),
                then run up and health
+  update --check
+               check the local checkout and release keys without fetching a tag
   update --to TAG --confirm [--json]
                fetch TAG, verify its signature against release-signers (no key
                configured = every tag refused), back up, switch, then up + health
