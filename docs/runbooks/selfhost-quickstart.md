@@ -4,7 +4,9 @@
 
 ## Verify the release
 
-Sign in to GitHub CLI and run these commands from an empty directory. Continue after all attestations and checksums pass.
+The copy of this guide inside an archive names the release before it. For the version, commit and checksum of a newer release, use this guide on the `main` branch or that release's page.
+
+These commands need a signed-in GitHub CLI. If you don't want a GitHub login on the server, run them on another computer, copy the three verified files to the server, and run `sha256sum -c SHA256SUMS` there again. Start from an empty directory. Continue after all attestations and checksums pass.
 
 ```sh
 (
@@ -38,6 +40,8 @@ cd concord-selfhost-0.7.2
 
 After preflight passes, run `./infrastructure/deploy/install-selfhost.sh` for the interactive setup. The protected run used `./infrastructure/deploy/install-selfhost.sh --env-file /path/to/answers.env` with a mode-0600 answer file, local TLS and bundled storage. Use your own values for the hostname, network and configuration. The installer prints certificate, nginx and security-event logging setup. Complete those steps before startup and keep the self-signed TLS mode on a trusted local network.
 
+The installer asks for a mail server (SMTP) and does not continue without one. To run without email, enter a placeholder host such as `smtp.invalid`. Then change the `EMAIL_POLICY=optional` line in the root `.env` to `EMAIL_POLICY=disabled` before the first `up`. Keep the `SMTP_HOST` and `SMTP_FROM` values there, because Compose refuses empty ones. The server sends no email in that mode. See [registration and email policies](self-hosted-registration-and-recovery.md).
+
 The control plane connects to the database as a runtime role that cannot change the schema. A one-shot container runs the migrations as the database owner before each control-plane start. The owner password is not in `.env`: it is kept in two 0400 files under `/etc/concord-db/secrets`, owned by the postgres and control-plane container users. The installer runs as your user and cannot create those files, so it prints one root command for them. Run it once before the first `up`. It is safe to run again: a second run keeps the existing files and changes nothing.
 
 ```sh
@@ -52,6 +56,14 @@ The authenticated broker requires Python 3, `flock` and OpenSSL with Ed25519 and
 ./infrastructure/deploy/concord-selfhost up
 ./infrastructure/deploy/concord-selfhost health
 ```
+
+From v0.7.2, nobody can register without a one-time invite. Create the first owner's invite on the server, then use the code to register your own account:
+
+```sh
+docker exec concordvoice-control-plane ./main admin service-invite issue --kind owner_bootstrap --ttl 24h --note "initial owner"
+```
+
+The code is shown once. To invite other people, see [service admission invites](service-admission-invites.md).
 
 ## Acceptance scope
 
@@ -258,6 +270,8 @@ The update from v0.5.0 to v0.6.0, and the rollback to v0.5.0 with its backup, [p
 The update from v0.6.0 to v0.7.2 [passed](selfhost-release.md#v072-acceptance) on a disposable guest. Going back to v0.6.0 was not tested. For v0.7.2, do or check these things first:
 
 - Keep a rollback point: a backup plus a copy of the NATS volume ([how](selfhost-backup-restore.md#before-the-update-keep-a-rollback-point)). After v0.7.2 has started once, v0.6.0 refuses to start on that database. The only way back is to restore the rollback point on v0.6.0 in a fresh database, which loses everything newer ([migration 000289](selfhost-backup-restore.md#migration-000289-sign-in-without-the-password)).
+- The nginx site file changes. Prepare the new one for the same domain and client-IP mode before you stop the server ([step 2](selfhost-archive-update.md#prepare-the-maintenance-window)), and install it before the first `up` of v0.7.2: `sudo nginx -t`, then `sudo systemctl reload nginx`. Keep the old file.
+- Plan about 20 minutes. On a small public test server, v0.6.0's `stop` took nearly 3 minutes and the first `up` of v0.7.2 about 8. Don't interrupt them.
 - Provision the broker once as root, with the command that `up` prints (see [Broker authentication](#broker-authentication)).
 - Ask everyone to update to Concord Desktop 0.7.0 and the matching phone app. An account moves to the new sign-in the first time it signs in with one of them. It is then signed out on every device, and older apps can no longer sign in to it.
 - Check your secrets against the [secret requirements](#environment-and-secret-requirements). The control plane and the media plane refuse to start with one that is too short or still holds a value from `.env.example`. Two of them need more than an edit of `.env`: a new database owner password must also be set in PostgreSQL (`POSTGRES_APP_PASSWORD` must be 64 lowercase hex characters, and `up` sets it for you), and a new `MFA_ENCRYPTION_KEY` needs the old one kept until [`mfa-rekey`](phone-mfa.md) finishes. Leave `owner-password-in-secret-file` as it is.
@@ -391,7 +405,7 @@ supplies no restart or deployment authorization.
 
 ## TLS
 
-Run the certificate provisioning command printed by the installer before testing and starting nginx. Keep self-signed certificates on a trusted local network. Before public use, verify certificate issuance, renewal and Desktop system-CA trust separately.
+Run the certificate provisioning command printed by the installer before you install the Concord Voice virtual host. For Let's Encrypt, nginx's default site must already answer on port 80: run `sudo systemctl enable --now nginx` first. Check the email address in the printed command and replace it if nobody reads that mailbox. Then check that [automatic renewal](self-hosted-tls.md#letsencrypt-acme-for-domain-holders) is on. Keep self-signed certificates on a trusted local network. Before public use, verify certificate issuance, renewal and Desktop system-CA trust separately.
 
 ## Service identity and client compatibility descriptor
 
