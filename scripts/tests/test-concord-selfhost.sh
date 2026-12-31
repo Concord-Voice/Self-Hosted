@@ -861,13 +861,16 @@ if [[ "${STUB_TRACK_SELFHOST_STOP:-}" == 1 && "$*" == \
   [[ ! -e "$SELFHOST_VOICE_STATE/media-created" ]] || printf '%s\n' aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
   exit 0
 fi
-if [[ "${1:-}" == inspect && "$*" == *'--type container --format {{.State.Status}} '* ]]; then
+if [[ "${1:-}" == inspect && "$*" == *'--type container --format {{.State.Status}}'* ]]; then
+  # The crash check reads the health after the status; a present media serves.
+  health=''
+  [[ "$*" != *'{{.State.Status}}/'* ]] || health=/healthy
   if [[ "${STUB_TRACK_SELFHOST_STOP:-}" == 1 && ( -e "$SELFHOST_VOICE_STATE/stack-stopped" \
     || ( "${*: -1}" == aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
       && -e "$SELFHOST_VOICE_STATE/media-stopped" ) ) ]]; then
-    printf '%s\n' exited
+    printf '%s\n' "exited$health"
   else
-    printf '%s\n' running
+    printf '%s\n' "running$health"
   fi
   exit 0
 fi
