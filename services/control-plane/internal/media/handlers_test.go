@@ -2166,7 +2166,16 @@ func TestDeleteMediaWaitsForServerDeletionWithoutHoldingTheFile(t *testing.T) {
 
 	deletion, err := ts.db.BeginTx(t.Context(), nil)
 	require.NoError(t, err)
-	defer func() { _ = deletion.Rollback() }()
+	t.Cleanup(func() { _ = deletion.Rollback() })
+	code, done := 0, make(chan struct{})
+	join := func() {
+		_ = deletion.Rollback() // releases the waiter; a no-op after Commit
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Error("file deletion did not finish after the server deletion ended")
+		}
+	}
 	_, err = deletion.Exec(`SELECT 1 FROM channels WHERE server_id = $1 FOR UPDATE`, serverID)
 	require.NoError(t, err)
 	_, err = deletion.Exec(`DELETE FROM server_members WHERE server_id = $1`, serverID)
@@ -2174,17 +2183,22 @@ func TestDeleteMediaWaitsForServerDeletionWithoutHoldingTheFile(t *testing.T) {
 	var txID int64
 	require.NoError(t, deletion.QueryRow(`SELECT txid_current()`).Scan(&txID))
 
-	code := make(chan int, 1)
+	probe, err := sql.Open("postgres", testdb.DatabaseURL())
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, probe.Close()) })
 	go func() {
-		code <- ts.doJSON(ts.handler.DeleteMedia, http.MethodDelete, pathMediaPrefix+fileID, uploader, gin.Params{{Key: "file_id", Value: fileID}}).Code
+		defer close(done)
+		code = ts.doJSON(ts.handler.DeleteMedia, http.MethodDelete, pathMediaPrefix+fileID, uploader, gin.Params{{Key: "file_id", Value: fileID}}).Code
 	}()
-	testdb.WaitForRowLockWaiter(t, ts.db, txID)
+	t.Cleanup(join)
+	testdb.WaitForRowLockWaiter(t, probe, txID)
 	_, err = deletion.Exec(`SELECT 1 FROM media_files WHERE id = $1 FOR UPDATE NOWAIT`, fileID)
 	require.NoError(t, err, "the waiting file deletion must not hold the file")
 	_, err = deletion.Exec(`DELETE FROM servers WHERE id = $1`, serverID)
 	require.NoError(t, err)
 	require.NoError(t, deletion.Commit())
-	require.Equal(t, http.StatusNotFound, <-code)
+	join()
+	require.Equal(t, http.StatusNotFound, code)
 }
 
 func TestDeleteMediaWaitsForConcurrentMembershipRevocation(t *testing.T) {

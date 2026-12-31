@@ -2,9 +2,9 @@ package media
 
 import "testing"
 
-// The orphan queue is the record of LAST resort for a completed object whose
-// metadata write and delete both failed: no sweep can see it, and no database
-// row points at it. An entry that does not say WHICH backend holds the object
+// The orphan queue records a completed object whose metadata write and delete
+// both failed: no database row points at it, and OrphanReaper reclaims it only
+// if it can resolve the backend. An entry that does not say WHICH backend holds the object
 // is therefore not a lesser record, it is a useless one after the Wave C flip
 // -- an S3 DELETE of a key absent from the target bucket returns SUCCESS, so a
 // drainer working from a bare key would report a reclamation that never

@@ -30,10 +30,12 @@ belongs in it, and write it if the section has none. Do not edit the
 
 ## [Prerelease]
 
+This release fixes two rare problems with attachments.
+
 ### Fixed
 
-- **Attachments:** An uploaded file could lose its content when the database saved it but the reply to the server was lost. The server now keeps the content, and the daily cleanup removes it if the file was not saved.
-- **Attachments:** Deleting a server while a member deleted one of their files in it could make one of the two fail. File deletion now waits for the server deletion.
+- **Attachments:** An uploaded file could lose its content when the database saved it but the reply to the server was lost, or when the app finished the same upload twice. The server now keeps the content, and the daily cleanup removes it if the file was not saved.
+- **Attachments:** Deleting a server while a member deleted one of their files in it could make one of the two fail. They now wait for each other.
 
 ## [0.7.2] - 2026-12-30
 

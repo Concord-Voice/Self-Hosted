@@ -159,8 +159,9 @@ func attachIngressKey(sessionID string) string {
 // write failed and whose delete then also failed.
 //
 // Neither the session sweeper nor the bucket lifecycle rule can find them: both
-// see only INCOMPLETE uploads. OrphanReaper finds them from the bucket after a
-// day; this list retries sooner.
+// see only INCOMPLETE uploads. OrphanReaper reclaims them from the bucket after a
+// day if it can resolve the backend. Nothing drains this list yet: it is the
+// record for an operator.
 const orphanedObjectsKey = "attach_orphaned_objects"
 
 // orphanedObjectEntry encodes one queue entry as the PAIR that identifies the
@@ -171,8 +172,8 @@ const orphanedObjectsKey = "attach_orphaned_objects"
 // failure mode is silent: an S3 DELETE of a key that is absent from the target
 // bucket returns SUCCESS, so whoever eventually drains this list would record
 // a reclamation that never happened and leave the real blob behind forever.
-// This queue is the record of LAST resort -- no sweep can see a completed
-// object -- so an ambiguous entry defeats its whole purpose.
+// This queue is the only record when OrphanReaper cannot resolve the backend, so
+// an ambiguous entry defeats its whole purpose.
 //
 // Encoding is deliberately backward-compatible rather than versioned: the
 // legacy backend emits the bare key, byte-identical to every entry this queue
@@ -1438,7 +1439,7 @@ func (h *Handler) CommitUploadSession(c *gin.Context) {
 			c.JSON(http.StatusUnauthorized, gin.H{"error": "Authentication required"})
 			return
 		}
-		h.log.Error("Failed to record attachment metadata", "error", err, "user_id", userID)
+		h.log.Error("Failed to record attachment metadata", "error", err, "user_id", userID, "file_id", sess.fileID)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to record file metadata"})
 		return
 	}
@@ -1492,13 +1493,13 @@ func reconcileParts(stored []storage.ObjectPartInfo, sess *uploadSession) ([]sto
 // abandonCommittedObject deletes the just-completed object after the metadata
 // write failed. The delete is detached because the metadata write can fail
 // precisely BECAUSE the request context was cancelled, and a cleanup on that
-// same context would leave the blob behind for a day (#2201). An object whose
-// commit outcome is unknown stays: its row may be live, and OrphanReaper
-// reclaims it after 24 hours if it is not.
+// same context would leave the blob behind for a day (#2201). An object
+// whose row may be live stays; OrphanReaper reclaims it after 24 hours if there
+// is none.
 func (h *Handler) abandonCommittedObject(c *gin.Context, rdb *redis.Client, sess *uploadSession, cause error) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(c.Request.Context()), 10*time.Second)
 	defer cancel()
-	if errors.Is(cause, errAttachmentCommit) {
+	if errors.Is(cause, errAttachmentMayExist) {
 		h.dropSessionKeys(ctx, rdb, sess)
 		return
 	}
@@ -1506,24 +1507,23 @@ func (h *Handler) abandonCommittedObject(c *gin.Context, rdb *redis.Client, sess
 	if err != nil {
 		// Unresolvable backend: the object cannot be deleted here at all, so go
 		// straight to the durable queue rather than losing the record.
-		h.log.Error("Orphaned attachment object could not be deleted; queued for retry",
+		h.log.Error("Orphaned attachment object could not be deleted; recording it",
 			"error", err, "storage_key", sess.storageKey)
 		if qErr := rdb.RPush(ctx, orphanedObjectsKey, orphanedObjectEntry(sess.backend, sess.storageKey)).Err(); qErr != nil {
-			h.log.Error("Orphaned attachment object is UNRECLAIMABLE: neither deleted nor queued",
+			h.log.Error("Orphaned attachment object could be neither deleted nor recorded",
 				"error", qErr, "storage_key", sess.storageKey)
 		}
 		h.dropSessionKeys(ctx, rdb, sess)
 		return
 	}
 	if err := store.DeleteObject(ctx, sess.storageKey); err != nil {
-		// Queue it for an early retry: the user, having received a 500, will
-		// retry and make a second blob.
-		h.log.Error("Orphaned attachment object could not be deleted; queued for retry",
+		// Record it: OrphanReaper tries again once the object is a day old.
+		h.log.Error("Orphaned attachment object could not be deleted; recording it",
 			"error", err, "storage_key", sess.storageKey)
 		if qErr := rdb.RPush(ctx, orphanedObjectsKey, orphanedObjectEntry(sess.backend, sess.storageKey)).Err(); qErr != nil {
-			// Distinct, alertable message: "delete failed, queued" and
-			// "unreclaimable" are different operational events.
-			h.log.Error("Orphaned attachment object is UNRECLAIMABLE: neither deleted nor queued",
+			// Distinct, alertable message: a failed delete and a lost record
+			// are different operational events.
+			h.log.Error("Orphaned attachment object could be neither deleted nor recorded",
 				"error", qErr, "storage_key", sess.storageKey)
 		}
 	}

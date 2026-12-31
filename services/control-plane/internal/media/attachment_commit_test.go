@@ -6,13 +6,14 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/lib/pq"
 	"github.com/stretchr/testify/require"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
 )
 
-// attachmentCommitOutcomes are the ways recording an attachment can fail.
-// Only a failure before COMMIT proves that no row refers to the object.
+// attachmentCommitOutcomes are the ways recording an attachment can fail. The
+// object may go only when no row can refer to it.
 var attachmentCommitOutcomes = []struct {
 	name, query string
 	err         error
@@ -21,10 +22,11 @@ var attachmentCommitOutcomes = []struct {
 }{
 	{"commit reply lost", testdb.CommitStatement, testdb.ErrCommitLost, 1, true},
 	{"commit failed", testdb.CommitStatement, errors.New("injected"), 0, true},
+	{"row already recorded", "INSERT INTO media_files", &pq.Error{Code: "23505"}, 0, true},
 	{"insert failed", "INSERT INTO media_files", errors.New("injected"), 0, false},
 }
 
-func TestUploadAttachmentKeepsObjectWhenCommitOutcomeIsUnknown(t *testing.T) {
+func TestUploadAttachmentKeepsObjectWhenRowMayExist(t *testing.T) {
 	for _, tc := range attachmentCommitOutcomes {
 		t.Run(tc.name, func(t *testing.T) {
 			ts := setupMediaTest(t)
@@ -46,7 +48,7 @@ func TestUploadAttachmentKeepsObjectWhenCommitOutcomeIsUnknown(t *testing.T) {
 	}
 }
 
-func TestUploadSessionKeepsObjectWhenCommitOutcomeIsUnknown(t *testing.T) {
+func TestUploadSessionKeepsObjectWhenRowMayExist(t *testing.T) {
 	for _, tc := range attachmentCommitOutcomes {
 		t.Run(tc.name, func(t *testing.T) {
 			ss := setupSessionTest(t)

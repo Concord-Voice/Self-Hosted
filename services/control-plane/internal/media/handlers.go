@@ -25,6 +25,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"github.com/lib/pq"
 	"github.com/redis/go-redis/v9"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/age"
@@ -528,7 +529,7 @@ func (h *Handler) UploadAttachment(c *gin.Context) {
 			c.JSON(http.StatusUnauthorized, gin.H{"error": "Authentication required"})
 			return
 		}
-		h.log.Error("Failed to record attachment metadata", "error", err, "user_id", userID)
+		h.log.Error("Failed to record attachment metadata", "error", err, "user_id", userID, "file_id", fileID)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to record file metadata"})
 		return
 	}
@@ -546,11 +547,10 @@ func (h *Handler) UploadAttachment(c *gin.Context) {
 
 // deleteUnrecordedAttachment deletes a just-uploaded object after its metadata
 // write failed. The delete is detached because that write can fail precisely
-// BECAUSE the request context was canceled (#2201). An object whose commit
-// outcome is unknown stays: its row may be live, and OrphanReaper reclaims it
-// after 24 hours if it is not.
+// BECAUSE the request context was canceled (#2201). An object whose row
+// may be live stays; OrphanReaper reclaims it after 24 hours if there is none.
 func (h *Handler) deleteUnrecordedAttachment(c *gin.Context, store ObjectStore, storageKey string, cause error) {
-	if errors.Is(cause, errAttachmentCommit) {
+	if errors.Is(cause, errAttachmentMayExist) {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(c.Request.Context()), 10*time.Second)
@@ -2460,9 +2460,11 @@ type attachmentParams struct {
 	storageBackend string
 }
 
-// errAttachmentCommit marks a metadata commit that returned an error. The
-// database may still have committed the row, so its object must not be deleted.
-var errAttachmentCommit = errors.New("attachment commit outcome unknown")
+// errAttachmentMayExist marks a metadata write that failed although a row for
+// the object may be live, so the object must not be deleted. Either COMMIT
+// returned an error, or an overlapping commit of the same upload session
+// already recorded the row.
+var errAttachmentMayExist = errors.New("attachment row may exist")
 
 func createAttachmentRecord(h *Handler, c *gin.Context, p attachmentParams) error {
 	var chID, convID interface{}
@@ -2501,10 +2503,14 @@ func createAttachmentRecord(h *Handler, c *gin.Context, p attachmentParams) erro
 	}
 	if _, err := tx.ExecContext(ctx, insertQuery, p.fileID, p.userID, string(p.fileType), MediaTierE2EE,
 		p.mimeType, p.fileSize, p.storageKey, p.keyVersion, chID, convID, backend); err != nil {
+		var pqErr *pq.Error
+		if errors.As(err, &pqErr) && pqErr.Code == "23505" {
+			return fmt.Errorf("%w: %w", errAttachmentMayExist, err)
+		}
 		return err
 	}
 	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("%w: %w", errAttachmentCommit, err)
+		return fmt.Errorf("%w: %w", errAttachmentMayExist, err)
 	}
 	return nil
 }
