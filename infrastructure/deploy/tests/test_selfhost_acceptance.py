@@ -142,7 +142,7 @@ class _OwnedExecutor:
         # root has prepared the owner secret files.
         self.db_secrets_ready = False
         self.nats_credentials_ready = False
-        self.env_db_lines = (f"POSTGRES_PASSWORD=owner-password-in-secret-file\n"
+        self.env_db_lines = (f"POSTGRES_PASSWORD=owner-password-in-secret-file\n"  # pragma: allowlist secret
                              f"POSTGRES_APP_PASSWORD={self.APP_PASSWORD}\n")
         self.role_attributes = "f|f|f|f|f|t"
         self.ddl_probe_result = self._result(1, "", "ERROR:  42501: permission denied for schema public\n")
@@ -479,7 +479,7 @@ class _OwnedExecutor:
                 raise self.dependency_snapshot_result
             return finish(self.dependency_snapshot_result)
         if argv[:2] == ["docker", "logs"]:
-            if argv != ["docker", "logs", "--tail=20", "concordvoice-media-plane"] or timeout != 8:
+            if argv != ["docker", "logs", "--tail=20", "concordvoice-media-plane"] or timeout != 150:
                 raise AssertionError("startup logs must be a bounded read of the selected media container")
             self.events.append(("startup-diagnostic", "logs"))
             if isinstance(self.startup_logs_result, Exception):
@@ -488,7 +488,7 @@ class _OwnedExecutor:
         if (argv[:2] == ["docker", "inspect"] and
                 argv[-1:] == ["concordvoice-media-plane"] and
                 "--format" in argv and "state" in argv[argv.index("--format") + 1]):
-            if timeout != 8 or argv[2:4] != ["--type", "container"]:
+            if timeout != 150 or argv[2:4] != ["--type", "container"]:
                 raise AssertionError("startup inspect must be a bounded container-only read")
             self.events.append(("startup-diagnostic", "inspect"))
             if isinstance(self.startup_inspect_result, Exception):
@@ -2891,7 +2891,7 @@ verb_logs "$@"
         with mock.patch.object(acceptance, "time", clock):
             result = self.run_admitted()
         shutdowns = [(verb, timeout) for verb, timeout in self.executor.wrapper_timeouts if verb in {"stop", "down"}]
-        self.assertEqual(shutdowns, [("stop", 180), ("down", 180)])
+        self.assertEqual(shutdowns, [("stop", 360), ("down", 360)])
         for verb, timeout in self.executor.wrapper_timeouts:
             if verb in {"health", "status", "unknown"}:
                 self.assertEqual(timeout, 30)
@@ -3899,9 +3899,9 @@ class AttestedBundleAcceptanceTests(_PublicBundleAcceptanceFixture, unittest.Tes
                                   "status": "FAIL", "code": "DB_ROLES_INVALID"})
 
     def test_fresh_install_refuses_a_missing_or_malformed_runtime_password(self):
-        for lines in ("POSTGRES_PASSWORD=owner-password-in-secret-file\nPOSTGRES_APP_PASSWORD=short\n",
-                      "POSTGRES_PASSWORD=owner-password-in-secret-file\n",
-                      "POSTGRES_PASSWORD=owner-password-in-secret-file\n"
+        for lines in ("POSTGRES_PASSWORD=owner-password-in-secret-file\nPOSTGRES_APP_PASSWORD=short\n",  # pragma: allowlist secret
+                      "POSTGRES_PASSWORD=owner-password-in-secret-file\n",  # pragma: allowlist secret
+                      "POSTGRES_PASSWORD=owner-password-in-secret-file\n"  # pragma: allowlist secret
                       f"POSTGRES_APP_PASSWORD={'5' * 64}\nPOSTGRES_APP_PASSWORD={'6' * 64}\n",
                       f"POSTGRES_PASSWORD=owner-password-in-secret-file\nexport POSTGRES_APP_PASSWORD={'5' * 64}\n"):
             with self.subTest(lines=lines):
@@ -4487,8 +4487,8 @@ class AttestedBundleAcceptanceTests(_PublicBundleAcceptanceFixture, unittest.Tes
              mock.patch.object(acceptance.AcceptanceRunner, "run", observe_failure), \
              mock.patch("sys.stdout", stdout), mock.patch("sys.stderr", stderr):
             self.assertEqual(self.invoke_bundle(), 1)
-        self.assertEqual(observed, [("startup", 8980), ("inspect", 8), ("logs", 8)],
-                         "attested initial startup must reserve 20 seconds for owned media diagnostics")
+        self.assertEqual(observed, [("startup", 8680), ("inspect", 150), ("logs", 150)],
+                         "attested initial startup must reserve 320 seconds for owned media diagnostics")
         self.assertEqual(errors, [("COMMAND_FAILED", 124)])
         record = self.record()
         self.assertEqual([check["assertion"] for check in record["checks"] if check["status"] == "FAIL"],
@@ -4522,11 +4522,11 @@ class AttestedBundleAcceptanceTests(_PublicBundleAcceptanceFixture, unittest.Tes
         with mock.patch.object(acceptance.time, "monotonic", side_effect=lambda: clock), \
              mock.patch.object(self.executor, "run", side_effect=timed_run):
             self.assertNotEqual(self.invoke_bundle(), 0)
-        self.assertEqual(startup_budgets, [8980, 5400, 1800])
+        self.assertEqual(startup_budgets, [8680, 5400, 1800])
         self.assertTrue(any(row["assertion"] == "startup_timeout" and row["status"] == "FAIL"
                             for row in self.record()["checks"]))
         self.assertEqual([timeout for verb, timeout in self.executor.wrapper_timeouts
-                          if verb in {"stop", "down"}], [180, 180])
+                          if verb in {"stop", "down"}], [360, 360])
 
     def test_attested_valid_install_clips_its_timeout_to_the_shared_remaining_budget(self):
         self.make_bundle()
