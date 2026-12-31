@@ -962,12 +962,12 @@ function registerJoinRoomHandler(
 }
 
 async function main() {
-  // A stop can arrive before startup ends. Hold it until the graceful shutdown
-  // below exists: a stop lost here ends in SIGKILL, and a killed process keeps
-  // voice command ownership, so no later process can start.
-  let stopRequested = false;
+  // A stop can arrive before startup ends. Until this process asks for voice
+  // command ownership it has nothing to release, so it exits at once. Waiting
+  // could outlast the container grace period, for example on a Redis outage.
   let requestStop = (): void => {
-    stopRequested = true;
+    logger.info('Stopped during startup, before voice command ownership');
+    process.exit(0);
   };
   const onStopSignal = (): void => requestStop();
   process.on('SIGTERM', onStopSignal);
@@ -2498,6 +2498,12 @@ async function main() {
   // Confirm every core/request enforcement subscriber before acquiring the
   // durable owner and binding HTTP. Partial installation is a startup failure.
   await natsService.confirmRequiredSubscriptions();
+  // From here a stop waits for the graceful shutdown below, which releases
+  // ownership. A process killed while it holds ownership blocks every later one.
+  let stopRequested = false;
+  requestStop = () => {
+    stopRequested = true;
+  };
   // Ownership and the required durable consumer are established before listen.
   try {
     await natsService.startVoiceCommandConsumer({

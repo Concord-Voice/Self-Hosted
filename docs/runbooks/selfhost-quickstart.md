@@ -195,7 +195,7 @@ If `up` fails before the media plane finishes starting, the media plane can be l
 
 ### Recover voice after a forced stop
 
-If the media plane is killed instead of stopped, it cannot release its ownership of voice commands. The next media plane then refuses to start, and its log contains `voice_command_owner_held`. Restarting does not clear this. Ownership has no time limit, because the server cannot know that the old process is gone. You confirm that yourself:
+If the media plane is killed, or exits with an error before it can release, it keeps its ownership of voice commands. The next media plane then refuses to start, and its log contains `voice_command_owner_held`. Restarting does not clear this. Ownership has no time limit, because the server cannot know that the old process is gone. You confirm that yourself:
 
 1. Stop the media plane, then check that no media container runs. The second command must print nothing:
 
@@ -210,7 +210,7 @@ If the media plane is killed instead of stopped, it cannot release its ownership
    docker exec concordvoice-control-plane ./main voice-command-owner inspect
    ```
 
-3. Continue only if the output says `phase=held`. Release that exact owner with the `revision` and `node_boot_id` values from the output:
+3. If the output says `phase=released`, nothing is held: go to step 4. If it says `phase=held`, release that exact owner with the `revision` and `node_boot_id` values from the output:
 
    ```bash
    docker exec concordvoice-control-plane ./main voice-command-owner recover \
