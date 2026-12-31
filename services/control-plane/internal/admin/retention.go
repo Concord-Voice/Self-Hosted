@@ -11,7 +11,7 @@ const auditExpiryBatch = 1000
 
 // SweepExpiredAudit removes admin and moderation audit records 45 days after
 // their event. The runtime cannot delete audit rows: expire_audit_records
-// (migration 000296) decides what has expired. It reports how many rows went,
+// (migration 000297) decides what has expired. It reports how many rows went,
 // on an error too.
 func SweepExpiredAudit(ctx context.Context, db *sql.DB) (changed int64, err error) {
 	for {

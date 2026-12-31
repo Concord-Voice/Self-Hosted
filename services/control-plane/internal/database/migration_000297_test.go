@@ -6,8 +6,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Migration 000296: audit records expire, and the sign-in notice keeps its time.
-func TestMigration000296RoundTrip(t *testing.T) {
+// Migration 000297: audit records expire, and the sign-in notice keeps its time.
+func TestMigration000297RoundTrip(t *testing.T) {
 	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 	tx, err := db.Begin()
@@ -18,8 +18,8 @@ func TestMigration000296RoundTrip(t *testing.T) {
 		_, err := tx.Exec(query, args...)
 		require.NoError(t, err)
 	}
-	up := migrationReadFile(t, "../../migrations/000296_audit_expiry.up.sql")
-	down := migrationReadFile(t, "../../migrations/000296_audit_expiry.down.sql")
+	up := migrationReadFile(t, "../../migrations/000297_audit_expiry.up.sql")
+	down := migrationReadFile(t, "../../migrations/000297_audit_expiry.down.sql")
 	exec(down)
 
 	// signIn adds an admin whose only sign-in was five days ago.

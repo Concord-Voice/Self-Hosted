@@ -1,5 +1,5 @@
--- 000297_audit_log_created_at_index.up.sql
--- Serves expire_audit_records (000296) and its count, which look for old rows
+-- 000298_audit_log_created_at_index.up.sql
+-- Serves expire_audit_records (000297) and its count, which look for old rows
 -- every hour. The older indexes lead with server_id and actor_id, so each look
 -- read the whole table.
 --

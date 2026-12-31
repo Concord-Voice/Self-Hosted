@@ -1,4 +1,4 @@
--- 000296_audit_expiry.up.sql
+-- 000297_audit_expiry.up.sql
 -- Audit records end 45 days after the event (#875). The writers stay
 -- append-only: this migration takes UPDATE and DELETE on audit_log from the
 -- runtime, as 000229 did for admin_audit_log. The only way to remove a row is

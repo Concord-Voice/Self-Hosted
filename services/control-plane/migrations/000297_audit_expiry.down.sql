@@ -1,4 +1,4 @@
--- 000296_audit_expiry.down.sql
+-- 000297_audit_expiry.down.sql
 -- Expired records do not come back. An older server counts its sign-in notice
 -- from the remaining audit rows only.
 SET LOCAL lock_timeout = '3s';

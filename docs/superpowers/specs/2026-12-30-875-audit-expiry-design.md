@@ -39,4 +39,4 @@ The down migration refuses while a hold exists. Records that expired do not come
 
 ## Tests
 
-`internal/admin/audit_expiry_test.go`, `internal/rbac/audit_pagination_integration_test.go` and `internal/database/migration_000296_test.go`.
+`internal/admin/audit_expiry_test.go`, `internal/rbac/audit_pagination_integration_test.go` and `internal/database/migration_000297_test.go`.
