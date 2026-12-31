@@ -33,10 +33,11 @@ belongs in it, and write it if the section has none. Do not edit the
 ### Fixed
 
 - **Voice:** A stop that arrived while the voice service was still starting was lost, so Docker killed the service after the grace period. The killed service kept its ownership of voice commands, and every later start failed. The service now completes such a stop cleanly. If an earlier process still holds ownership, the log says so and gives the values for the recovery command, which the self-host quickstart now explains.
+- **Self-Hosted:** On a slower server, `concord-selfhost up` could stop with an error while Docker was still opening the 2,000 voice ports, and `stop` or `update` could fail while Docker was closing them. Starting the voice server now has up to 15 minutes instead of 5, and stopping it has more time too.
 
 ### Security
 
-- **Voice:** Updated the WebSocket library `ws` to 8.23.4, which closes two high-severity denial-of-service advisories (GHSA-8862-65x6-997w and GHSA-25qv-j4h4-x525).
+- **Voice server:** The WebSocket library `ws` is now 8.23.4, which fixes two denial-of-service problems (GHSA-8862-65x6-997w and GHSA-25qv-j4h4-x525).
 
 ## [0.7.1] - 2026-12-30
 

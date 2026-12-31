@@ -149,7 +149,7 @@ The acceptance run used bundled storage. If you choose your own S3-compatible st
 ### Check media startup
 
 When you run `concord-selfhost up` or restore a backup, the wrapper uses GNU Coreutils
-`timeout` to limit the media-plane Compose start to 300 seconds. It allows
+`timeout` to limit the media-plane Compose start to 900 seconds. It allows
 10 seconds for termination and up to 6 seconds for a status query.
 This limit applies to that start step. It excludes image builds, the rest
 of the restore and separate readiness checks. Docker can continue work after
