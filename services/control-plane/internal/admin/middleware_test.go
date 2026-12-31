@@ -13,6 +13,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/admin"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/middleware"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/securityevent"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 )
 
@@ -220,4 +222,43 @@ func TestAdminAuthRequired_AuthorityFault_401(t *testing.T) {
 
 	assert.Equal(t, http.StatusUnauthorized, rec.Code)
 	assert.False(t, *reached, "an authority read fault must fail closed")
+}
+
+func TestAdminAuthRequired_AuthorityFaultMarksRestrictedDependencyObservation(t *testing.T) {
+	rdb, cleanup := testhelpers.SetupTestRedis(t)
+	t.Cleanup(cleanup)
+	now := time.Date(2026, 6, 20, 12, 0, 0, 0, time.UTC)
+	sessions := admin.NewSessionStore(rdb, func() time.Time { return now })
+	var observation middleware.NightwatchObservation
+	observed := false
+
+	engine := gin.New()
+	// Gin skips later handlers after AbortWithStatus, so a post-middleware
+	// observer has to inspect the context through a wrapping middleware.
+	engine.Use(func(c *gin.Context) {
+		c.Next()
+		if value, ok := middleware.NightwatchObservationFromContext(c); ok {
+			observation, observed = value, true
+		}
+	})
+	engine.GET("/admin/api/v1/protected",
+		admin.AdminAuthRequired(sessions, staticSessionGenerationResolver{err: errors.New("dependency unavailable")}),
+		func(c *gin.Context) {
+			c.Status(http.StatusNoContent)
+		},
+	)
+
+	sid, err := sessions.Mint(t.Context(), "admin-xyz", 7)
+	require.NoError(t, err)
+	request := httptest.NewRequest(http.MethodGet, "/admin/api/v1/protected", nil)
+	request.AddCookie(&http.Cookie{Name: "__Host-cv_admin_sid", Value: sid, HttpOnly: true, Secure: true, SameSite: http.SameSiteStrictMode})
+	response := httptest.NewRecorder()
+	engine.ServeHTTP(response, request)
+
+	require.Equal(t, http.StatusUnauthorized, response.Code)
+	require.True(t, observed, "a dependency fault needs the restricted observation")
+	assert.Equal(t, securityevent.EventDependency, observation.EventType)
+	assert.Equal(t, securityevent.OutcomeFailure, observation.Outcome)
+	assert.Equal(t, securityevent.SeverityMedium, observation.Severity)
+	assert.Equal(t, securityevent.ReasonDependencyUnavailable, observation.Reason)
 }

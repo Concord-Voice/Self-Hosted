@@ -43,7 +43,7 @@ _restore_owner() {
 }
 
 _restore_preflight() {
-  require_security_log_boundary && require_db_roles_secrets || return 1
+  require_security_log_boundary && require_db_roles_secrets && require_nats_credentials || return 1
   [[ -x "$SCRIPT_DIR/concord-ctl.sh" && -x /usr/bin/flock ]] || {
     _backup_fail 'guarded startup requires concord-ctl.sh and flock'
     return 1

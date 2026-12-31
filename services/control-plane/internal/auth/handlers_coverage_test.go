@@ -3,6 +3,7 @@ package auth_test
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/x509"
 	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
@@ -278,7 +279,7 @@ func TestRefreshMachineIDTheft_ConcurrentMintDoesNotSurvive(t *testing.T) {
 }
 
 // A failed theft sweep must keep every admission path blocked until recovery.
-func TestRefreshMachineIDTheft_RevokeFailureLogsAndRejects(t *testing.T) {
+func TestRefreshMachineIDTheft_RevokeFailureRejectsWithoutRoutineLog(t *testing.T) {
 	ts := setupTS(t)
 	originalMachineID := uuid.New().String()
 	refreshToken, userID := registerAndGetRefreshToken(t, ts, "theftrevokeerror", originalMachineID)
@@ -297,13 +298,9 @@ func TestRefreshMachineIDTheft_RevokeFailureLogsAndRejects(t *testing.T) {
 	assert.NotContains(t, w.Body.String(), "Session terminated")
 	assert.Contains(t, w.Body.String(), "session_revocation_pending")
 	logOutput := logs.String()
-	assert.Contains(t, logOutput, "Failed to revoke refresh tokens after token theft")
-	assert.NotContains(t, logOutput, originalMachineID)
-	assert.NotContains(t, logOutput, differentMachineID)
-	theftLog := findLogLine(logOutput, "TOKEN THEFT DETECTED")
-	require.NotEmpty(t, theftLog)
-	assert.NotContains(t, theftLog, "10.0.0.1")
-	assert.NotContains(t, theftLog, "10.0.0.99")
+	assertNoRoutineAuthLogFields(t, logOutput, originalMachineID, differentMachineID, userID, "10.0.0.1", "10.0.0.99")
+	assert.False(t, strings.Contains(logOutput, "Failed to revoke refresh tokens after token theft"))
+	assert.False(t, strings.Contains(logOutput, "TOKEN THEFT DETECTED"))
 
 	var pending int
 	require.NoError(t, ts.DB.QueryRow(`SELECT COUNT(*) FROM token_theft_pending_revocations WHERE user_id = $1`, userID).Scan(&pending))
@@ -325,6 +322,15 @@ func TestRefreshMachineIDTheft_RevokeFailureLogsAndRejects(t *testing.T) {
 	assert.Zero(t, pending)
 	stillRevoked := doRefreshWithMachineID(ts, refreshToken, "", "10.0.0.99:5678")
 	assert.Equal(t, http.StatusUnauthorized, stillRevoked.Code)
+}
+
+func assertNoRoutineAuthLogFields(t *testing.T, output string, forbidden ...string) {
+	t.Helper()
+	for _, value := range append(forbidden,
+		"user_id=", "request_id=", "remember_me=", "machine_id=", "error=", "same_ip=", "same_ua=",
+	) {
+		assert.False(t, strings.Contains(output, value))
+	}
 }
 
 func findLogLine(logOutput, marker string) string {
@@ -472,7 +478,7 @@ func TestRefreshNoMachineIDOnEitherSide(t *testing.T) {
 	assert.Equal(t, http.StatusOK, w.Code)
 }
 
-func TestCompleteLoginLogOmitsMachineID(t *testing.T) {
+func TestCompleteLoginDoesNotEmitRoutineSignInLog(t *testing.T) {
 	ts := setupTS(t)
 	user := ts.CreateTestUser(t, "loginlogprivacy")
 	machineID := uuid.NewString()
@@ -487,10 +493,9 @@ func TestCompleteLoginLogOmitsMachineID(t *testing.T) {
 	}, headers)
 
 	require.Equal(t, http.StatusOK, w.Code)
-	loginLog := findLogLine(logs.String(), "CompleteLogin: storing refresh token")
-	require.NotEmpty(t, loginLog)
-	assert.NotContains(t, loginLog, machineID)
-	assert.NotContains(t, loginLog, "machine_id")
+	logOutput := logs.String()
+	assertNoRoutineAuthLogFields(t, logOutput, machineID, user.ID)
+	assert.False(t, strings.Contains(logOutput, "CompleteLogin: storing refresh token"))
 }
 
 func TestRefreshDifferentMachineIDSameIP(t *testing.T) {
@@ -506,13 +511,9 @@ func TestRefreshDifferentMachineIDSameIP(t *testing.T) {
 	w := doRefreshWithMachineID(ts, refreshToken, differentMachineID, "")
 	// Without MFA enabled, this should succeed (graceful degradation)
 	assert.Equal(t, http.StatusOK, w.Code)
-	suspiciousLog := findLogLine(logs.String(), "Refresh from different machine_id but same IP")
-	require.NotEmpty(t, suspiciousLog)
-	assert.NotContains(t, suspiciousLog, "192.0.2.1")
-	assert.NotContains(t, suspiciousLog, originalMachineID)
-	assert.NotContains(t, suspiciousLog, differentMachineID)
-	assert.NotContains(t, suspiciousLog, "stored_machine_id")
-	assert.NotContains(t, suspiciousLog, "request_machine_id")
+	logOutput := logs.String()
+	assertNoRoutineAuthLogFields(t, logOutput, "192.0.2.1", originalMachineID, differentMachineID)
+	assert.False(t, strings.Contains(logOutput, "Refresh from different machine_id but same IP"))
 }
 
 // ── Grace Period Refresh ───────────────────────────────────────────────────
@@ -630,7 +631,9 @@ func TestTheftKeyRevocationFailureStillRejectsRefresh(t *testing.T) {
 	logs := ts.CaptureLogs(t)
 	w := doRefreshWithMachineID(ts, refreshToken, uuid.New().String(), "10.0.0.99:5678")
 	require.Equal(t, http.StatusUnauthorized, w.Code)
-	assert.Contains(t, logs.String(), "Failed to record key revocation for theft")
+	logOutput := logs.String()
+	assertNoRoutineAuthLogFields(t, logOutput, originalMachineID, refreshToken, userID, "10.0.0.1", "10.0.0.99")
+	assert.False(t, strings.Contains(logOutput, "Failed to record key revocation for theft"))
 	var revocations int
 	require.NoError(t, ts.DB.QueryRow(
 		`SELECT COUNT(*) FROM key_revocations WHERE channel_id = $1`, channelID,
@@ -1114,9 +1117,11 @@ func TestRecoveryVerifyCodeMaxAttempts(t *testing.T) {
 func TestRecoveryVerifyCodeWithRecoveryKey(t *testing.T) {
 	ts := setupTS(t)
 	user := ts.CreateTestUser(t, "verifyreckey")
+	accountKey, err := x509.MarshalPKIXPublicKey(&ts.GiveAccountKey(t, user.ID).PublicKey)
+	require.NoError(t, err)
 
 	// Insert recovery key data for the user
-	_, err := ts.DB.Exec(
+	_, err = ts.DB.Exec(
 		`INSERT INTO user_recovery_keys (user_id, recovery_wrapped_private_key, recovery_key_salt, recovery_wrapped_prefs_key, recovery_prefs_key_salt)
 		 VALUES ($1, $2, $3, $4, $5)`,
 		user.ID, []byte("wrapped-key"), []byte("salt"), []byte("prefs-key"), []byte("prefs-salt"),
@@ -1144,6 +1149,7 @@ func TestRecoveryVerifyCodeWithRecoveryKey(t *testing.T) {
 	var body map[string]interface{}
 	testhelpers.ParseJSON(t, w, &body)
 	assert.Equal(t, true, body["has_recovery_key"])
+	assert.Equal(t, base64.StdEncoding.EncodeToString(accountKey), body["public_key"])
 	assert.NotEmpty(t, body["recovery_wrapped_private_key"])
 	assert.NotEmpty(t, body["recovery_key_salt"])
 	assert.NotEmpty(t, body["recovery_wrapped_prefs_key"])
@@ -1673,7 +1679,7 @@ func TestRegisterDefaultsKeyDerivationAlg(t *testing.T) {
 	ts := setupTS(t)
 
 	pub, priv, salt := testhelpers.E2EETestKeys()
-	w := ts.DoRequest("POST", pathAuthRegister, map[string]interface{}{
+	req := map[string]interface{}{
 		"email":               "defaultalg@test.concord.chat",
 		"username":            "defaultalg",
 		"password":            testhelpers.TestAuthPlaintext,
@@ -1683,8 +1689,14 @@ func TestRegisterDefaultsKeyDerivationAlg(t *testing.T) {
 		"public_key":          pub,
 		"wrapped_private_key": priv,
 		"key_derivation_salt": salt,
-		// key_derivation_alg intentionally omitted — should default to "argon2id"
-	}, nil)
+		"key_derivation_alg":  "pbkdf2",
+	}
+	w := ts.DoRequest("POST", pathAuthRegister, req, nil)
+	require.Equal(t, http.StatusBadRequest, w.Code)
+	require.Contains(t, w.Body.String(), `"invalid_credential"`)
+
+	delete(req, "key_derivation_alg") // should default to "argon2id"
+	w = ts.DoRequest("POST", pathAuthRegister, req, nil)
 	require.Equal(t, http.StatusCreated, w.Code)
 
 	var regBody map[string]interface{}
@@ -1899,13 +1911,9 @@ func TestRefreshSuspiciousMachineIDWithMFA(t *testing.T) {
 	assert.Equal(t, "suspicious_session_mfa", body["error"])
 	assert.NotEmpty(t, body["mfa_challenge_token"])
 	assert.NotEmpty(t, body["methods"])
-	suspiciousLog := findLogLine(logs.String(), "Suspicious refresh: different machine_id, same IP")
-	require.NotEmpty(t, suspiciousLog)
-	assert.NotContains(t, suspiciousLog, "192.0.2.1")
-	assert.NotContains(t, suspiciousLog, originalMachineID)
-	assert.NotContains(t, suspiciousLog, differentMachineID)
-	assert.NotContains(t, suspiciousLog, "stored_machine_id")
-	assert.NotContains(t, suspiciousLog, "request_machine_id")
+	logOutput := logs.String()
+	assertNoRoutineAuthLogFields(t, logOutput, user.ID, "192.0.2.1", originalMachineID, differentMachineID)
+	assert.False(t, strings.Contains(logOutput, "Suspicious refresh: different machine_id, same IP"))
 }
 
 // ── CompleteLogin via MFA Verify ────────────────────────────────────────────

@@ -280,7 +280,8 @@ def _installer_failure_context(result: CommandResult) -> str:
     return next(iter(contexts)) if len(contexts) == 1 else fallback
 
 
-_INSTALLER_PREFLIGHT_CHECKS = ("os", "docker", "resources", "logrotate", "ports")
+_LEGACY_INSTALLER_PREFLIGHT_CHECKS = ("os", "docker", "resources", "logrotate", "ports")
+_INSTALLER_PREFLIGHT_CHECKS = ("os", "docker", "resources", "logrotate", "nats", "ports")
 _ATTESTED_RENDER_DIAGNOSTICS = {"installer_timeout", "tls_provision_command", "tls_provision_timeout"} | {
     f"installer_preflight_{name}" for name in _INSTALLER_PREFLIGHT_CHECKS
 }
@@ -298,10 +299,15 @@ def _installer_preflight_failure_context(result: CommandResult) -> str | None:
             or type(report["schema"]) is not int or report["schema"] != 1 or report["ok"] is not False):
         return None
     checks = report["checks"]
-    if not isinstance(checks, list) or len(checks) != len(_INSTALLER_PREFLIGHT_CHECKS):
+    if not isinstance(checks, list):
+        return None
+    # The previous archive can still ship the five-check installer.
+    expected = (_LEGACY_INSTALLER_PREFLIGHT_CHECKS if len(checks) == len(_LEGACY_INSTALLER_PREFLIGHT_CHECKS)
+                else _INSTALLER_PREFLIGHT_CHECKS)
+    if len(checks) != len(expected):
         return None
     failed = []
-    for name, check in zip(_INSTALLER_PREFLIGHT_CHECKS, checks):
+    for name, check in zip(expected, checks):
         if (not isinstance(check, dict) or check.keys() != {"name", "ok"}
                 or check["name"] != name or type(check["ok"]) is not bool):
             return None
@@ -780,6 +786,9 @@ _DB_ROLES_MARKER = "owner-password-in-secret-file"
 _RUNTIME_LOGIN_ROLE = "concord_app_7a039460d488c46aab1a70265bf960d0"
 _DB_SECRET_FILES = ("/etc/concord-db/secrets/owner-password", "/etc/concord-db/secrets/owner-pgpass")
 _DB_SECRET_OWNERS = ("70", "10006")
+_INSTALL_ENV_NAME = ".env"
+_NATS_CREDENTIALS_HELPER = "infrastructure/deploy/selfhost-nats-credentials.sh"
+_NATS_KEYS_HELPER = "infrastructure/deploy/selfhost-nats-keys.py"
 # The `\du` attributes: Superuser, Create role, Create DB, Replication, Bypass RLS,
 # then LOGIN, which the runtime login role must keep.
 _RUNTIME_ROLE_ATTRIBUTES_SQL = (
@@ -796,6 +805,7 @@ _ASSERTIONS |= {"db_role_secrets", "runtime_role_attributes", "runtime_role_ddl_
 _CODES |= {"DB_ROLES_INVALID", "UPGRADE_INVALID"}
 _ATTESTED_SUCCESS_CHECKS = _ATTESTED_SUCCESS_CHECKS + Counter({
     ("render", "db_role_secrets"): 1,
+    ("render", "nats_credentials"): 1,
     ("observe", "runtime_role_attributes"): 1,
     ("observe", "runtime_role_ddl_refused"): 1,
 })
@@ -812,7 +822,7 @@ _UPGRADE_RUN_TIMEOUT = 240 * 60
 _UPGRADE_RESTORE_TIMEOUT = 30 * 60
 _STAGES = _STAGES | {"upgrade"}
 _UPGRADE_ASSERTIONS = ("previous_install", "previous_seeded", "pre_upgrade_backup", "archive_switch",
-                       "db_role_secrets", "candidate_started", "data_preserved", "runtime_role_attributes",
+                       "nats_credentials", "db_role_secrets", "candidate_started", "data_preserved", "runtime_role_attributes",
                        "runtime_role_ddl_refused", "env_marker", "secret_files", "rerun_unchanged",
                        "rollback")
 _ASSERTIONS |= set(_UPGRADE_ASSERTIONS)
@@ -909,6 +919,8 @@ _UPGRADE_SUCCESS_CHECKS = Counter({
 # lane has no rollback row: the render row marks the rollback not applicable.
 _UPGRADE_SUCCESS_CHECKS_PREPARED = (_UPGRADE_SUCCESS_CHECKS - Counter({("upgrade", "rollback"): 1})
                                     + Counter({("render", "db_role_secrets"): 1}))
+# After the first broker cutover, both archives require provisioning.
+_UPGRADE_SUCCESS_CHECKS_WITH_NATS = _UPGRADE_SUCCESS_CHECKS_PREPARED + Counter({("render", "nats_credentials"): 1})
 # Real related records, so the upgrade carries application data, not a sentinel
 # table. Fixed ids keep the seed idempotent.
 _UPGRADE_USER = "5e1f0000-0000-4000-8000-000000000001"
@@ -1215,8 +1227,12 @@ def _validate_evidence(record: dict) -> dict:
             _fail("EVIDENCE_INVALID")
         # Upgrade rows exist only in upgrade evidence, and upgrade-only
         # assertions only in the upgrade stage.
-        upgrade_only = set(_UPGRADE_ASSERTIONS) - {"db_role_secrets", "runtime_role_attributes",
-                                                   "runtime_role_ddl_refused"}
+        upgrade_only = set(_UPGRADE_ASSERTIONS) - {"db_role_secrets", "nats_credentials",
+                                                   "runtime_role_attributes", "runtime_role_ddl_refused"}
+        if (check["assertion"] == "nats_credentials"
+                and (schema not in (_ATTESTED_EVIDENCE_SCHEMA, _UPGRADE_EVIDENCE_SCHEMA)
+                     or check["stage"] not in ("render", "upgrade"))):
+            _fail("EVIDENCE_INVALID")
         if (check["assertion"] in _WRAPPER_DIAGNOSTICS
                 and (check["stage"] not in ("lifecycle", "upgrade")
                      or check["status"] != "FAIL" or check["code"] != "COMMAND_FAILED")):
@@ -1268,7 +1284,8 @@ def validate_upgrade_success(record: dict) -> dict:
     final = checks[-1]
     if (report["schema"] != _UPGRADE_EVIDENCE_SCHEMA
             or any(row["status"] != "PASS" or row["code"] != "OK" for row in checks)
-            or coverage not in (_UPGRADE_SUCCESS_CHECKS, _UPGRADE_SUCCESS_CHECKS_PREPARED)
+            or coverage not in (_UPGRADE_SUCCESS_CHECKS, _UPGRADE_SUCCESS_CHECKS_PREPARED,
+                                _UPGRADE_SUCCESS_CHECKS_WITH_NATS)
             or (final["stage"], final["assertion"]) != ("privacy", "evidence_safety")):
         _fail("EVIDENCE_INVALID")
     return report
@@ -1392,16 +1409,20 @@ if not math.isfinite(remaining) or remaining <= 0 or len(sys.argv) < 3:
 os.execv("/usr/bin/timeout", ["/usr/bin/timeout", "--signal=TERM", "--kill-after=5s",
         "--", str(remaining) + "s", *sys.argv[2:]])
 """
-# The selected eight services include two 45-second shutdown grace periods;
-# allow those and six default ten-second periods, plus bounded command overhead.
-_STOP_TIMEOUT = 180
+# The selected eight services include two 45-second shutdown grace periods and
+# six default ten-second periods. Docker also returns from stop only after it
+# removes media's 2,000 published UDP ports, which took 115 seconds on a 4-CPU
+# host after the container had exited (Docker 29.10.1). That sums to 265.
+_STOP_TIMEOUT = 360
+# Docker answers no container query while it adds or removes media's UDP ports.
+_MEDIA_DIAG_TIMEOUT = 150
 # Leave a minute inside the legacy workflow step for reap/evidence, and
 # separate prerequisite/upload reserves inside its 50-minute job budget.
 _RUN_TIMEOUT = 2580
 # The isolated attested guest may run under software emulation.
 _ATTESTED_RUN_TIMEOUT = 150 * 60
 # Retain time inside that deadline for two bounded media observations.
-_ATTESTED_STARTUP_OBSERVATION_RESERVE = 20
+_ATTESTED_STARTUP_OBSERVATION_RESERVE = 2 * _MEDIA_DIAG_TIMEOUT + 20
 # Startups use the remaining shared run budget and retain startup diagnostics.
 _START_TIMEOUT = _RUN_TIMEOUT
 _LIVE_READY_TIMEOUT = 180
@@ -1663,7 +1684,7 @@ class AcceptanceRunner:
             _fail("HOST_FLOOR_INVALID")
         if not isinstance(self.workspace, Path) or not self.workspace.is_dir():
             _fail("HOST_FLOOR_INVALID")
-        env_file = self.workspace / ".env"
+        env_file = self.workspace / _INSTALL_ENV_NAME
         if env_file.exists() or env_file.is_symlink():
             _fail("HOST_FLOOR_INVALID")
         evidence = _safe_directory(self.evidence_directory)
@@ -1932,7 +1953,7 @@ class AcceptanceRunner:
         invalid_result = self._execute(
             ["bash", str(self.workspace / "infrastructure/deploy/install-selfhost.sh"),
              "--env-file", str(invalid)], timeout=_HOST_TIMEOUT)
-        env_file = self.workspace / ".env"
+        env_file = self.workspace / _INSTALL_ENV_NAME
         if (invalid_result.returncode <= 0 or invalid_result.returncode == 124
                 or "installer: invalid domain" not in invalid_result.stderr
                 or env_file.exists() or env_file.is_symlink()):
@@ -2053,7 +2074,8 @@ class AcceptanceRunner:
             try:
                 startup_budget = self._run_budget()
                 if attested_observe:
-                    startup_budget = self._bounded_timeout(startup_budget) - _ATTESTED_STARTUP_OBSERVATION_RESERVE
+                    startup_budget = self._bounded_timeout(startup_budget)
+                    startup_budget -= min(_ATTESTED_STARTUP_OBSERVATION_RESERVE, startup_budget / 2)
                     if startup_budget <= 0:
                         raise AcceptanceError("COMMAND_FAILED", 124)
                 result = self._execute(command, timeout=startup_budget)
@@ -2176,7 +2198,7 @@ class AcceptanceRunner:
         try:
             inspected = self._execute(
                 ["docker", "inspect", "--type", "container", "--format", template,
-                 "concordvoice-media-plane"], timeout=8)
+                 "concordvoice-media-plane"], timeout=_MEDIA_DIAG_TIMEOUT)
             size = len((inspected.stdout + inspected.stderr).encode("utf-8"))
             if size > 65536:
                 return "startup_mp_diag_limit"
@@ -2233,7 +2255,7 @@ class AcceptanceRunner:
             # Keep validated state even if optional log collection fails.
             fallback = context
             logs = self._execute(
-                ["docker", "logs", "--tail=20", "concordvoice-media-plane"], timeout=8)
+                ["docker", "logs", "--tail=20", "concordvoice-media-plane"], timeout=_MEDIA_DIAG_TIMEOUT)
             private = logs.stdout + "\n" + logs.stderr
             if size + len(private.encode("utf-8")) > 65536:
                 return fallback
@@ -2590,6 +2612,22 @@ class AcceptanceRunner:
         # Root writes the owner secret files; the operator's `up` cannot.
         return self._run(["sudo", "-n", "bash", str(self.workspace / _DB_ROLES_HELPER), "init-secrets"])
 
+    def _ships_nats_credentials(self) -> bool:
+        return (self.bundle_identity is not None
+                and self.bundle_identity["schema"] == _ATTESTED_IDENTITY_SCHEMA
+                and {_NATS_CREDENTIALS_HELPER, _NATS_KEYS_HELPER} <= self.bundle_paths)
+
+    def _prepare_nats_credentials(self, stage: str) -> None:
+        """Have root provision the archived helper, then prove the operator can verify it."""
+        if not self._ships_nats_credentials():
+            return
+        self.stage, self.assertion = stage, "nats_credentials"
+        helper = self.workspace / _NATS_CREDENTIALS_HELPER
+        env_file = self.workspace / _INSTALL_ENV_NAME
+        self._run(["sudo", "-n", "bash", str(helper), "ensure", str(env_file)])
+        self._run(["bash", str(helper), "verify", str(env_file)])
+        self._record(stage, "nats_credentials", "PASS")
+
     def _compose(self) -> list[str]:
         compose = ["docker", "compose", "-p", self._project_name()]
         for name in _SELECTED_FILES:
@@ -2661,6 +2699,7 @@ class AcceptanceRunner:
             self._project_is_empty()
             self._snapshot_sources()
             self._installer()
+            self._prepare_nats_credentials("render")
             rendered = self._compose_model()
             self._guarded_preparation()
             self._activate_nginx()
@@ -2738,7 +2777,8 @@ class UpgradeRunner(AcceptanceRunner):
                 or previous["artifact_id"] == candidate["artifact_id"]
                 or Path(previous["archive_path"]).parent == Path(candidate["archive_path"]).parent
                 or release_key(previous["version"]) >= release_key(candidate["version"])
-                or _DB_ROLES_HELPER not in candidate_paths):
+                or _DB_ROLES_HELPER not in candidate_paths
+                or not {_NATS_CREDENTIALS_HELPER, _NATS_KEYS_HELPER} <= candidate_paths):
             _fail(code)
         self.previous_identity, self.previous_paths = previous, set(previous_paths)
         self.bundle_identity, self.bundle_paths = candidate, previous_paths
@@ -2876,10 +2916,11 @@ class UpgradeRunner(AcceptanceRunner):
             raise AcceptanceError("COMMAND_FAILED", result.returncode)
 
     def _start_candidate(self, previous_prepared: bool) -> None:
+        self._prepare_nats_credentials("upgrade")
         self._step("db_role_secrets")
         wrapper = ["bash", str(self.workspace / "infrastructure/deploy/concord-selfhost"), "up"]
         if not previous_prepared:
-            # The moved `.env` still holds the owner password: `up` must refuse
+            # The moved `.env` has not been migrated yet, so `up` must refuse
             # until root has run the back-fill.
             refused = self._execute(wrapper, timeout=_HOST_TIMEOUT)
             if (refused.returncode <= 0 or refused.returncode == 124
@@ -3015,6 +3056,7 @@ class UpgradeRunner(AcceptanceRunner):
             self._project_identity()
             self._project_is_empty()
             self._installer()
+            self._prepare_nats_credentials("render")
             self.rendered = self._compose_model()
             self._guarded_preparation()
             self._activate_nginx()

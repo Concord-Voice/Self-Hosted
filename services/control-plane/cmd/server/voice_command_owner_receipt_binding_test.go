@@ -1,15 +1,8 @@
 package main
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
-	"errors"
-	"fmt"
-	"io"
-	"net"
-	"strconv"
-	"strings"
 	"testing"
 	"time"
 
@@ -45,17 +38,15 @@ func TestRecoverVoiceCommandOwnerPreservesCommittedReceiptAcrossVerification(t *
 			require.Equal(t, options.ExpectedRevision, revision)
 			require.Equal(t, options.ExpectedBootID.String(), *before.NodeBootID)
 
-			gatedURL, verified, resume := ownerRecoveryReceiptGate(ctx, t, url)
+			gate := &verifiedOwnerGate{VoiceCommandClient: verifier, verified: make(chan struct{}), resume: make(chan struct{})}
 			recovered := make(chan error, 1)
-			go func() { recovered <- recoverVoiceCommandOwner(ctx, db, gatedURL, options) }()
+			go func() { recovered <- verifyAndRecoverVoiceOwner(ctx, gate, receipt, options) }()
 			select {
-			case <-verified:
-				// The real CLI has finished its first owner read and issued its next
-				// broker request: its SQL-backed Verify therefore returned success.
+			case <-gate.verified:
 			case err := <-recovered:
-				t.Fatalf("recovery never reached the verified-receipt interval: %v", err)
+				t.Fatalf("recovery stopped before verification: %v", err)
 			case <-ctx.Done():
-				t.Fatal("recovery never reached the verified-receipt interval")
+				t.Fatal("recovery did not verify the receipt")
 			}
 			if tc.replaceBucket {
 				before = replaceRecoveryResources(t, js, receipt, options, before, tc.replaceStream)
@@ -65,7 +56,7 @@ func TestRecoverVoiceCommandOwnerPreservesCommittedReceiptAcrossVerification(t *
 			} else if tc.replaceStream {
 				_ = replaceRecoveryCommandStream(t, js, receipt)
 			}
-			close(resume)
+			close(gate.resume)
 			var recoveryErr error
 			select {
 			case recoveryErr = <-recovered:
@@ -131,114 +122,22 @@ func replaceRecoveryCommandStream(t *testing.T, js natssdk.JetStreamContext, rec
 	return replacement.Created
 }
 
-// The proxy forwards actual NATS protocol traffic without changing responses.
-// It gates one request after the initial owner proof read, so resource replacement
-// is ordered between the CLI's successful Verify and its recovery operation.
-func ownerRecoveryReceiptGate(ctx context.Context, t *testing.T, brokerURL string) (string, <-chan struct{}, chan struct{}) {
-	t.Helper()
-	ctx, cancel := context.WithCancel(ctx)
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	verified, resume := make(chan struct{}), make(chan struct{})
-	finished := make(chan error, 1)
-	stop := context.AfterFunc(ctx, func() { assert.NoError(t, listener.Close()) })
-	t.Cleanup(func() {
-		cancel()
-		if stop() {
-			assert.NoError(t, listener.Close())
-		}
-		select {
-		case proxyErr := <-finished:
-			if !errors.Is(proxyErr, net.ErrClosed) && !errors.Is(proxyErr, context.Canceled) {
-				assert.NoError(t, proxyErr)
-			}
-		case <-time.After(3 * time.Second):
-			t.Error("receipt gate proxy did not stop")
-		}
-	})
-	go func() {
-		client, acceptErr := listener.Accept()
-		if acceptErr != nil {
-			finished <- acceptErr
-			return
-		}
-		defer func() { closeRecoveryGateConnection(t, client) }()
-		broker, dialErr := (&net.Dialer{}).DialContext(ctx, "tcp", strings.TrimPrefix(brokerURL, "nats://"))
-		if dialErr != nil {
-			finished <- dialErr
-			return
-		}
-		defer func() { closeRecoveryGateConnection(t, broker) }()
-		stopConnections := context.AfterFunc(ctx, func() {
-			closeRecoveryGateConnection(t, client)
-			closeRecoveryGateConnection(t, broker)
-		})
-		defer stopConnections()
-		forwarded := make(chan error, 1)
-		go func() { _, copyErr := io.Copy(client, broker); forwarded <- copyErr }()
-		forwardErr := forwardRecoveryRequests(ctx, client, broker, verified, resume)
-		closeRecoveryGateConnection(t, broker)
-		copyErr := <-forwarded
-		if errors.Is(copyErr, net.ErrClosed) {
-			copyErr = nil
-		}
-		finished <- errors.Join(forwardErr, copyErr)
-	}()
-	return "nats://" + listener.Addr().String(), verified, resume
+// Pause between the real verification and recovery calls. This keeps the
+// operation ordered without inspecting encrypted broker traffic.
+type verifiedOwnerGate struct {
+	*natsclient.VoiceCommandClient
+	verified, resume chan struct{}
 }
 
-func forwardRecoveryRequests(ctx context.Context, client, broker net.Conn, verified, resume chan struct{}) error {
-	reader := bufio.NewReader(client)
-	readOwner, gated := false, false
-	for {
-		line, err := reader.ReadString('\n')
-		if errors.Is(err, io.EOF) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		fields := strings.Fields(line)
-		var payload []byte
-		if len(fields) > 0 && (fields[0] == "PUB" || fields[0] == "HPUB") {
-			if readOwner && !gated {
-				gated = true
-				close(verified)
-				select {
-				case <-resume:
-				case <-ctx.Done():
-					return ctx.Err()
-				}
-			}
-			if len(fields) < 3 {
-				return errors.New("invalid NATS fixture publish frame")
-			}
-			if strings.HasPrefix(fields[1], "$JS.API.DIRECT.GET.KV_"+natsclient.VoiceCommandOwnerBucket) {
-				readOwner = true
-			}
-			size, parseErr := strconv.Atoi(fields[len(fields)-1])
-			if parseErr != nil || size < 0 || size > 1<<20 {
-				return fmt.Errorf("invalid NATS fixture publish size: %w", parseErr)
-			}
-			payload = make([]byte, size+2)
-			if _, err := io.ReadFull(reader, payload); err != nil {
-				return err
-			}
-		}
-		if _, err := io.WriteString(broker, line); err != nil {
-			return err
-		}
-		if len(payload) > 0 {
-			if _, err := broker.Write(payload); err != nil {
-				return err
-			}
-		}
+func (g *verifiedOwnerGate) Verify(ctx context.Context, receipt voicecommand.TransportReceipt) error {
+	if err := g.VoiceCommandClient.Verify(ctx, receipt); err != nil {
+		return err
 	}
-}
-
-func closeRecoveryGateConnection(t *testing.T, connection net.Conn) {
-	t.Helper()
-	if err := connection.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
-		t.Errorf("close receipt gate connection: %v", err)
+	close(g.verified)
+	select {
+	case <-g.resume:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }

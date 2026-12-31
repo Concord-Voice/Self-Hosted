@@ -174,7 +174,7 @@ func TestCompletedCallEvent_NoOpDoesNotRespawn(t *testing.T) {
 		StartedAt: hiddenAt, EndedAt: hiddenAt.Add(time.Second), Status: CallEventCompleted,
 	}
 	callID := uuid.New()
-	row, err := insertCompletedCallEvent(context.Background(), db, convUUID, callID, payload, false)
+	row, err := insertCompletedCallEvent(context.Background(), db, convUUID, callID, payload, nil)
 	require.NoError(t, err)
 	assert.Len(t, row.Respawned, 2, "the first insert reveals both hidden participants")
 	var version int
@@ -182,7 +182,7 @@ func TestCompletedCallEvent_NoOpDoesNotRespawn(t *testing.T) {
 	assert.Equal(t, 1, version)
 	_, err = db.Exec(`UPDATE dm_participants SET hidden_at = $1 WHERE conversation_id = $2`, hiddenAt, convID)
 	require.NoError(t, err)
-	row, err = insertCompletedCallEvent(context.Background(), db, convUUID, callID, payload, false)
+	row, err = insertCompletedCallEvent(context.Background(), db, convUUID, callID, payload, nil)
 	require.NoError(t, err)
 	assert.Nil(t, row, "a DO NOTHING conflict must not report a row to publish")
 
@@ -206,7 +206,7 @@ func TestCompletedCallEvent_EndedAtBeforeHideKeepsParticipantsHidden(t *testing.
 		RingID: uuid.New(), CallerUserID: callerUUID, ParticipantUserIDs: []uuid.UUID{callerUUID},
 		StartedAt: endedAt.Add(-time.Minute), EndedAt: endedAt, Status: CallEventCompleted,
 	}
-	row, err := insertCompletedCallEvent(context.Background(), db, convUUID, uuid.New(), first, false)
+	row, err := insertCompletedCallEvent(context.Background(), db, convUUID, uuid.New(), first, nil)
 	require.NoError(t, err)
 	assert.Empty(t, row.Respawned)
 	var remaining int
@@ -215,7 +215,7 @@ func TestCompletedCallEvent_EndedAtBeforeHideKeepsParticipantsHidden(t *testing.
 
 	later := first
 	later.EndedAt = now.Add(time.Second)
-	row, err = insertCompletedCallEvent(context.Background(), db, convUUID, uuid.New(), later, false)
+	row, err = insertCompletedCallEvent(context.Background(), db, convUUID, uuid.New(), later, nil)
 	require.NoError(t, err)
 	assert.Len(t, row.Respawned, 2)
 	require.NoError(t, db.QueryRow(`SELECT count(*) FROM dm_participants WHERE conversation_id = $1 AND hidden_at IS NOT NULL`, convID).Scan(&remaining))
@@ -246,4 +246,33 @@ func TestInsertCallEvent_RepeatedRingKeepsOneRow(t *testing.T) {
 	assert.Equal(t, 1, count)
 	assert.Equal(t, payload.RingID.String(), id)
 	assert.Equal(t, string(CallEventMissed), status)
+}
+
+// Every completed-call write returns the stored expiry for the published frame,
+// also when the room summary upgrades an earlier fallback row.
+func TestCompletedCallEvent_ReturnsStoredExpiry(t *testing.T) {
+	db, _ := dbtest.SetupTestDB(t)
+	convID, caller, _ := seedHiddenConv(t, db)
+	convUUID, callerID, callID := uuid.MustParse(convID), uuid.MustParse(caller), uuid.New()
+	_, err := db.Exec(`UPDATE dm_conversations SET expiration_window_seconds = 3600 WHERE id = $1`, convID)
+	require.NoError(t, err)
+	now := time.Now().UTC()
+	payload := CallEventPayload{
+		CallerUserID: callerID, ParticipantUserIDs: []uuid.UUID{callerID},
+		StartedAt: now.Add(-time.Minute), EndedAt: now, Status: CallEventCompleted,
+	}
+	fallback, err := insertCompletedCallEvent(context.Background(), db, convUUID, callID, payload, nil)
+	require.NoError(t, err)
+	require.NotNil(t, fallback.ExpiresAt)
+	assert.WithinDuration(t, now.Add(time.Hour), *fallback.ExpiresAt, time.Millisecond)
+
+	_, err = db.Exec(`UPDATE dm_conversations SET expiration_window_seconds = 86400 WHERE id = $1`, convID)
+	require.NoError(t, err)
+	upgraded, err := InsertCompletedCallEvent(context.Background(), db, convUUID, CompletedCallSummary{
+		CallID: callID, CallerUserID: callerID, ParticipantUserIDs: []uuid.UUID{callerID},
+		StartedAt: now.Add(-2 * time.Minute), EndedAt: now,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, upgraded)
+	assert.Equal(t, fallback.ExpiresAt, upgraded.ExpiresAt, "an upgrade keeps the row's expiry")
 }

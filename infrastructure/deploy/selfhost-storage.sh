@@ -4,11 +4,12 @@
 unset SELFHOST_STORAGE_MODE_RESOLVED SELFHOST_STORAGE_PROJECT_ROOT \
   SELFHOST_STORAGE_PROJECT_NAME SELFHOST_STORAGE_COMPOSE_ARGS \
   SELFHOST_STORAGE_MINIO_IDS SELFHOST_STORAGE_TRUSTED_IMAGE SELFHOST_STORAGE_IMAGE \
-  SELFHOST_STORAGE_AGENT_GID
+  SELFHOST_STORAGE_AGENT_GID SELFHOST_MEDIA_UDP
 SELFHOST_STORAGE_MODE_RESOLVED=''
 SELFHOST_STORAGE_PROJECT_ROOT=''
 SELFHOST_STORAGE_PROJECT_NAME=''
 SELFHOST_STORAGE_COMPOSE_ARGS=()
+SELFHOST_MEDIA_UDP=''
 SELFHOST_STORAGE_MINIO_IDS=()
 SELFHOST_STORAGE_TRUSTED_IMAGE=''
 SELFHOST_STORAGE_AGENT_GID=''
@@ -23,11 +24,12 @@ _selfhost_storage_clear_resolution() {
   SELFHOST_STORAGE_PROJECT_ROOT=''
   SELFHOST_STORAGE_PROJECT_NAME=''
   SELFHOST_STORAGE_COMPOSE_ARGS=()
+  SELFHOST_MEDIA_UDP=''
   SELFHOST_STORAGE_MINIO_IDS=()
   SELFHOST_STORAGE_AGENT_GID=''
   export -n SELFHOST_STORAGE_MODE_RESOLVED SELFHOST_STORAGE_PROJECT_ROOT \
     SELFHOST_STORAGE_PROJECT_NAME SELFHOST_STORAGE_COMPOSE_ARGS SELFHOST_STORAGE_MINIO_IDS \
-    SELFHOST_STORAGE_AGENT_GID
+    SELFHOST_STORAGE_AGENT_GID SELFHOST_MEDIA_UDP
 }
 
 _selfhost_storage_root() {
@@ -35,7 +37,7 @@ _selfhost_storage_root() {
   (cd -P -- "$1" 2>/dev/null && pwd -P) || return 1
 }
 
-# Only validated mode/identity/IDs/verdicts leave this data boundary. Credentials
+# Only validated mode/identity/IDs/port numbers/verdicts leave this data boundary. Credentials
 # enter through stdin (or the sanctioned file), never argv or exported variables.
 # Reader and installer validation share this single validator and endpoint parser.
 _selfhost_storage_data() {
@@ -222,6 +224,20 @@ try:
         model = json.load(sys.stdin)
         require(isinstance(model, dict))
         print(project_name(model.get("name")))
+    elif operation == "media-udp":
+        ports = set()
+        for item in json.load(sys.stdin)["services"]["media-plane"]["ports"]:
+            require(isinstance(item, dict))
+            if item.get("protocol") != "udp":
+                continue
+            published = str(item["published"])
+            require(re.fullmatch(r"[0-9]{1,5}(-[0-9]{1,5})?", published))
+            ends = published.split("-")
+            first, last = int(ends[0]), int(ends[-1])
+            require(0 < first <= last <= 65535)
+            ports.update(range(first, last + 1))
+        require(ports and len(ports) == max(ports) - min(ports) + 1)
+        print(f"{min(ports)}-{max(ports)}")
     elif operation in ("ids", "volumes"):
         values = sys.stdin.read().splitlines()
         pattern = r"[0-9a-f]{12,64}" if operation == "ids" else r"[A-Za-z0-9][A-Za-z0-9_.-]*"
@@ -318,7 +334,7 @@ selfhost_storage_scrub_environment() {
   # including the complete MFA keyring, must come from durable .env.
   unset ENVIRONMENT DOMAIN PUBLIC_IP POSTGRES_PASSWORD POSTGRES_APP_PASSWORD REDIS_PASSWORD \
     JWT_SECRET MFA_ENCRYPTION_KEY MFA_ENCRYPTION_KEY_VERSION MFA_ENCRYPTION_KEYS_RETIRED \
-    REQUIRE_MFA_AT_SIGNUP TERMS_URL PRIVACY_POLICY_URL \
+    REQUIRE_MFA_AT_SIGNUP EMAIL_POLICY AGE_POLICY COLLECTION_LIMITS_ENABLED TERMS_URL PRIVACY_POLICY_URL \
     PHONE_MFA_ENABLED PHONE_MFA_ROUTES PHONE_MFA_DESTINATION_HMAC_KEY \
     PHONE_MFA_CONSENT_VERSION PHONE_MFA_TERMS_URL PHONE_MFA_PRIVACY_URL PHONE_MFA_MOBILE_POLICY_URL PHONE_MFA_CONSENT_RETENTION_DAYS \
     TWILIO_VERIFY_SERVICE_SID TWILIO_VERIFY_API_KEY_SID TWILIO_VERIFY_API_KEY_SECRET \
@@ -405,6 +421,9 @@ selfhost_storage_resolve() {
     _selfhost_storage_refuse 'selfhost-storage: model resolution refused'
     return 1
   fi
+  # Docker inspect may block while the daemon publishes ports. Keep only the
+  # validated range from this project's resolved model for diagnostics.
+  SELFHOST_MEDIA_UDP="$(printf '%s' "$model" | _selfhost_storage_data media-udp)" || SELFHOST_MEDIA_UDP=''
 }
 
 selfhost_storage_select_image() {
@@ -444,6 +463,28 @@ except OSError:
 ' 2>/dev/null
 }
 
+# A Compose readiness timeout starts too late to bound Docker port publishing.
+# Read the state separately. Never echo Docker or application output.
+_selfhost_storage_media_failure() {
+  local result="$1" state reason='start failed' phase
+  case "$result" in
+    124|137) reason='startup deadline reached (900s)' ;;
+  esac
+  state="$(timeout --kill-after=1s 5s docker ps --all \
+    --filter "label=com.docker.compose.project=$SELFHOST_STORAGE_PROJECT_NAME" \
+    --filter label=com.docker.compose.service=media-plane \
+    --format '{{.State}}' 2>/dev/null)" || state=''
+  case "$state" in
+    created) phase='Created. Check Docker port publication, free memory and process limits' ;;
+    running) phase='Running. Check media-plane health and application readiness' ;;
+    exited) phase='Exited. Check media-plane startup logs' ;;
+    restarting) phase='Restarting. Check media-plane startup logs' ;;
+    *) phase='unavailable. Check Docker daemon and container status' ;;
+  esac
+  printf 'selfhost-storage: media-plane %s (configured UDP %s). State %s.\n' \
+    "$reason" "${SELFHOST_MEDIA_UDP:-unavailable}" "$phase" >&2
+}
+
 selfhost_storage_compose() {
   if [[ -z "$SELFHOST_STORAGE_PROJECT_ROOT" || -z "$SELFHOST_STORAGE_PROJECT_NAME" \
     || ${#SELFHOST_STORAGE_COMPOSE_ARGS[@]} -eq 0 ]]; then
@@ -471,15 +512,30 @@ selfhost_storage_compose() {
       export CONCORD_AGENT_GID
     fi
     local rc=0 diagnostic stdout_fd
+    local -a deadline=()
+    # Both normal and restore starts select media-plane as the final service.
+    # Managed egress performs its health wait separately and strips --wait.
+    if [[ "${1:-}" == up && "${*: -1}" == media-plane ]]; then
+      if ! command -v timeout >/dev/null; then
+        _selfhost_storage_refuse 'selfhost-storage: install GNU coreutils timeout before starting media-plane'
+        exit 1
+      fi
+      # Docker joins the two media networks in random order. In the slow order it
+      # publishes 2,000 UDP ports, removes them and publishes them again, which
+      # took about four times as long and passed 300 seconds on small servers.
+      deadline=(timeout --kill-after=10s 900s)
+    fi
     exec {stdout_fd}>&1
     diagnostic="$(
-      docker compose "${SELFHOST_STORAGE_COMPOSE_ARGS[@]}" "$@" 2>&1 1>&"$stdout_fd" \
+      "${deadline[@]}" docker compose "${SELFHOST_STORAGE_COMPOSE_ARGS[@]}" "$@" 2>&1 1>&"$stdout_fd" \
         | _selfhost_storage_compose_diagnostic
       exit "${PIPESTATUS[0]}"
     )" || rc=$?
     exec {stdout_fd}>&-
     if [[ "$rc" -ne 0 ]]; then
-      if [[ "$diagnostic" == daemon ]]; then
+      if (( ${#deadline[@]} )); then
+        _selfhost_storage_media_failure "$rc"
+      elif [[ "$diagnostic" == daemon ]]; then
         printf '%s\n' 'selfhost-storage: Docker daemon unavailable or inaccessible; check Docker service and socket permissions' >&2
       else
         printf '%s\n' 'selfhost-storage: Compose command failed' >&2

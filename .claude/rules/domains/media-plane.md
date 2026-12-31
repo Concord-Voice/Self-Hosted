@@ -93,6 +93,14 @@ cutover/rollback procedure.
 Existing Redis auth fences still apply; a separate auth budget and stronger
 Redis-outage availability are not implemented by this contract.
 
+## NATS service identity and messages
+
+Connect over TLS with the media plane's own client certificate and NKey.
+Use the shared `NatsService` to sign lifecycle and telemetry messages with
+the configured Bus-MAC keyring. Lifecycle messages also carry the media
+process boot ID. Keep that ID stable for the process lifetime and generate
+a new one on restart so the control plane can distinguish room owners.
+
 ## Voice lifecycle publisher clock
 
 All `voice.joined`, `voice.left`, `voice.room_empty`, and `voice.heartbeat`
@@ -1203,9 +1211,14 @@ applies them (latch, pause, evict, emit, log).
     than 283 bytes earns less than one packet, so a sustained stream of small probes can still
     trip an ordinary mic. RTX bytes give no credit, and a video packet repaired by RTX takes its
     bytes off the credit. For one interval, a producer closed without a final sample adds its last
-    bytes to the credit, and a producer closed on a transport that was then replaced takes its last
-    bytes off the new transport's credit. A client that closed its audio and left before the tick
-    has no reading to measure probes from, so its pending packets get the full capped credit.
+    bytes to the credit. A client that closed its audio and left before the tick has no reading
+    that covers its last packets, so that interval gets the full capped credit. If it rejoined
+    before the tick, the packets in its final samples earn credit on top of the new transport's
+    own, up to the cap. A client that left without closing has no such packets, and the time that
+    was never counted earns no credit.
+    Bytes left by producers from before a rejoin do not reduce the new transport's credit.
+    If such a slot also holds bytes from a producer closed after the rejoin, those bytes add to
+    the credit for that interval, up to the cap.
     A modified client can buy credit by uploading junk RTP.
     `MAX_PROBE_CREDIT_PPS` caps the credit at 600 packets a second, and one credit serves both
     audio slots, so each can reach its tier's packet limit plus 600. The audio byte limit takes no

@@ -10,7 +10,6 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/presence"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 	natsclient "github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/nats"
-	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/nats/natstest"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -34,7 +33,7 @@ type duplicateJoinFixture struct {
 
 func newDuplicateJoinFixture(t *testing.T) duplicateJoinFixture {
 	t.Helper()
-	publisher := natstest.Connect(t, natsTestURL())
+	publisher := connectControlPlaneNATS(t)
 	ts := testhelpers.SetupTestServer(t)
 	user := ts.CreateTestUser(t, "dup_join_replay_user")
 	serverID := ts.CreateTestServer(t, user.ID, "Dup Join Replay")
@@ -42,7 +41,7 @@ func newDuplicateJoinFixture(t *testing.T) duplicateJoinFixture {
 
 	// Keep only this test's user, so a late disconnect from another test on the
 	// shared subject cannot land in the window. Never block the NATS callback.
-	observer := natstest.Connect(t, natsTestURL())
+	observer := connectMediaPlaneNATS(t)
 	disconnects := make(chan map[string]interface{}, 4)
 	subscription, err := observer.Subscribe(natsSubjectEnforceDisconnectForTest, func(data []byte) {
 		var payload map[string]interface{}

@@ -464,9 +464,9 @@ func TestMFAEnforcement_LockTimeoutIs503WithinTheBound(t *testing.T) {
 //     Users before S, the PUT's own order; the PUT takes no advisory lock, so
 //     that lock adds no edge.
 //   - TOTPDisable by the actor: users(actor) NO KEY UPDATE -> user_mfa_totp
-//     read and DELETE -> UPDATE users(actor). Both start at users(actor) in
-//     conflicting modes, so they serialize before either touches
-//     user_mfa_totp.
+//     read and DELETE -> UPDATE users(actor), or a rollback when that was the
+//     actor's last factor. Both start at users(actor) in conflicting modes,
+//     so they serialize before either touches user_mfa_totp.
 //
 // Each pair runs its deterministic interleavings, each in both directions
 // (ON, and OFF with a backup code), then concurrent start-barrier races:
@@ -537,7 +537,7 @@ const (
 	putServerGone   = "server gone"
 	putNotAMember   = "not a member"
 	putActorGone    = "actor gone"
-	putEnrollment   = "enrollment required"
+	putInvalidCode  = "invalid code"
 	putLockConflict = "lock conflict 503"
 )
 
@@ -552,8 +552,8 @@ func classifyPut(w *httptest.ResponseRecorder, on bool) string {
 		return putActorGone
 	case w.Code == http.StatusForbidden && body == mfaErrorBody("Not a member of this server"):
 		return putNotAMember
-	case w.Code == http.StatusForbidden && strings.Contains(body, `"mfa_enrollment_required":true`):
-		return putEnrollment
+	case w.Code == http.StatusForbidden && body == mfaErrorBody("Invalid MFA code"):
+		return putInvalidCode
 	case w.Code == http.StatusServiceUnavailable && w.Header().Get("Retry-After") == "1":
 		return putLockConflict
 	}
@@ -591,6 +591,8 @@ func newLockFixture(t *testing.T, env *mfaEnv, enforcing bool) lockFixture {
 
 type lockCounterpart struct {
 	name string
+	// prepare, when set, adds to the fixture before either request starts.
+	prepare func(t *testing.T, env *mfaEnv, f lockFixture)
 	// fragment is a statement the counterpart runs while holding the locks the
 	// argument above names; "counterpart holds its locks" pauses it there.
 	fragment string
@@ -614,6 +616,15 @@ func lockCounterparts() []lockCounterpart {
 			"password": testhelpers.TestAuthPlaintext, "mfa_code": mfaCode,
 			"confirmed_owned_server_ids": confirmedOwnedServerIDs,
 		}, testhelpers.AuthHeaders(u.AccessToken))
+	}
+	disableTOTP := func(t *testing.T, env *mfaEnv, f lockFixture) *httptest.ResponseRecorder {
+		code, err := totp.GenerateCode(f.adminTOTPSecret, time.Now())
+		if err != nil {
+			t.Errorf("generate TOTP code: %v", err)
+		}
+		return env.ts.DoRequest(http.MethodPost, "/api/v1/mfa/totp/disable",
+			map[string]any{"password": testhelpers.TestAuthPlaintext, "code": code},
+			testhelpers.AuthHeaders(f.admin.AccessToken))
 	}
 	return []lockCounterpart{
 		{
@@ -674,19 +685,23 @@ func lockCounterparts() []lockCounterpart {
 			putQueuesBehind: true,
 		},
 		{
-			name:     "TOTPDisable by the actor",
-			fragment: `DELETE FROM user_mfa_totp WHERE user_id = $1`,
-			do: func(t *testing.T, env *mfaEnv, f lockFixture) *httptest.ResponseRecorder {
-				code, err := totp.GenerateCode(f.adminTOTPSecret, time.Now())
-				if err != nil {
-					t.Errorf("generate TOTP code: %v", err)
-				}
-				return env.ts.DoRequest(http.MethodPost, "/api/v1/mfa/totp/disable",
-					map[string]any{"password": testhelpers.TestAuthPlaintext, "code": code},
-					testhelpers.AuthHeaders(f.admin.AccessToken))
+			name:            "TOTPDisable of the actor's only factor",
+			fragment:        `DELETE FROM user_mfa_totp WHERE user_id = $1`,
+			do:              disableTOTP,
+			wantCode:        http.StatusConflict,
+			putOutcomes:     []string{putOK},
+			putQueuesBehind: true,
+		},
+		{
+			name: "TOTPDisable by an actor with a security key",
+			prepare: func(t *testing.T, env *mfaEnv, f lockFixture) {
+				mfaListServersEnroll(t, env.ts, f.admin.ID)
 			},
-			wantCode:        http.StatusOK,
-			putOutcomes:     []string{putOK, putEnrollment},
+			fragment: `DELETE FROM user_mfa_totp WHERE user_id = $1`,
+			do:       disableTOTP,
+			wantCode: http.StatusOK,
+			// A disable that commits first deletes the backup code an OFF sends.
+			putOutcomes:     []string{putOK, putInvalidCode},
 			putQueuesBehind: true,
 		},
 	}
@@ -698,6 +713,9 @@ func lockCounterparts() []lockCounterpart {
 func runLockPair(t *testing.T, env *mfaEnv, spy *sqlStateSpy, c lockCounterpart, sched lockSchedule, i int) {
 	on := i%2 == 0
 	f := newLockFixture(t, env, !on)
+	if c.prepare != nil {
+		c.prepare(t, env, f)
+	}
 	body := bodyOn()
 	if !on {
 		body = bodyOff(mfaBackupCode)

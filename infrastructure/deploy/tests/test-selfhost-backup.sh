@@ -17,7 +17,7 @@ fail() { echo "FAIL: $1"; fails=$((fails + 1)); }
 fixture() {
   ROOT="$WORK/root-$RANDOM$RANDOM"
   mkdir -p "$ROOT/infrastructure/deploy"
-  printf 'POSTGRES_PASSWORD=x\nJWT_SECRET=archive-jwt-secret\n' >"$ROOT/.env"
+  printf 'POSTGRES_PASSWORD=x\nJWT_SECRET=archive-jwt-secret\n' >"$ROOT/.env" # pragma: allowlist secret
   printf 'v9.9.9\n' >"$ROOT/VERSION"
   : >"$WORK/calls"
   STUB_MODE="$1"
@@ -178,6 +178,26 @@ if [[ $rc -eq 0 && -z "$configured_out" && ! -s "$WORK/configured.err" ]]; then
 else
   fail "configured root owner rc=$rc out=$configured_out err=$(cat "$WORK/configured.err")"
 fi
+
+# `up` refuses to start without each of these, so restore checks them while the
+# stack still runs.
+for missing in security_log_boundary db_roles_secrets nats_credentials; do
+  if (
+    PROJECT_ROOT="$ROOT" SCRIPT_DIR="$DEPLOY"
+    require_security_log_boundary() { :; }
+    require_db_roles_secrets() { :; }
+    require_nats_credentials() { :; }
+    # shellcheck source=../selfhost-backup.sh
+    source "$DEPLOY/selfhost-backup.sh"
+    _restore_preflight || exit 1
+    eval "require_$missing() { return 1; }"
+    ! _restore_preflight
+  ) >/dev/null 2>&1; then
+    pass "root-owned restore preflight requires $missing"
+  else
+    fail "root-owned restore preflight ignored $missing"
+  fi
+done
 
 # ── backup admission refuses before staging or copies ─────────────────
 fixture bundled
@@ -460,7 +480,7 @@ refuse_case "a different release" "$archive"
 printf 'v9.9.9\n' >"$ROOT/VERSION"
 printf 'POSTGRES_PASSWORD=other\n' >"$ROOT/.env"
 refuse_case "a different .env" "$archive"
-printf 'POSTGRES_PASSWORD=x\nJWT_SECRET=archive-jwt-secret\n' >"$ROOT/.env"
+printf 'POSTGRES_PASSWORD=x\nJWT_SECRET=archive-jwt-secret\n' >"$ROOT/.env" # pragma: allowlist secret
 cp -r "$WORK/x1" "$WORK/x-jwt-missing"; printf 'POSTGRES_PASSWORD=x\n' >"$WORK/x-jwt-missing/env"
 refresh_env_checksum "$WORK/x-jwt-missing"; repack "$WORK/x-jwt-missing" "$WORK/jwt-missing.tar.gz"
 refuse_case "an archive missing JWT_SECRET" "$WORK/jwt-missing.tar.gz"
@@ -473,7 +493,7 @@ printf 'POSTGRES_PASSWORD=x\nJWT_SECRET=archive-jwt-secret\nexport JWT_SECRET=ar
 refuse_case "an install with a second, exported JWT_SECRET" "$archive"
 printf 'POSTGRES_PASSWORD=x\n  JWT_SECRET=archive-jwt-secret\n' >"$ROOT/.env"
 refuse_case "an install with only an indented JWT_SECRET" "$archive"
-printf 'POSTGRES_PASSWORD=x\nJWT_SECRET=archive-jwt-secret\n' >"$ROOT/.env"
+printf 'POSTGRES_PASSWORD=x\nJWT_SECRET=archive-jwt-secret\n' >"$ROOT/.env" # pragma: allowlist secret
 STUB_MODE=byo-s3 refuse_case "a storage-mode mismatch" "$archive"
 printf 'not a tarball' >"$WORK/junk.tar.gz"
 refuse_case "a non-archive" "$WORK/junk.tar.gz"

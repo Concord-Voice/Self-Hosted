@@ -108,10 +108,8 @@ function mediaPlaneTestFilterPaths(workflow: string): string[] {
 /**
  * Whether a `paths-filter` glob covers an exact repo-relative file path.
  *
- * Models exactly TWO shapes — an exact path, and a trailing `/**` prefix — which
- * is the entire vocabulary both filters use today. `paths-filter` accepts far
- * more (`*.ts`, a leading `**\/`, negations), and this function does not
- * pretend to.
+ * Supports exact paths, recursive directory prefixes and the root Compose
+ * glob used in both filters. The Compose wildcard cannot cross a slash.
  *
  * The narrowness is stated rather than silently absorbed. An unmodelled pattern
  * simply covers nothing here, which would surface as "import X is uncovered" —
@@ -120,6 +118,7 @@ function mediaPlaneTestFilterPaths(workflow: string): string[] {
  * below turns that into an explicit failure naming the pattern instead.
  */
 function filterCovers(pattern: string, path: string): boolean {
+  if (pattern === 'docker-compose*.yml') return /^docker-compose[^/]*\.yml$/.test(path);
   if (pattern === path) return true;
   if (pattern.endsWith('/**')) return path.startsWith(pattern.slice(0, -2));
   return false;
@@ -127,6 +126,7 @@ function filterCovers(pattern: string, path: string): boolean {
 
 /** Whether this guard's coverage model can reason about a pattern at all. */
 function supportedShape(pattern: string): boolean {
+  if (pattern === 'docker-compose*.yml') return true;
   if (pattern.endsWith('/**')) return !pattern.slice(0, -3).includes('*');
   return !pattern.includes('*');
 }
@@ -235,6 +235,15 @@ describe('CI path filters cover this workspace real dependencies', () => {
     const dockerGate = jobIfBlock(build, 'media-plane-docker-warm');
     expect(dockerGate).not.toContain('media-plane-tests');
     expect(dockerGate).toContain("needs.changes.outputs.media-plane == 'true'");
+  });
+
+  it('matches only root Compose filenames for the shared filter glob', () => {
+    const glob = 'docker-compose*.yml';
+    expect(filterCovers(glob, 'docker-compose.yml')).toBe(true);
+    expect(filterCovers(glob, 'docker-compose.production.yml')).toBe(true);
+    expect(filterCovers(glob, 'docker-compose/subdir.yml')).toBe(false);
+    expect(filterCovers(glob, 'subdir/docker-compose.yml')).toBe(false);
+    expect(supportedShape('other*.yml')).toBe(false);
   });
 
   it('keeps the two workflow filters identical', () => {

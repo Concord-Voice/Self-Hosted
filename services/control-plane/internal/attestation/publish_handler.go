@@ -11,6 +11,12 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/securityevent"
 )
 
+// Request and bearer bounds for attestation publish endpoints.
+const (
+	MaxPublishBodyBytes = 16 << 10
+	MaxOIDCBearerBytes  = 16 << 10
+)
+
 // extractBearer extracts the raw OIDC token from the Authorization header.
 // Returns (raw, true) on success, or ("", false) after writing a 401 response.
 // Caller short-circuits on !ok.
@@ -23,6 +29,11 @@ func (h *Handler) extractBearer(c *gin.Context) (string, bool) {
 		// Either empty header or Bearer prefix missing.
 		h.emit(c.Request.Context(), securityevent.Event{EventType: securityevent.EventSecurityControl, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonAttestationRejected})
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "missing bearer token"})
+		return "", false
+	}
+	if len(raw) > MaxOIDCBearerBytes {
+		h.emit(c.Request.Context(), securityevent.Event{EventType: securityevent.EventSecurityControl, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonAttestationRejected})
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid bearer token"})
 		return "", false
 	}
 	return raw, true
@@ -129,9 +140,19 @@ func (h *Handler) PublishSPA(c *gin.Context) {
 		return
 	}
 
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, MaxPublishBodyBytes)
 	var p PublishSPAPayload
 	if err := c.ShouldBindJSON(&p); err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "request body too large"})
+			return
+		}
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	if !verifySpaVersionPattern.MatchString(p.SpaVersion) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid spa_version"})
 		return
 	}
 	// Hash format guard (finding #22). Gin's struct tags don't support
@@ -208,9 +229,19 @@ func (h *Handler) PublishBinary(c *gin.Context) {
 		return
 	}
 
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, MaxPublishBodyBytes)
 	var p PublishBinaryPayload
 	if err := c.ShouldBindJSON(&p); err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "request body too large"})
+			return
+		}
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	if !verifyVersionPattern.MatchString(p.Version) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid version"})
 		return
 	}
 	// Re-parse via ParsePlatform: gin's JSON unbinder happily casts any string

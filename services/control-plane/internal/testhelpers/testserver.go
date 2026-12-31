@@ -21,6 +21,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/activepresence"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/api"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/auth"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/database"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dmblock"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/loginfamily"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/phoneverify"
@@ -29,8 +30,10 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/securityevent"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/users"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/websocket"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/busmac"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/config"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/nats/natstest"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
@@ -169,6 +172,19 @@ func SetupTestServerWithPhoneVerificationProviderAndSMTP(t *testing.T, provider 
 	return setupTestServerWithSMTP(t, nil, provider, host, port, roots, authorityDeps{})
 }
 
+// RouterBus supplies the test broker address and its matching signing keyring.
+// A local test without a broker still constructs a fully configured router.
+func RouterBus(t *testing.T) (string, *busmac.Keyring) {
+	t.Helper()
+	natsURL := os.Getenv("NATS_URL")
+	if natsURL == "" || natsURL == "tls://127.0.0.1:1" {
+		natsURL = natstest.Disconnected(t)
+	}
+	busKeys, keyErr := busmac.ParseKeyring(os.Getenv("BUS_MAC_KEYRING"))
+	require.NoError(t, keyErr)
+	return natsURL, busKeys
+}
+
 func setupTestServerWithSMTP(t *testing.T, routerDB *sql.DB, phoneProvider phoneverify.Provider, smtpHost string, smtpPort int, roots *x509.CertPool, authority authorityDeps) *TestServer {
 	t.Helper()
 
@@ -178,14 +194,21 @@ func setupTestServerWithSMTP(t *testing.T, routerDB *sql.DB, phoneProvider phone
 
 	db, dbCleanup := SetupTestDB(t)
 	redisClient, redisCleanup := SetupTestRedis(t)
+	// cmd/server makes the identity at boot, before the router.
+	if _, err := database.EnsureServerIdentity(t.Context(), db, ""); err != nil {
+		t.Fatalf("testhelpers: server identity: %v", err)
+	}
 
+	natsURL, busKeys := RouterBus(t)
 	cfg := &config.Config{
+		BusMAC:                           busKeys,
 		WSEventBudget:                    config.WSEventBudgetConfig{Enabled: false, ScalePercent: 100},
 		Environment:                      "test",
 		Port:                             "0",
 		JWTSecret:                        TestJWTSecret,
 		AllowedOrigins:                   []string{"*"},
 		InstanceType:                     os.Getenv("INSTANCE_TYPE"),
+		EmailPolicy:                      os.Getenv("EMAIL_POLICY"),
 		MFAEncryptionKey:                 "0000000000000000000000000000000000000000000000000000000000000000",
 		MFAEncryptionKeyVersion:          1,
 		WebAuthnRPID:                     "localhost",
@@ -193,7 +216,7 @@ func setupTestServerWithSMTP(t *testing.T, routerDB *sql.DB, phoneProvider phone
 		ActivityHistoryClusterEnabled:    true,
 		ControlPlaneReplicaCount:         1,
 		ControlPlaneReplicaCountExplicit: true,
-		NATSUrl:                          os.Getenv("NATS_URL"),
+		NATSUrl:                          natsURL,
 		// Empty by default, so the client-version gate is OFF for every suite
 		// that does not opt in — which is all of them but the one that exists to
 		// exercise it. That default is exactly why the 2026-09-02 outage was
@@ -358,6 +381,14 @@ func (ts *TestServer) insertE2EEKeys(t *testing.T, userID string) {
 	)
 	if err != nil {
 		t.Fatalf("testhelpers: failed to create public key: %v", err)
+	}
+}
+
+// setPublicKey replaces the fixture public key of a user.
+func (ts *TestServer) setPublicKey(t *testing.T, userID string, spki []byte) {
+	t.Helper()
+	if _, err := ts.DB.Exec(`UPDATE public_keys SET public_key = $1 WHERE user_id = $2`, spki, userID); err != nil {
+		t.Fatalf("testhelpers: store public key: %v", err)
 	}
 }
 

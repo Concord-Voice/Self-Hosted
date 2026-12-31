@@ -78,7 +78,7 @@ func pairedFactorRemovalStrandsTx(ctx context.Context, tx *sql.Tx, userID string
 // matching the existing email/phone settings flows; the phone eligibility and
 // recovery-only state are rechecked under the lock.
 func (h *Handler) emailPhonePairReadyTx(ctx context.Context, tx *sql.Tx, userID string, emailEnabled bool) (bool, error) {
-	if !emailEnabled || !h.emailCodesAllowed() || h.phone == nil || !h.phone.PhoneAvailable() {
+	if !emailEnabled || !h.signInEmailAvailable() || h.phone == nil || !h.phone.PhoneAvailable() {
 		return false, nil
 	}
 	phoneEligible, err := h.phone.FactorEligibleTx(ctx, tx, userID)

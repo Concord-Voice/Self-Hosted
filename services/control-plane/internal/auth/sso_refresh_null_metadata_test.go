@@ -6,6 +6,7 @@ import (
 	"context"
 	"database/sql"
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/auth"
@@ -62,13 +63,6 @@ func TestSSORefresh_NullDeviceMetadata_Returns200(t *testing.T) {
 	headers.Set("X-Machine-Id", machineID)
 	w := ts.DoRequest("POST", "/api/v1/auth/refresh", nil, headers)
 
-	if w.Code != http.StatusOK {
-		// Distinguish the real defect (NULL-scan failure) from an unrelated
-		// 500 (e.g. a setup error), so a failure here is unambiguous evidence.
-		require.Contains(t, logs.String(), "converting NULL to string",
-			"a 500 here must be caused by the NULL device-metadata scan, not something else")
-	}
-
 	require.Equal(t, http.StatusOK, w.Code,
 		"an SSO session must survive its first refresh; a 500 here is the NULL metadata scan (fetchActiveRefreshToken Scans NULL device_name/ip_address/user_agent into plain string fields)")
 
@@ -79,6 +73,10 @@ func TestSSORefresh_NullDeviceMetadata_Returns200(t *testing.T) {
 	testhelpers.ParseJSON(t, w, &response)
 	require.NotEmpty(t, response.RefreshToken)
 	require.Equal(t, sessionID, response.PreviousSessionID)
+	assert.False(t, strings.Contains(logs.String(), "converting NULL to string"))
+	assert.False(t, strings.Contains(logs.String(), machineID))
+	assert.False(t, strings.Contains(logs.String(), "sso-test-agent"))
+	assert.False(t, strings.Contains(logs.String(), user.ID))
 
 	var successorID, deviceName, ipAddress, successorMachineID string
 	var userAgent sql.NullString

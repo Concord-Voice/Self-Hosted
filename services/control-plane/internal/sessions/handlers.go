@@ -266,11 +266,11 @@ func (h *Handler) getUserRevocationMode(ctx context.Context, userID string) stri
 // auth.ErrAccountLocked while the account is locked; any other error is a
 // lookup, Redis or hash fault and carries no credential.
 func (h *Handler) verifyUserPassword(ctx context.Context, userID, password string) (bool, error) {
-	var email, passwordHash string
-	if err := h.db.QueryRowContext(ctx, `SELECT email, password_hash FROM users WHERE id = $1`, userID).Scan(&email, &passwordHash); err != nil {
+	var passwordHash string
+	if err := h.db.QueryRowContext(ctx, `SELECT password_hash FROM users WHERE id = $1`, userID).Scan(&passwordHash); err != nil {
 		return false, fmt.Errorf("failed to fetch password hash: %w", err)
 	}
-	match, err := auth.VerifyPasswordWithLockout(ctx, h.redis, email, password, passwordHash)
+	match, err := auth.VerifyPasswordWithLockout(ctx, h.redis, auth.CanonicalUserLockoutKey(userID), password, passwordHash)
 	if err != nil {
 		return false, fmt.Errorf("password verification error: %w", err)
 	}

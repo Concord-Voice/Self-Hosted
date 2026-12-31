@@ -23,7 +23,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/config"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/mediaproof"
-	natsclient "github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/nats"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/nats/natstest"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	rawnats "github.com/nats-io/nats.go"
@@ -82,12 +82,11 @@ func TestLoginFamilyA2FinalAuthorityAfterPrepare(t *testing.T) {
 			admission := uuid.NewString()
 			_, err = db.Exec(`INSERT INTO voice_pending_admissions(channel_id,user_id,admission_id,socket_id,expires_at) VALUES($1,$2,$3,'family-socket',clock_timestamp()+INTERVAL '30 seconds')`, channel, member, admission)
 			require.NoError(t, err)
-			bus, err := rawnats.Connect(admissionNATSTestURL())
-			require.NoError(t, err, "A2 requires real NATS; configure NATS_URL")
-			t.Cleanup(bus.Close)
-			control, err := natsclient.Connect(admissionNATSTestURL())
-			require.NoError(t, err)
-			t.Cleanup(func() { require.NoError(t, control.Close()) })
+			url, fixture := natstest.StartBroker(t)
+			natstest.SetControlPlaneEnv(t, fixture)
+			t.Setenv("NATS_URL", url)
+			bus := natstest.SDK(t, url, fixture, natstest.ServiceMediaPlane)
+			control := natstest.ConnectRole(t, url, fixture, natstest.ServiceControlPlane)
 			prepared := make(chan *rawnats.Msg, 1)
 			sub, err := bus.Subscribe(voiceAdmissionActivationSubject, func(msg *rawnats.Msg) { prepared <- msg })
 			require.NoError(t, err)

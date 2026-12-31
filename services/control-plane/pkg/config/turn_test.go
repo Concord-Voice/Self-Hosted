@@ -6,6 +6,8 @@ import (
 	"encoding/base64"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -318,4 +320,59 @@ func TestICEServersFullConfigAllTURNShareSameCredentials(t *testing.T) {
 	assert.Equal(t, servers[1].Credential, servers[2].Credential)
 	assert.Equal(t, servers[1].Username, servers[3].Username)
 	assert.Equal(t, servers[1].Credential, servers[3].Credential)
+}
+
+func TestBucketedTURNExpiry(t *testing.T) {
+	base := time.Date(2026, 12, 29, 10, 15, 0, 0, time.UTC)
+	later := base.Add(30 * time.Minute)
+	e1 := bucketedTURNExpiry(base, defaultTURNCredentialTTL)
+	e2 := bucketedTURNExpiry(later, defaultTURNCredentialTTL)
+	assert.Equal(t, e1, e2, "calls within the same hour bucket must share one username expiry")
+	assert.GreaterOrEqual(t, e1-base.Unix(), int64(defaultTURNCredentialTTL/time.Second))
+	assert.LessOrEqual(t, e1-base.Unix(), int64((defaultTURNCredentialTTL+turnCredentialExpiryBucket)/time.Second))
+	assert.Equal(t, int64(0), e1%int64(turnCredentialExpiryBucket/time.Second))
+
+	short := bucketedTURNExpiry(base, 15*time.Minute)
+	assert.Equal(t, base.Add(15*time.Minute).Unix(), short)
+}
+
+// coturnConfInt returns the value of an integer option in the shipped coturn config.
+func coturnConfInt(t *testing.T, option string) int {
+	t.Helper()
+	confPath := filepath.Join("..", "..", "..", "..", "infrastructure", "docker", "coturn", "turnserver.conf")
+	raw, err := os.ReadFile(confPath) //nolint:gosec // repo-relative test fixture path
+	require.NoError(t, err)
+	m := regexp.MustCompile(`(?m)^[ \t]*`+regexp.QuoteMeta(option)+`[ \t=]+(\d+)[ \t]*$`).FindAllSubmatch(raw, -1)
+	require.Len(t, m, 1, "%s must be set exactly once", option)
+	n, err := strconv.Atoi(string(m[0][1]))
+	require.NoError(t, err)
+	return n
+}
+
+// A desktop client allocates one relay per WebRTC transport, TURN URL and network
+// interface, and keeps all of them for the whole call. coturn counts them per
+// user ID, across every device.
+func TestTURNQuotasCoverClientAllocations(t *testing.T) {
+	const (
+		transports = 3 // Desktop: send, receive audio, receive video
+		devices    = 2
+		interfaces = 2 // for example Wi-Fi and Ethernet, or the old and new network of a reconnect
+	)
+	cfg := &Config{TURNServerHost: turnHost, TURNSecret: turnSecret}
+	turnURLs := 0
+	for _, s := range cfg.ICEServers(turnUser1) {
+		if s.Credential != "" {
+			turnURLs++
+		}
+	}
+	require.Positive(t, turnURLs)
+
+	userQuota, totalQuota := coturnConfInt(t, "user-quota"), coturnConfInt(t, "total-quota")
+	perDevice := transports * turnURLs * interfaces
+	assert.GreaterOrEqual(t, userQuota, perDevice*devices,
+		"user-quota must cover transports x TURN URLs x devices x interfaces")
+	assert.LessOrEqual(t, userQuota*2+perDevice, totalQuota, "two users at their limit must leave room for one more device")
+
+	relayPorts := coturnConfInt(t, "max-port") - coturnConfInt(t, "min-port") + 1
+	assert.LessOrEqual(t, totalQuota, relayPorts, "every allocation needs its own relay port")
 }

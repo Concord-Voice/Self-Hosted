@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"database/sql/driver"
@@ -128,6 +129,8 @@ func TestHandleMFAChallengeGetLoginMethodsErrorIsFatal(t *testing.T) {
 		challengeTok: "should-not-be-issued",
 	}
 	h := &Handler{mfaChecker: stub, log: logger.NewWithWriter(io.Discard)}
+	recorder := &securityEventRecorder{}
+	h.SetSecurityEvents(recorder)
 
 	c, rec := newMFAChallengeRecorder()
 	h.handleMFAChallenge(c.Request.Context(), c, "11111111-1111-1111-1111-111111111111", false, "epoch-1", securityevent.AuthPassword)
@@ -141,6 +144,12 @@ func TestHandleMFAChallengeGetLoginMethodsErrorIsFatal(t *testing.T) {
 	require.NotContains(t, body, "should-not-be-issued")
 	require.Zero(t, stub.enabledCalls, "the load-bearing login-method lookup must happen before optional enabled methods")
 	require.Zero(t, stub.challengeCalls)
+	require.True(t, middleware.NightwatchHandled(c))
+	require.Equal(t, []securityevent.Event{{
+		EventType: securityevent.EventDependency, Outcome: securityevent.OutcomeDegraded,
+		Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonDependencyUnavailable,
+		RouteTemplate: securityevent.RouteAuthLogin,
+	}}, recorder.events)
 }
 
 // buildMFAChallengeResponse is the SHARED builder behind the suspicious-refresh and
@@ -218,6 +227,8 @@ func TestHandleMFAChallengeGetEnabledMethodsErrorDegradesHint(t *testing.T) {
 		challengeTok: "challenge-token-abc",
 	}
 	h := &Handler{mfaChecker: stub, log: logger.NewWithWriter(io.Discard)}
+	recorder := &securityEventRecorder{}
+	h.SetSecurityEvents(recorder)
 
 	c, rec := newMFAChallengeRecorder()
 	h.handleMFAChallenge(c.Request.Context(), c, "22222222-2222-2222-2222-222222222222", false, "epoch-1", securityevent.AuthPassword)
@@ -230,6 +241,19 @@ func TestHandleMFAChallengeGetEnabledMethodsErrorDegradesHint(t *testing.T) {
 	require.Contains(t, body, "totp", "the selectable method list must still be present")
 	require.NotContains(t, body, "recovery_only_methods",
 		"the recovery-only hint degrades to absent when the superset read fails")
+	require.True(t, middleware.NightwatchHandled(c))
+	require.Equal(t, []securityevent.Event{
+		{
+			EventType: securityevent.EventDependency, Outcome: securityevent.OutcomeDegraded,
+			Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonDependencyUnavailable,
+			RouteTemplate: securityevent.RouteAuthLogin,
+		},
+		{
+			EventType: securityevent.EventMFA, Outcome: securityevent.OutcomeSuccess,
+			Severity: securityevent.SeverityInformational, ReasonCode: securityevent.ReasonChallengeRequired,
+			AuthMethod: securityevent.AuthPassword, RouteTemplate: securityevent.RouteAuthLogin,
+		},
+	}, recorder.events)
 }
 
 func TestPhoneChallengeOfferUnavailableCases(t *testing.T) {
@@ -360,7 +384,14 @@ func TestHandleMFAChallengeEmitsChallengeRequiredOnlyAfterIssuance(t *testing.T)
 				AuthMethod: securityevent.AuthPassword, RouteTemplate: securityevent.RouteAuthLogin,
 			}},
 		},
-		{name: "issuer failure", challengeErr: errors.New("issuer unavailable")},
+		{
+			name: "issuer failure", challengeErr: errors.New("issuer unavailable"),
+			wantEvents: []securityevent.Event{{
+				EventType: securityevent.EventDependency, Outcome: securityevent.OutcomeDegraded,
+				Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonDependencyUnavailable,
+				RouteTemplate: securityevent.RouteAuthLogin,
+			}},
+		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			stub := &mfaMethodsStub{enabledMethods: []string{"totp"}, loginMethods: []string{"totp"}, challengeTok: "issued-token", challengeErr: test.challengeErr}
@@ -373,7 +404,7 @@ func TestHandleMFAChallengeEmitsChallengeRequiredOnlyAfterIssuance(t *testing.T)
 
 			if test.challengeErr != nil {
 				require.Equal(t, http.StatusInternalServerError, response.Code)
-				require.False(t, middleware.NightwatchHandled(c))
+				require.True(t, middleware.NightwatchHandled(c))
 			} else {
 				require.True(t, middleware.NightwatchHandled(c))
 			}
@@ -542,7 +573,8 @@ func TestPreMFASessionDependencyFailuresBlockRefresh(t *testing.T) {
 		{name: "challenge response", db: enabledDB, checker: &mfaMethodsStub{loginMethods: []string{"totp"}, loginErr: errors.New("method store unavailable"), loginErrAfter: 1, challengeTok: "challenge-token"}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			h := &Handler{db: test.db, redis: rdb, mfaChecker: test.checker, log: logger.NewWithWriter(io.Discard)}
+			var routineOutput bytes.Buffer
+			h := &Handler{db: test.db, redis: rdb, mfaChecker: test.checker, log: logger.NewWithWriter(&routineOutput)}
 			recorder := &securityEventRecorder{}
 			h.SetSecurityEvents(recorder)
 			c, response := newMFAChallengeRecorder()
@@ -557,6 +589,9 @@ func TestPreMFASessionDependencyFailuresBlockRefresh(t *testing.T) {
 				AuthMethod: securityevent.AuthSession, RouteTemplate: securityevent.RouteAuthRefresh,
 			}}, recorder.events)
 			require.True(t, middleware.NightwatchHandled(c))
+			assert.NotContains(t, routineOutput.String(), "user-fixture")
+			assert.NotContains(t, routineOutput.String(), "method store unavailable")
+			assert.NotContains(t, routineOutput.String(), "challenge store unavailable")
 		})
 	}
 }

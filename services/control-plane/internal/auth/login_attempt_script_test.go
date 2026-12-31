@@ -5,6 +5,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -60,7 +61,7 @@ func TestRecordCheckedFailure_LocksOnlyAtThreshold(t *testing.T) {
 
 	for i := 1; i < loginLockoutThreshold; i++ {
 		require.True(t, mustReserve(t, h))
-		h.recordCheckedFailure(ctx, attemptEmail)
+		require.NoError(t, h.recordCheckedFailure(ctx, attemptEmail))
 	}
 	assert.False(t, mini.Exists("login_lockout:"+attemptEmail))
 	v, err := mini.Get("login_attempts:" + attemptEmail)
@@ -68,24 +69,25 @@ func TestRecordCheckedFailure_LocksOnlyAtThreshold(t *testing.T) {
 	assert.Equal(t, "4", v, "a checked failure must not count the guess twice")
 
 	require.True(t, mustReserve(t, h))
-	h.recordCheckedFailure(ctx, attemptEmail)
+	require.NoError(t, h.recordCheckedFailure(ctx, attemptEmail))
 	assert.True(t, mini.Exists("login_lockout:"+attemptEmail))
 
 	// A second failure from the same burst must not escalate the lock again.
-	h.recordCheckedFailure(ctx, attemptEmail)
+	require.NoError(t, h.recordCheckedFailure(ctx, attemptEmail))
 	lc, err := mini.Get("login_lockout_count:" + attemptEmail)
 	require.NoError(t, err)
 	assert.Equal(t, "1", lc)
 }
 
-func TestRecordFailedLogin_CountsAndEscalatesToTheLongestLock(t *testing.T) {
+func TestLoginAttempts_CountsAndEscalatesToTheLongestLock(t *testing.T) {
 	h, mini, _ := newLoginAttemptRig(t)
 	ctx := context.Background()
 
 	want := []time.Duration{15 * time.Minute, 30 * time.Minute, 60 * time.Minute, 60 * time.Minute}
 	for _, d := range want {
 		for i := 0; i < loginLockoutThreshold; i++ {
-			require.NoError(t, h.recordFailedLogin(ctx, attemptEmail))
+			require.True(t, mustReserve(t, h))
+			require.NoError(t, h.recordCheckedFailure(ctx, attemptEmail))
 		}
 		require.True(t, mini.Exists("login_lockout:"+attemptEmail))
 		assert.Equal(t, d, mini.TTL("login_lockout:"+attemptEmail))
@@ -93,7 +95,7 @@ func TestRecordFailedLogin_CountsAndEscalatesToTheLongestLock(t *testing.T) {
 	}
 }
 
-func TestLoginAttemptScript_RedisErrorsFailClosedAndLog(t *testing.T) {
+func TestLoginAttemptScript_RedisErrorsFailClosedWithoutRoutineLog(t *testing.T) {
 	h, mini, logs := newLoginAttemptRig(t)
 	ctx := context.Background()
 	mini.Close()
@@ -101,14 +103,14 @@ func TestLoginAttemptScript_RedisErrorsFailClosedAndLog(t *testing.T) {
 	ok, err := h.reserveLoginAttempt(ctx, attemptEmail)
 	assert.False(t, ok, "a Redis error must refuse the guess")
 	assert.Error(t, err, "a Redis error must not look like a lock")
-	h.recordCheckedFailure(ctx, attemptEmail)
-	assert.Error(t, h.recordFailedLogin(ctx, attemptEmail), "a Redis error must reach the caller")
-	h.clearLoginAttempts(ctx, attemptEmail)
+	assert.Error(t, h.recordCheckedFailure(ctx, attemptEmail), "a Redis error must remain observable")
+	assert.Error(t, h.clearLoginAttempts(ctx, attemptEmail), "a Redis error must remain observable")
 
 	out := logs.String()
-	assert.Contains(t, out, "login lockout: reserve attempt failed")
-	assert.Contains(t, out, "login lockout: record failure failed")
-	assert.Contains(t, out, "login lockout: clear attempts failed")
+	assert.False(t, strings.Contains(out, "login lockout: reserve attempt failed"))
+	assert.False(t, strings.Contains(out, "login lockout: record failure failed"))
+	assert.False(t, strings.Contains(out, "login lockout: clear attempts failed"))
+	assert.False(t, strings.Contains(out, attemptEmail))
 }
 
 func TestVerifyCredentials_RefusesOverThreshold(t *testing.T) {
@@ -155,7 +157,7 @@ func TestClearLoginAttempts_KeepsALockSetDuringTheGuess(t *testing.T) {
 	}
 	require.True(t, mini.Exists("login_lockout:"+attemptEmail))
 
-	h.clearLoginAttempts(ctx, attemptEmail)
+	require.NoError(t, h.clearLoginAttempts(ctx, attemptEmail))
 	assert.True(t, mini.Exists("login_lockout:"+attemptEmail), "a success must not lift a burst lock")
 	assert.True(t, mini.Exists("login_lockout_count:"+attemptEmail), "a success must not reset escalation while locked")
 }
@@ -166,7 +168,7 @@ func TestClearLoginAttempts_ResetsCountersWhenNotLocked(t *testing.T) {
 
 	require.NoError(t, mini.Set("login_lockout_count:"+attemptEmail, "2"))
 	require.True(t, mustReserve(t, h))
-	h.clearLoginAttempts(ctx, attemptEmail)
+	require.NoError(t, h.clearLoginAttempts(ctx, attemptEmail))
 	assert.False(t, mini.Exists("login_attempts:"+attemptEmail))
 	assert.False(t, mini.Exists("login_lockout_count:"+attemptEmail))
 }

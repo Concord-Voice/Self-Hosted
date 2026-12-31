@@ -54,6 +54,9 @@ var (
 	// ErrMalformedActivityLifecycle means a voice lifecycle fence failed strict
 	// decoding and was removed so a subsequent authoritative event can recover.
 	ErrMalformedActivityLifecycle = errors.New("malformed rich-presence activity lifecycle")
+	// ErrActivityUserMissing means the lifecycle mutation referenced no current
+	// users row. Its transaction wrote nothing, so it is a determined no-op.
+	ErrActivityUserMissing = errors.New("rich-presence activity user missing")
 )
 
 // ActivityState is the server-owned Redis envelope for one current category.

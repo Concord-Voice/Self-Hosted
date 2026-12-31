@@ -99,7 +99,10 @@ func setupRecoverySMTPFailureTS(t *testing.T) (*testhelpers.TestServer, <-chan s
 	port, err := strconv.Atoi(portText)
 	require.NoError(t, err)
 
+	natsURL, busKeys := testhelpers.RouterBus(t)
 	cfg := &config.Config{
+		NATSUrl:          natsURL,
+		BusMAC:           busKeys,
 		WSEventBudget:    config.WSEventBudgetConfig{Enabled: false, ScalePercent: 100},
 		Environment:      "test",
 		Port:             "0",

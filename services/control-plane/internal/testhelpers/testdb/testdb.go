@@ -347,6 +347,14 @@ func ExecReplica(db *sql.DB, query string, args ...any) (sql.Result, error) {
 
 func truncateAllTablesOnce(db *sql.DB) error {
 	_, err := ExecReplica(db, `TRUNCATE
+		erasure_history_outbox,
+		erasure_history_jobs,
+		erasure_history_items,
+		erasure_history_reader_grants,
+		erasure_history_contexts,
+		erasure_history_operations,
+		erasure_history_revisions,
+		erasure_history_tracking,
 		login_family_revocation_targets,
 		login_family_sids,
 		login_families,
@@ -434,7 +442,8 @@ func truncateAllTablesOnce(db *sql.DB) error {
 		server_billing_cancel_outbox,
 		user_presence_settings,
 		server_identity,
-		credential_upgrade_tickets
+		credential_upgrade_tickets,
+		authority_realms
 	CASCADE`)
 	if err != nil {
 		return err

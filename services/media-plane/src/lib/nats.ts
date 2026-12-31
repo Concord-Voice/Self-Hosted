@@ -8,6 +8,7 @@ import {
   StoreCompression,
   connect,
   nanos,
+  nkeyAuthenticator,
 } from 'nats';
 import type {
   Consumer,
@@ -21,6 +22,8 @@ import type {
   Subscription,
 } from 'nats';
 import { isCanonicalEnforcementUUID } from './enforcementCommand.js';
+import { FAMILY_LIFECYCLE, FAMILY_TELEMETRY, parseKeyring, type BusMacKeyring } from './busMac.js';
+import { voiceEnforcementNodeBootId } from './voiceEnforcementIdentity.js';
 import { decodeVoiceCommand, type VoiceCommand } from './voiceCommand.js';
 import {
   VoiceCommandOwner,
@@ -57,6 +60,19 @@ const voiceCommandOwnerBucket = 'VOICE_COMMAND_OWNER_V1';
 const voiceCommandOwnerStream = `KV_${voiceCommandOwnerBucket}`;
 const voiceCommandOwnerKey = 'authoritative';
 const voiceCommandGenerationMetadata = 'concord.voice-enforcement.generation';
+
+function familyForSubject(subject: string): string | undefined {
+  if (subject === 'voice.tier_violation') return FAMILY_TELEMETRY;
+  if (
+    subject === 'voice.joined' ||
+    subject === 'voice.left' ||
+    subject === 'voice.room_empty' ||
+    subject === 'voice.heartbeat'
+  ) {
+    return FAMILY_LIFECYCLE;
+  }
+  return undefined;
+}
 
 function commandUnavailable(): Error {
   return new Error('Voice command transport unavailable');
@@ -682,6 +698,12 @@ export class NatsService {
   private connected = false;
   private readonly subscriptions = new Set<Subscription>();
   private lastVoiceLifecycleMicroseconds = 0n;
+  private busMacKeyring: BusMacKeyring | undefined;
+
+  private lifecycleKeyring(): BusMacKeyring {
+    this.busMacKeyring ??= parseKeyring(config.busMacKeyring ?? '');
+    return this.busMacKeyring;
+  }
   private emitSecurityEvent: EmitSecurityEvent | undefined;
   private securityDegraded = false;
   private readonly failedSubscriptions = new Set<string>();
@@ -806,17 +828,52 @@ export class NatsService {
     return new Date(Number(milliseconds)).toISOString().replace(/\.\d{3}Z$/, `.${fraction}Z`);
   }
 
+  private connectionOptions() {
+    let endpoint: URL;
+    try {
+      endpoint = new URL(config.natsUrl);
+    } catch {
+      throw new Error('invalid_nats_security_configuration');
+    }
+    if (
+      endpoint.protocol !== 'tls:' ||
+      !endpoint.hostname ||
+      endpoint.username ||
+      endpoint.password ||
+      endpoint.search ||
+      endpoint.hash ||
+      endpoint.pathname ||
+      !config.natsNkeySeed ||
+      !config.natsTlsCaFile ||
+      !config.natsTlsCertFile ||
+      !config.natsTlsKeyFile
+    ) {
+      throw new Error('invalid_nats_security_configuration');
+    }
+    this.lifecycleKeyring();
+    const seed = config.natsNkeySeed.trim();
+    if (seed === '') throw new Error('invalid_nats_security_configuration');
+    return {
+      servers: config.natsUrl,
+      name: 'media-plane',
+      reconnect: true,
+      maxReconnectAttempts: -1,
+      reconnectTimeWait: 2000,
+      authenticator: nkeyAuthenticator(new TextEncoder().encode(seed)),
+      tls: {
+        caFile: config.natsTlsCaFile,
+        certFile: config.natsTlsCertFile,
+        keyFile: config.natsTlsKeyFile,
+      },
+      inboxPrefix: '_INBOX.mp',
+    };
+  }
+
   async connect(): Promise<void> {
     const epoch = ++this.connectionEpoch;
     this.closing = false;
     try {
-      const pending = connect({
-        servers: config.natsUrl,
-        name: 'media-plane',
-        reconnect: true,
-        maxReconnectAttempts: -1,
-        reconnectTimeWait: 2000,
-      });
+      const pending = connect(this.connectionOptions());
       // Cancellation settles startup even if the underlying first dial is still
       // pending; a late connection is immediately closed without being adopted.
       void pending.then(
@@ -886,7 +943,14 @@ export class NatsService {
     }
 
     try {
-      this.nc.publish(subject, jsonCodec.encode(data));
+      const family = familyForSubject(subject);
+      const encoded = family
+        ? // sign() returns the finished wire text. The JSON codec would quote it again.
+          new TextEncoder().encode(
+            this.lifecycleKeyring().sign(family, subject, JSON.stringify(data), Date.now())
+          )
+        : jsonCodec.encode(data);
+      this.nc.publish(subject, encoded);
       this.restored();
       return true;
     } catch {
@@ -909,6 +973,10 @@ export class NatsService {
     return identity ? { colour: identity.color, instance_id: identity.instanceId } : {};
   }
 
+  private lifecycleOriginFields(): Record<string, string> {
+    return { ...this.mediaLifecycleFields(), nodeBootId: voiceEnforcementNodeBootId };
+  }
+
   publishRoomHeartbeat(payload: {
     channelId: string;
     userIds: string[];
@@ -918,7 +986,7 @@ export class NatsService {
     timestamp: string;
   }): boolean {
     return this.publish('voice.heartbeat', {
-      ...this.mediaLifecycleFields(),
+      ...this.lifecycleOriginFields(),
       ...payload,
       participants_authoritative: payload.userIds.length > 0,
     });
@@ -936,7 +1004,7 @@ export class NatsService {
           break;
         case 'user-joined':
           this.publish('voice.joined', {
-            ...this.mediaLifecycleFields(),
+            ...this.lifecycleOriginFields(),
             channelId: event.roomId,
             userId: event.userId,
             username: event.username,
@@ -951,7 +1019,7 @@ export class NatsService {
 
         case 'user-left':
           this.publish('voice.left', {
-            ...this.mediaLifecycleFields(),
+            ...this.lifecycleOriginFields(),
             channelId: event.roomId,
             userId: event.userId,
             callId: event.callId,
@@ -962,7 +1030,7 @@ export class NatsService {
 
         case 'room-empty':
           this.publish('voice.room_empty', {
-            ...this.mediaLifecycleFields(),
+            ...this.lifecycleOriginFields(),
             channelId: event.roomId,
             callId: event.callId,
             ringId: event.ringId,

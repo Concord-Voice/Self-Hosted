@@ -14,9 +14,11 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/activepresence"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/credepoch"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dmblock"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dmlimits"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/media"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/middleware"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/requestid"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/stepup"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/websocket"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -29,15 +31,14 @@ const (
 )
 
 // maxGroupVoiceCandidates bounds the participants one group deletion may name
-// as active-call subjects. It mirrors activepresence's own maxActiveSubjects
-// (unexported there) and exists for the same reason: a group DM caps at 10
-// members (AddMember's `count >= 10` check in handlers.go), but that check
-// counts with a bare SELECT COUNT(*) and inserts with no row lock, so its
-// TOCTOU can produce an 11-member group. A bound of exactly 10 would make such
-// a group permanently undeletable. Exceeding this one is a derivation bug and
-// fails CLOSED — including on a replica with no rail, so an oversized set can
-// never be deleted with its obligation silently dropped.
-const maxGroupVoiceCandidates = 16
+// as active-call subjects. It equals the group cap: addMemberTx recounts
+// participants under the conversation lock, so no group exceeds the cap.
+// activepresence's own maxActiveSubjects (unexported there) is twice this,
+// because account erasure can name two full groups. Exceeding this one
+// is a derivation bug and fails CLOSED — including on a replica with no rail,
+// so an oversized set can never be deleted with its obligation silently
+// dropped.
+const maxGroupVoiceCandidates = dmlimits.MaxGroupParticipants
 
 // errCandidateSetDrifted reports that the active-call participant set changed
 // between the pre-transaction candidate read and the conversation lock. It is a
@@ -237,7 +238,7 @@ func (h *Handler) UpdateMemberRole(c *gin.Context) {
 func (h *Handler) preflightDMRoleChange(c *gin.Context, convID, userID, targetUserID, role string) (dmRoleChange, bool) {
 	// Verify caller is participant, admin, and conversation is a group.
 	var isGroup bool
-	var createdBy string
+	var createdBy sql.NullString
 	var callerRole string
 	err := h.db.QueryRow(`
 		SELECT dc.is_group, dc.created_by, dp.role FROM dm_conversations dc
@@ -276,7 +277,7 @@ func (h *Handler) preflightDMRoleChange(c *gin.Context, convID, userID, targetUs
 	}
 
 	// Cannot demote the group creator
-	if targetUserID == createdBy && role == "member" {
+	if createdBy.Valid && targetUserID == createdBy.String && role == "member" {
 		c.JSON(http.StatusForbidden, gin.H{"error": "Cannot demote the group creator"})
 		return dmRoleChange{}, false
 	}
@@ -318,7 +319,8 @@ func (h *Handler) updateDMRoleTx(ctx context.Context, change dmRoleChange, crede
 		return err
 	}
 	var isGroup bool
-	var creatorID, actorRole string
+	var creatorID sql.NullString
+	var actorRole string
 	if err := tx.QueryRowContext(ctx, `
 		SELECT dc.is_group, dc.created_by, dp.role FROM dm_conversations dc
 		JOIN dm_participants dp ON dp.conversation_id = dc.id AND dp.user_id = $2
@@ -326,7 +328,7 @@ func (h *Handler) updateDMRoleTx(ctx context.Context, change dmRoleChange, crede
 	).Scan(&isGroup, &creatorID, &actorRole); err != nil {
 		return err
 	}
-	if !isGroup || actorRole != "admin" || (change.targetID == creatorID && change.role == "member") {
+	if !isGroup || actorRole != "admin" || (creatorID.Valid && change.targetID == creatorID.String && change.role == "member") {
 		return dmblock.ErrUnavailable
 	}
 	result, err := tx.ExecContext(ctx, `
@@ -372,6 +374,11 @@ func (h *Handler) DeleteGroup(c *gin.Context) {
 	if !ok {
 		return
 	}
+	stepUpInput, bodyErr := stepup.ReadOptionalStepUp(c)
+	if bodyErr != nil {
+		bodyErr.Write(c)
+		return
+	}
 
 	// Verify caller is participant, admin, and conversation is a group
 	var isGroup bool
@@ -406,19 +413,56 @@ func (h *Handler) DeleteGroup(c *gin.Context) {
 		return
 	}
 
-	// Delete all group data in a transaction.
-	if err := h.deleteGroupData(c.Request.Context(), convID, userID, middleware.TokenCredentialEpoch(c)); err != nil {
-		if errors.Is(err, credepoch.ErrEpochMismatch) || errors.Is(err, credepoch.ErrBlocked) {
-			h.respondGuardTxError(c, err, errMsgFailedDeleteGroup)
-		} else {
-			h.respondDeleteGroupError(c, err)
+	charged, budgetErr := stepup.ChargeAttempt(c.Request.Context(), stepup.DangerousActionBudget(h.redis), userID, stepUpInput.MFACode)
+	if budgetErr != nil {
+		if budgetErr.Cause != nil {
+			h.log.Error("Group delete step-up budget unavailable", "error", budgetErr.Cause)
 		}
+		budgetErr.Write(c)
 		return
 	}
+
+	// Delete all group data in a transaction.
+	mfaVerified, err := h.deleteGroupDataWithStepUp(c.Request.Context(), convID, userID, middleware.TokenCredentialEpoch(c), &stepUpInput)
+	if err != nil {
+		h.handleDeleteGroupFailure(c, err, charged)
+		return
+	}
+	h.clearDeleteGroupBudget(c, userID, mfaVerified)
 
 	h.broadcastGroupDeleted(convID, userID, participantIDs)
 
 	c.JSON(http.StatusOK, gin.H{"message": "Group deleted"})
+}
+
+func (h *Handler) handleDeleteGroupFailure(c *gin.Context, err error, charged stepup.Charged) {
+	if refundErr := stepup.RefundIfBusy(c.Request.Context(), err, charged); refundErr != nil {
+		h.log.Warn("Could not refund busy group delete step-up attempt", "error", refundErr)
+	}
+	var stepErr *stepup.Error
+	if errors.As(err, &stepErr) {
+		if stepErr.Cause != nil {
+			h.log.Error("Group delete step-up verification failed", "error", stepErr.Cause)
+		}
+		stepErr.Write(c)
+		return
+	}
+	if errors.Is(err, credepoch.ErrEpochMismatch) || errors.Is(err, credepoch.ErrBlocked) {
+		h.respondGuardTxError(c, err, errMsgFailedDeleteGroup)
+		return
+	}
+	h.respondDeleteGroupError(c, err)
+}
+
+func (h *Handler) clearDeleteGroupBudget(c *gin.Context, userID string, mfaVerified bool) {
+	if !mfaVerified {
+		return
+	}
+	settleCtx, settleCancel := stepup.SettleContext(c.Request.Context())
+	defer settleCancel()
+	if clearErr := stepup.DangerousActionBudget(h.redis).Clear(settleCtx, userID); clearErr != nil {
+		h.log.Warn("Could not clear group delete MFA budget", "error", clearErr)
+	}
 }
 
 // respondDeleteGroupError maps a deletion failure onto its status. The three
@@ -557,42 +601,50 @@ func sameStringSet(left, right []string) bool {
 // Plan capture sits after the conversation lock and before the first DELETE,
 // because DELETE FROM dm_voice_participants destroys the evidence.
 func (h *Handler) deleteGroupData(ctx context.Context, convID, actorUserID, credentialEpoch string) error {
+	_, err := h.deleteGroupDataWithStepUp(ctx, convID, actorUserID, credentialEpoch, nil)
+	return err
+}
+
+func (h *Handler) deleteGroupDataWithStepUp(ctx context.Context, convID, actorUserID, credentialEpoch string, stepUpInput *stepup.Input) (bool, error) {
 	for attempt := 0; attempt < 2; attempt++ {
 		// Resolved on the plain connection: the gates are acquired from this set,
 		// and acquiring them inside the transaction is what clause 1 forbids.
 		candidates, err := readVoiceCandidates(ctx, h.db, convID)
 		if err != nil {
-			return fmt.Errorf("read voice candidates: %w", err)
+			return false, fmt.Errorf("read voice candidates: %w", err)
 		}
 		if h.afterCandidateReadHook != nil {
 			h.afterCandidateReadHook()
 		}
 		if len(candidates) > maxGroupVoiceCandidates {
-			return fmt.Errorf("%w: %d", activepresence.ErrTooManySubjects, len(candidates))
+			return false, fmt.Errorf("%w: %d", activepresence.ErrTooManySubjects, len(candidates))
 		}
+		var mfaVerified bool
 		var deleteErr error
 		if h.activePlans == nil || len(candidates) == 0 {
-			deleteErr = h.deleteGroupRows(ctx, convID, actorUserID, credentialEpoch, candidates)
+			mfaVerified, deleteErr = h.deleteGroupRowsWithStepUp(ctx, convID, actorUserID, credentialEpoch, candidates, stepUpInput)
 		} else {
-			deleteErr = h.deleteGroupWithPlans(ctx, convID, actorUserID, credentialEpoch, candidates)
+			mfaVerified, deleteErr = h.deleteGroupWithPlansWithStepUp(ctx, convID, actorUserID, credentialEpoch, candidates, stepUpInput)
 		}
 		if errors.Is(deleteErr, dmblock.ErrMembershipChanged) && attempt == 0 {
 			continue
 		}
-		return deleteErr
+		return mfaVerified, deleteErr
 	}
-	return dmblock.ErrMembershipChanged
+	return false, dmblock.ErrMembershipChanged
 }
 
-// deleteGroupWithPlans runs the gated, plan-capturing path. The rail owns the
+// deleteGroupWithPlansWithStepUp runs the gated, plan-capturing path. The rail owns the
 // transaction; this function owns the commit inside it.
-func (h *Handler) deleteGroupWithPlans(
+func (h *Handler) deleteGroupWithPlansWithStepUp(
 	ctx context.Context,
 	convID, actorUserID, credentialEpoch string,
 	candidates []uuid.UUID,
-) error {
-	return h.activePlans.WithGatedTx(ctx, candidates, func(tx *sql.Tx) error {
-		result, err := h.deleteGroupRowsTx(ctx, tx, convID, actorUserID, credentialEpoch, candidates)
+	stepUpInput *stepup.Input,
+) (bool, error) {
+	var mfaVerified bool
+	err := h.activePlans.WithGatedTx(ctx, candidates, func(tx *sql.Tx) error {
+		result, err := h.deleteGroupRowsTxWithStepUp(ctx, tx, convID, actorUserID, credentialEpoch, candidates, stepUpInput)
 		if err != nil {
 			return err
 		}
@@ -601,11 +653,13 @@ func (h *Handler) deleteGroupWithPlans(
 		if err := tx.Commit(); err != nil {
 			return fmt.Errorf("commit group deletion: %w", err)
 		}
+		mfaVerified = result.mfaVerified
 		h.purgeEngine.EnqueueBlobDeletes(result.refs)
 		// Post-commit, STILL INSIDE the gate. Re-entering WithGatedTx here
 		// would hash to the same buffer-1 stripe and block forever.
 		return h.activePlans.CompleteAlreadyGated(ctx, nil, result.keys)
 	})
+	return mfaVerified, err
 }
 
 // deleteGroupRows is the no-obligation path: no active call, or a replica whose
@@ -630,12 +684,31 @@ func (h *Handler) deleteGroupRows(
 	convID, actorUserID, credentialEpoch string,
 	candidates []uuid.UUID,
 ) error {
+	_, err := h.deleteGroupRowsWithStepUp(ctx, convID, actorUserID, credentialEpoch, candidates, nil)
+	return err
+}
+
+func (h *Handler) deleteGroupRowsTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	convID, actorUserID, credentialEpoch string,
+	candidates []uuid.UUID,
+) (groupDeleteResult, error) {
+	return h.deleteGroupRowsTxWithStepUp(ctx, tx, convID, actorUserID, credentialEpoch, candidates, nil)
+}
+
+func (h *Handler) deleteGroupRowsWithStepUp(
+	ctx context.Context,
+	convID, actorUserID, credentialEpoch string,
+	candidates []uuid.UUID,
+	stepUpInput *stepup.Input,
+) (bool, error) {
 	if h.purgeEngine == nil {
-		return errors.New("group deletion: purge engine is unavailable")
+		return false, errors.New("group deletion: purge engine is unavailable")
 	}
 	tx, err := h.db.BeginTx(ctx, nil)
 	if err != nil {
-		return fmt.Errorf("begin transaction: %w", err)
+		return false, fmt.Errorf("begin transaction: %w", err)
 	}
 	defer func() {
 		if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) {
@@ -645,54 +718,59 @@ func (h *Handler) deleteGroupRows(
 
 	extra, err := topologyActor(actorUserID)
 	if err != nil {
-		return err
+		return false, err
 	}
 	participants, err := dmblock.PrepareResolutionConversationTx(ctx, tx, convID, extra, dmblock.LockNoKeyUpdate, dmblock.LockUpdate)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if err := credepoch.GuardFamilyTx(ctx, tx, actorUserID, credentialEpoch); err != nil {
-		return err
+		return false, err
 	}
 	if err := revalidateDeleteGroupAuthority(ctx, tx, convID, actorUserID); err != nil {
-		return err
+		return false, err
+	}
+	mfaVerified, err := h.verifyDMGroupDeleteStepUpTx(ctx, tx, actorUserID, credentialEpoch, stepUpInput)
+	if err != nil {
+		return false, err
 	}
 	if err := revalidateVoiceCandidates(ctx, tx, convID, candidates); err != nil {
-		return err
+		return false, err
 	}
 	if err := lockConversationMessages(ctx, tx, convID); err != nil {
-		return err
+		return false, err
 	}
 	fileIDs, refs, err := h.purgeEngine.CaptureConversationBlobsTx(ctx, tx, convID)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if err := dmblock.EnqueueVoiceEjectionsTx(ctx, tx, convID, participants); err != nil {
-		return err
+		return false, err
 	}
 	if err := execGroupChildDeletes(ctx, tx, convID); err != nil {
-		return err
+		return false, err
 	}
 	if err := ensureNoAttachmentBridges(ctx, tx, fileIDs); err != nil {
-		return err
+		return false, err
 	}
 	if err := deleteGroupConversation(ctx, tx, convID); err != nil {
-		return err
+		return false, err
 	}
 	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("commit transaction: %w", err)
+		return false, fmt.Errorf("commit transaction: %w", err)
 	}
 	h.purgeEngine.EnqueueBlobDeletes(refs)
-	return nil
+	return mfaVerified, nil
 }
 
-// deleteGroupRowsTx performs the ordered locking, the re-validation, the plan
+// deleteGroupRowsTxWithStepUp performs the ordered locking, the re-validation, the plan
 // capture, and the deletes. It does NOT commit.
-func (h *Handler) deleteGroupRowsTx(
+func (h *Handler) deleteGroupRowsTxWithStepUp(
 	ctx context.Context,
 	tx *sql.Tx,
 	convID, actorUserID, credentialEpoch string,
 	candidates []uuid.UUID,
+	stepUpInput *stepup.Input,
 ) (groupDeleteResult, error) {
 	if h.purgeEngine == nil {
 		return groupDeleteResult{}, errors.New("group deletion: purge engine is unavailable")
@@ -715,6 +793,10 @@ func (h *Handler) deleteGroupRowsTx(
 	}
 	// 2. Then the domain parent.
 	if err := revalidateDeleteGroupAuthority(ctx, tx, convID, actorUserID); err != nil {
+		return groupDeleteResult{}, err
+	}
+	mfaVerified, err := h.verifyDMGroupDeleteStepUpTx(ctx, tx, actorUserID, credentialEpoch, stepUpInput)
+	if err != nil {
 		return groupDeleteResult{}, err
 	}
 	// 3. Re-validate under the lock, fail closed.
@@ -746,12 +828,40 @@ func (h *Handler) deleteGroupRowsTx(
 	if err := deleteGroupConversation(ctx, tx, convID); err != nil {
 		return groupDeleteResult{}, err
 	}
-	return groupDeleteResult{keys: keys, refs: refs}, nil
+	return groupDeleteResult{keys: keys, refs: refs, mfaVerified: mfaVerified}, nil
 }
 
 type groupDeleteResult struct {
-	keys []activepresence.PlanKey
-	refs []media.BlobRef
+	keys        []activepresence.PlanKey
+	refs        []media.BlobRef
+	mfaVerified bool
+}
+
+func (h *Handler) verifyDMGroupDeleteStepUpTx(
+	ctx context.Context, tx *sql.Tx, actorUserID, credentialEpoch string, stepUpInput *stepup.Input,
+) (bool, error) {
+	if stepUpInput == nil {
+		return false, nil
+	}
+	requireAuth, err := requireClearAuth(ctx, tx, actorUserID)
+	if err != nil {
+		return false, fmt.Errorf("read group delete privacy setting: %w", err)
+	}
+	if !requireAuth {
+		return false, nil
+	}
+	subject, subjectErr := stepup.LockSubjectTx(ctx, tx, actorUserID, stepup.LockForShare, credentialEpoch)
+	if subjectErr != nil {
+		return false, subjectErr
+	}
+	if verifyErr := stepup.VerifyOwnRuleTx(ctx, tx, h.mfaVerifier, actorUserID,
+		stepup.OwnRuleRoute{
+			Purpose: stepup.PurposeDMGroupDelete,
+			Copy:    stepup.OwnRuleCopy(stepup.PurposeDMGroupDelete),
+		}, *stepUpInput, subject); verifyErr != nil {
+		return false, verifyErr
+	}
+	return subject.MFAEnabled, nil
 }
 
 // lockConversation serializes destructive retirement with participant inserts.

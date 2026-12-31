@@ -22,7 +22,8 @@ import (
 func TestLastMessageResponse_JSONTags(t *testing.T) {
 	want := map[string]string{
 		"Content":          "content",
-		"UserID":           "user_id",
+		"UserID":           "user_id,omitempty",
+		"AuthorDeleted":    "author_deleted,omitempty",
 		"ExpiresAt":        "expires_at",
 		"CreatedAt":        "created_at",
 		"Type":             "type,omitempty",

@@ -32,6 +32,8 @@ type Handler struct {
 	allowedOrigins     []string
 	requireAttestation bool
 	attestationLog     *logger.Logger
+	// emailPolicy is the deployment's effective email policy. Empty means required.
+	emailPolicy string
 	// clientMinimums is optional: empty values preserve the existing admission path.
 	clientMinimums middleware.ClientMinimums
 	// fence enforces the per-user credential epoch on both WS auth paths
@@ -93,6 +95,11 @@ func NewHandler(hub *Hub, db *sql.DB, redisClient *redis.Client, jwtSecret strin
 func (h *Handler) SetAttestation(required bool, log *logger.Logger) {
 	h.requireAttestation = required
 	h.attestationLog = log
+}
+
+// SetEmailPolicy sets the effective email policy that token admission applies.
+func (h *Handler) SetEmailPolicy(policy string) {
+	h.emailPolicy = policy
 }
 
 // SetClientMinimums configures the optional per-platform client-version admission floors.
@@ -474,6 +481,7 @@ func (h *Handler) authenticateViaJWT(c *gin.Context, tokenString string) (uuid.U
 	}
 	if h.requireAttestation {
 		c.Set("user_id", verified.UserID.String())
+		c.Set("session_id", verified.SessionID)
 		c.Set(middleware.JWTClaimsContextKey, jwt.MapClaims{"sid": verified.SessionID})
 		if subtle.ConstantTimeCompare([]byte(verified.SessionID), []byte(c.GetHeader("X-Session-ID"))) != 1 {
 			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "X-Session-ID does not match the access token"})
@@ -540,13 +548,12 @@ func (h *Handler) validateAccessToken(ctx context.Context, tokenString string) (
 	if err != nil {
 		return accessTokenAuth{}, err
 	}
-	// Share HTTP bearer auth's live disabled/email state while retaining the
-	// WebSocket policy that an explicitly unverified token is rejected here.
+	// Share HTTP bearer auth's live disabled/email state and its email policy.
 	emailVerified, err := middleware.VerifyLiveTokenState(ctx, h.redis, h.db, userID.String(), claims)
 	if err != nil {
 		return accessTokenAuth{}, err
 	}
-	if !emailVerified {
+	if !middleware.EmailRequirementMet(h.emailPolicy, middleware.HasEmailFromClaims(claims), emailVerified) {
 		return accessTokenAuth{}, fmt.Errorf("email verification required")
 	}
 	tokenEpoch, _ := claims["cred_epoch"].(string)

@@ -126,7 +126,7 @@ class IOCConditionPolicyTests(unittest.TestCase):
         osv = yaml.load((root / ".github/workflows/osv-scanner.yml").read_text(), Loader=yaml.BaseLoader)
         call = required["jobs"].get("osv")
         self.assertIsNotNone(call, "protected workflow must own the selected OSV execution")
-        self.assertEqual("Concord-Voice/Self-Hosted/.github/workflows/osv-scanner.yml@b8ee0120ccc62ade315fa5b405fe54e31db1f0df",
+        self.assertEqual("Concord-Voice/Self-Hosted/.github/workflows/osv-scanner.yml@5c234e9466a3930a9167fdd377b9cd508231fc3f",
                          call.get("uses"))
         needs = call.get("needs", [])
         self.assertIn("pr-ci", needs if isinstance(needs, list) else [needs])
@@ -703,6 +703,7 @@ exit "$MOCK_SCAN_EXIT"
         step = next(step for step in workflow["jobs"]["semgrep"]["steps"] if step.get("name") == "Install Semgrep")
         self.assertEqual("${{ inputs.selected-merge-base-sha }}", step.get("env", {}).get("MERGE_BASE_SHA"))
         self.assertEqual("${{ github.event.pull_request.base.sha }}", step.get("env", {}).get("PR_BASE_SHA"))
+        self.assertRegex(workflow["jobs"]["semgrep"]["env"].get("SEMGREP_NEXT_VERSION", ""), r"^\d+\.\d+\.\d+$")
         pin ="semgrep==1.0.0 \\\n    --hash=sha256:" + "a" * 64 + "\n"
         base_lock = "# base\n" + pin + "cffi==2.1.1 ; platform_python_implementation != 'PyPy' \\\n    --hash=sha256:" + "b" * 64 + "\n"
         pr_lock = "# pr\n" + pin + "evil==6.6.6 \\\n    --hash=sha256:" + "c" * 64 + "\n"
@@ -739,13 +740,13 @@ exit "$MOCK_SCAN_EXIT"
                             'chmod +x "$HOME/.local/bin/semgrep"\n')
             fake.chmod(0o755)
 
-            def run(protected, merge_base, pr_base, version="1.0.0"):
+            def run(protected, merge_base, pr_base, version="1.0.0", upcoming="1.1.0"):
                 capture.unlink(missing_ok=True)
                 temp = work / "runner"
                 temp.mkdir(exist_ok=True)
                 env = {**os.environ, "PATH": f"{bindir}:{os.environ['PATH']}", "HOME": str(work / "home"),
                        "RUNNER_TEMP": str(temp), "GITHUB_PATH": str(work / "github-path"), "CAPTURE": str(capture),
-                       "SEMGREP_VERSION": version, "EXTERNAL_VERDICT": protected,
+                       "SEMGREP_VERSION": version, "SEMGREP_NEXT_VERSION": upcoming, "EXTERNAL_VERDICT": protected,
                        "MERGE_BASE_SHA": merge_base, "PR_BASE_SHA": pr_base}
                 return subprocess.run(["bash", "-e", "-c", step["run"]], cwd=repo, env=env, text=True,
                                       capture_output=True)
@@ -818,6 +819,16 @@ exit "$MOCK_SCAN_EXIT"
                 self.assertNotEqual(0, result.returncode, result.stdout + result.stderr)
                 self.assertIn("this protected workflow expects semgrep==", result.stdout)
                 self.assertFalse(capture.exists(), "the protected run checks the pin of the copy it installs")
+            with self.subTest(case="protected base pins the next accepted version"):
+                bumped_lock = base_lock.replace("semgrep==1.0.0", "semgrep==1.1.0")
+                bumped = commit(bumped_lock, "bumped base")
+                commit(pr_lock, "pr after the bump")
+                result = run("true", bumped, "")
+                self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+                self.assertEqual(bumped_lock, capture.read_text())
+                result = run("true", bumped, "", upcoming="1.2.0")
+                self.assertNotEqual(0, result.returncode, result.stdout + result.stderr)
+                self.assertFalse(capture.exists(), "only the two listed versions are accepted")
             with self.subTest(case="event base lock is not a regular file"):
                 target.unlink()
                 target.mkdir()
@@ -984,7 +995,7 @@ class ProtectedRequiredWorkflowWiringTests(unittest.TestCase):
         jobs = self.wrapper["jobs"]
         call = jobs["pr-ci"]
         self.assertEqual(call["uses"],
-                         "Concord-Voice/Self-Hosted/.github/workflows/pr-ci.yml@b8ee0120ccc62ade315fa5b405fe54e31db1f0df")
+                         "Concord-Voice/Self-Hosted/.github/workflows/pr-ci.yml@5c234e9466a3930a9167fdd377b9cd508231fc3f")
         self.assertEqual(call["with"], {"trusted-source": "true", "enforcement-only": "true"})
         self.assertNotIn("secrets", call)
         self.assertNotIn("ioc", jobs)

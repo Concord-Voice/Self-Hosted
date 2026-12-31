@@ -47,6 +47,7 @@ func requireSerializedEventPrivacy(t *testing.T, events []securityevent.Event) {
 	for _, fixture := range []string{
 		"code-fixture", "credential-fixture", "user-fixture", "session-fixture",
 		"device-fixture", "token-fixture", "198.51.100.44", "email-fixture@example.test", "raw-error-fixture",
+		"attacker-controlled", "token=attacker", "raw/secret",
 	} {
 		require.NotContains(t, string(serialized), fixture)
 	}
@@ -78,6 +79,7 @@ func TestNightwatchObserverUsesFullPathAndServerCorrelation(t *testing.T) {
 	require.Len(t, recorder.events, 1)
 	require.Equal(t, securityevent.RouteAuthLogin, recorder.events[0].RouteTemplate)
 	require.NotEqual(t, "attacker-controlled", recorder.correlations[0])
+	requireSerializedEventPrivacy(t, recorder.events)
 
 	router.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/unmatched/raw/secret", nil))
 	require.Len(t, recorder.events, 1)
@@ -287,6 +289,7 @@ func TestTask4AssemblySecurityEventInjection(t *testing.T) {
 		requestContext.Request.Header.Set("Content-Type", "application/json")
 		requestContext.Request.Header.Set("X-Session-ID", "nightwatch-session")
 		requestContext.Set("user_id", "nightwatch-user")
+		requestContext.Set("session_id", "nightwatch-session")
 		handler.Verify(requestContext, time.Minute)
 		require.Equal(t, http.StatusForbidden, response.Code)
 		require.Equal(t, []securityevent.Event{{

@@ -38,6 +38,27 @@ func CheckTimestamp(now time.Time, unixSecs int64) error {
 	return nil
 }
 
+// CheckClaimDates rejects far-future assured_date / attestation_date values on
+// v2 claims (> now + windowFuture) so a misclocked or hostile client cannot
+// stamp a future watermark that permanently wedges future resyncs.
+func CheckClaimDates(now time.Time, claim Claim) error {
+	if claim.CanonicalVersion != CanonicalVersionV2 {
+		return nil
+	}
+	raw := claim.AttestationDate
+	if claim.ClaimKind == ClaimKindAssurance {
+		raw = claim.AssuredDate
+	}
+	parsed, err := ParseClaimUTCDate(raw)
+	if err != nil {
+		return ErrStaleTimestamp
+	}
+	if parsed.After(now.Add(windowFuture)) {
+		return ErrStaleTimestamp
+	}
+	return nil
+}
+
 // ClaimNonce records single-use of (userID, nonce) via SET NX with a TTL.
 //
 //   - first use            → nil

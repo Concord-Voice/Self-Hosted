@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/activepresence"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dmlimits"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/keyrotation"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/loginfamily"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
@@ -43,11 +44,10 @@ const (
 )
 
 const (
-	// maxDMSubjects is the reconciliation/lock bound, not the product cap.
-	// Group DMs cap at 10 participants, but the legacy AddMember count/insert
-	// race could produce 11-member conversations. Keep the operational bound at
-	// 16 so those conversations remain removable; larger sets fail closed.
-	maxDMSubjects                = 16
+	// maxDMSubjects is the reconciliation/lock bound. It equals the group cap:
+	// AddMember recounts participants under the conversation lock, so no group
+	// exceeds the cap. Larger sets fail closed.
+	maxDMSubjects                = dmlimits.MaxGroupParticipants
 	maxReconcileBatch            = 100
 	maxPairConversations         = 16
 	securityEjectionDrainTimeout = 10 * time.Second
@@ -669,9 +669,12 @@ func prepareWorkerConversationTx(ctx context.Context, tx *sql.Tx, conversationID
 }
 
 func guardBlockedConversationTx(ctx context.Context, tx *sql.Tx, conversationID string) error {
-	var blocked bool
+	var unavailable bool
 	if err := tx.QueryRowContext(ctx, `
 		SELECT EXISTS (
+			SELECT 1 FROM dm_conversations
+			WHERE id = $1 AND history_read_only
+		) OR EXISTS (
 			SELECT 1 FROM dm_participants a JOIN dm_participants b
 			  ON a.conversation_id = b.conversation_id AND a.user_id < b.user_id
 			JOIN friendships f ON (f.requester_id = a.user_id AND f.addressee_id = b.user_id)
@@ -681,10 +684,10 @@ func guardBlockedConversationTx(ctx context.Context, tx *sql.Tx, conversationID 
 			SELECT 1 FROM dm_block_reconciliations r
 			JOIN dm_participants a ON a.user_id = r.user_a_id AND a.conversation_id = $1
 			JOIN dm_participants b ON b.user_id = r.user_b_id AND b.conversation_id = $1
-		)`, conversationID).Scan(&blocked); err != nil {
+		)`, conversationID).Scan(&unavailable); err != nil {
 		return fmt.Errorf("dm block guard conversation: %w", err)
 	}
-	if blocked {
+	if unavailable {
 		return ErrUnavailable
 	}
 	return nil
@@ -1115,20 +1118,9 @@ type reconciliationOutcome struct {
 	keyRevocationEpoch int
 }
 
-func (r *Reconciler) reconcileConversationTx(ctx context.Context, tx *sql.Tx, conversationID string, obligation claimedObligation, refsOut *[]AttachmentBlobRef, outcomeOut *reconciliationOutcome) error {
-	if _, err := prepareWorkerConversationTx(ctx, tx, conversationID, obligation); err != nil {
-		return err
-	}
-	var epoch int
-	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(key_version), 0) FROM dm_channel_keys WHERE conversation_id = $1`, conversationID).Scan(&epoch); err != nil {
-		return fmt.Errorf("dm block read key epoch: %w", err)
-	}
-	var creator string
-	if err := tx.QueryRowContext(ctx, `SELECT created_by FROM dm_conversations WHERE id = $1 FOR NO KEY UPDATE`, conversationID).Scan(&creator); err != nil {
-		return err
-	}
+// removedParticipants returns the same removal set for voice plans and SQL.
+func (obligation claimedObligation) removedParticipants() ([]uuid.UUID, []string) {
 	removeIDs := make([]uuid.UUID, 0, 2)
-	var survivor string
 	removed := make([]string, 0, 2)
 	if obligation.removeA {
 		removed = append(removed, obligation.a.String())
@@ -1138,6 +1130,23 @@ func (r *Reconciler) reconcileConversationTx(ctx context.Context, tx *sql.Tx, co
 		removed = append(removed, obligation.b.String())
 		removeIDs = append(removeIDs, obligation.b)
 	}
+	return removeIDs, removed
+}
+
+func (r *Reconciler) reconcileConversationTx(ctx context.Context, tx *sql.Tx, conversationID string, obligation claimedObligation, refsOut *[]AttachmentBlobRef, outcomeOut *reconciliationOutcome) error {
+	if _, err := prepareWorkerConversationTx(ctx, tx, conversationID, obligation); err != nil {
+		return err
+	}
+	var epoch int
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(key_version), 0) FROM dm_channel_keys WHERE conversation_id = $1`, conversationID).Scan(&epoch); err != nil {
+		return fmt.Errorf("dm block read key epoch: %w", err)
+	}
+	var creator sql.NullString
+	if err := tx.QueryRowContext(ctx, `SELECT created_by FROM dm_conversations WHERE id = $1 FOR NO KEY UPDATE`, conversationID).Scan(&creator); err != nil {
+		return err
+	}
+	removeIDs, removed := obligation.removedParticipants()
+	var survivor string
 	if err := captureRemovedVoicePlansTx(ctx, tx, conversationID, removeIDs); err != nil {
 		return err
 	}
@@ -1165,7 +1174,7 @@ func (r *Reconciler) reconcileConversationTx(ctx context.Context, tx *sql.Tx, co
 	case err != nil:
 		return fmt.Errorf("dm block select successor: %w", err)
 	}
-	creatorChanged := containsString(removed, creator)
+	creatorChanged := creator.Valid && containsString(removed, creator.String)
 	// A block removal is a departure: revoke the current epoch in this
 	// transaction, so the key_revocation cue after commit follows a fence. It
 	// runs before the removal purges the departing wraps, which may hold the

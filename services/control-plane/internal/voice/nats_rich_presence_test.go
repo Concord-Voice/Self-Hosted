@@ -39,6 +39,18 @@ type replicaChannelPermissionChecker struct {
 	resolver *rbac.Resolver
 }
 
+// admittedServerJoin returns one admission for delivery to all replicas.
+func admittedServerJoin(t *testing.T, ts *testhelpers.TestServer, event map[string]interface{}) []byte {
+	t.Helper()
+	admitServerJoin(t, ts, event)
+	return mustJSON(t, event)
+}
+
+func handleAdmittedServerJoin(t *testing.T, ts *testhelpers.TestServer, sub *voice.NATSSubscriber, event map[string]interface{}) {
+	t.Helper()
+	sub.HandleJoined(admittedServerJoin(t, ts, event))
+}
+
 func (c replicaChannelPermissionChecker) HasChannelPermission(
 	ctx context.Context, serverID, userID, channelID string, permBit int64,
 ) (bool, error) {
@@ -463,11 +475,11 @@ func TestVoiceLifecycle_ComposedServerRichPresenceWireJoinMoveLeave(t *testing.T
 		synchronizeVoiceWireClient(t, conn)
 	}
 	joinedAt := time.Date(2026, 7, 16, 1, 0, 0, 123456000, time.UTC)
-	sub.HandleJoined(mustJSON(t, map[string]interface{}{
+	handleAdmittedServerJoin(t, ts, sub, map[string]interface{}{
 		"channelId": oldChannelID, "userId": sender.ID,
 		"username": sender.Username, "displayName": "Wire Sender",
 		"timestamp": joinedAt.Format(time.RFC3339Nano),
-	}))
+	})
 	oldUpdate := waitForVoiceWireType(t, oldConn, "rich_presence_update")
 	require.Equal(t, sender.ID, oldUpdate.Data["user_id"])
 	require.Equal(t, string(presence.CategoryServerVoice), oldUpdate.Data["category"])
@@ -478,11 +490,11 @@ func TestVoiceLifecycle_ComposedServerRichPresenceWireJoinMoveLeave(t *testing.T
 	require.Equal(t, oldServerID, oldPayload["server_id"])
 
 	movedAt := joinedAt.Add(time.Microsecond)
-	sub.HandleJoined(mustJSON(t, map[string]interface{}{
+	handleAdmittedServerJoin(t, ts, sub, map[string]interface{}{
 		"channelId": newChannelID, "userId": sender.ID,
 		"username": sender.Username, "displayName": "Wire Sender",
 		"timestamp": movedAt.Format(time.RFC3339Nano),
-	}))
+	})
 	oldClear := waitForVoiceWireType(t, oldConn, "rich_presence_clear")
 	require.Equal(t, sender.ID, oldClear.Data["user_id"])
 	require.Equal(t, string(presence.CategoryServerVoice), oldClear.Data["category"])
@@ -537,10 +549,10 @@ func TestOwnershipTransfer_ReconcilesServerVoiceRecipients(t *testing.T) {
 	}
 	sub := newTestSubscriber(ts)
 	joinedAt := time.Date(2026, 8, 27, 12, 0, 0, 123456000, time.UTC)
-	sub.HandleJoined(mustJSON(t, map[string]interface{}{
+	handleAdmittedServerJoin(t, ts, sub, map[string]interface{}{
 		"channelId": channelID, "userId": sender.ID, "username": sender.Username,
 		"timestamp": joinedAt.Format(time.RFC3339Nano),
-	}))
+	})
 	state, found, stateErr := presence.NewActivityStore(ts.Redis).Get(
 		context.Background(), uuid.MustParse(sender.ID), presence.CategoryServerVoice)
 	require.NoError(t, stateErr)
@@ -621,10 +633,10 @@ func TestOwnershipReversal_ReconcilesInverseRecipients(t *testing.T) {
 	}
 	sub := newTestSubscriber(ts)
 	joinedAt := time.Date(2026, 8, 27, 12, 30, 0, 123456000, time.UTC)
-	sub.HandleJoined(mustJSON(t, map[string]interface{}{
+	handleAdmittedServerJoin(t, ts, sub, map[string]interface{}{
 		"channelId": channelID, "userId": sender.ID, "username": sender.Username,
 		"timestamp": joinedAt.Format(time.RFC3339Nano),
-	}))
+	})
 	waitForVoiceWireType(t, oldConn, "rich_presence_update")
 	waitForVoiceWireType(t, retainedConn, "rich_presence_update")
 
@@ -682,7 +694,7 @@ func TestExpiredOwnershipTransfer_ReconcilesServerVoiceRecipients(t *testing.T) 
 	}
 	sub := newTestSubscriber(ts)
 	joinedAt := time.Date(2026, 8, 27, 13, 0, 0, 123456000, time.UTC)
-	sub.HandleJoined(mustJSON(t, map[string]interface{}{"channelId": channelID, "userId": sender.ID, "username": sender.Username, "timestamp": joinedAt.Format(time.RFC3339Nano)}))
+	handleAdmittedServerJoin(t, ts, sub, map[string]interface{}{"channelId": channelID, "userId": sender.ID, "username": sender.Username, "timestamp": joinedAt.Format(time.RFC3339Nano)})
 	waitForVoiceWireType(t, oldConn, "rich_presence_update")
 	waitForVoiceWireType(t, retainedConn, "rich_presence_update")
 	newConn := connectVoiceWireClient(t, ts, newOwner)
@@ -749,6 +761,7 @@ func TestVoiceLifecycle_ComposedPrivateRichPresenceWireJoinLeaveEnd(t *testing.T
 	outsider := ts.CreateTestUser(t, "rp_wire_dm_outsider")
 	conversationID := ts.CreateGroupDMConversation(t, caller.ID, peer.ID, stabilizer.ID)
 	callID := uuid.New()
+	authorizeDMCallHistory(t, ts, conversationID, caller.ID, callID.String(), callID.String())
 	_, err := ts.DB.Exec(`
 		INSERT INTO user_presence_settings
 			(user_id, master_enabled, private_call_tier, private_call_show_details)
@@ -894,7 +907,7 @@ func TestVoiceLifecycle_TwoReplicaHubsConvergeServerMoveAndTerminal(t *testing.T
 		synchronizeVoiceWireClient(t, conn)
 	}
 	joinedAt := time.Date(2026, 7, 16, 1, 10, 0, 123456000, time.UTC)
-	joinedOld := mustJSON(t, map[string]interface{}{
+	joinedOld := admittedServerJoin(t, ts, map[string]interface{}{
 		"channelId": oldChannelID, "userId": sender.ID,
 		"username": sender.Username, "timestamp": joinedAt.Format(time.RFC3339Nano),
 	})
@@ -904,7 +917,7 @@ func TestVoiceLifecycle_TwoReplicaHubsConvergeServerMoveAndTerminal(t *testing.T
 	require.Equal(t, sender.ID, oldUpdate.Data["user_id"])
 
 	movedAt := joinedAt.Add(time.Microsecond)
-	joinedNew := mustJSON(t, map[string]interface{}{
+	joinedNew := admittedServerJoin(t, ts, map[string]interface{}{
 		"channelId": newChannelID, "userId": sender.ID,
 		"username": sender.Username, "timestamp": movedAt.Format(time.RFC3339Nano),
 	})
@@ -966,6 +979,7 @@ func TestVoiceLifecycle_TwoReplicaHubsConvergePrivateRoomTerminal(t *testing.T) 
 	peer := ts.CreateTestUser(t, "rp_replica_dm_peer")
 	conversationID := ts.CreateDMConversation(t, caller.ID, peer.ID)
 	callID := uuid.New()
+	authorizeDMCallHistory(t, ts, conversationID, caller.ID, callID.String(), callID.String())
 	for _, participant := range []testhelpers.TestUser{caller, peer} {
 		_, err := ts.DB.Exec(`
 			INSERT INTO user_presence_settings
@@ -1055,7 +1069,7 @@ func TestVoiceLifecycle_TwoReplicaHubsConvergeServerRoomEmpty(t *testing.T) {
 	conn := connectVoiceWireClientAtURL(t, ts, replicaHub, replicaURL, viewer)
 	synchronizeVoiceWireClient(t, conn)
 	joinedAt := time.Date(2026, 7, 16, 1, 20, 0, 123456000, time.UTC)
-	joined := mustJSON(t, map[string]interface{}{
+	joined := admittedServerJoin(t, ts, map[string]interface{}{
 		"channelId": channelID, "userId": sender.ID,
 		"username": sender.Username, "timestamp": joinedAt.Format(time.RFC3339Nano),
 	})
@@ -1136,18 +1150,19 @@ func TestHandleJoined_ServerPreservesStartAndAdvancesLifecycleWatermark(t *testi
 	joinedAt := time.Date(2026, 7, 15, 12, 0, 0, 123456000, time.UTC)
 	refreshedAt := joinedAt.Add(30 * time.Second)
 
-	sub.HandleJoined(mustJSON(t, map[string]interface{}{
+	joined := map[string]interface{}{
 		"channelId": channelID,
 		"userId":    user.ID,
 		"username":  user.Username,
 		"timestamp": joinedAt.Format(time.RFC3339Nano),
-	}))
-	sub.HandleJoined(mustJSON(t, map[string]interface{}{
+	}
+	handleAdmittedServerJoin(t, ts, sub, joined)
+	handleAdmittedServerJoin(t, ts, sub, map[string]interface{}{
 		"channelId": channelID,
 		"userId":    user.ID,
 		"username":  user.Username,
 		"timestamp": refreshedAt.Format(time.RFC3339Nano),
-	}))
+	})
 
 	var gotJoinedAt, gotLifecycleAt time.Time
 	require.NoError(t, ts.DB.QueryRow(`
@@ -1195,12 +1210,13 @@ func TestHandleJoined_ServerPersistsAuthoritativeRichPresence(t *testing.T) {
 	require.NoError(t, err)
 	eventAt := time.Date(2026, 7, 15, 12, 30, 0, 0, time.UTC)
 
-	sub.HandleJoined(mustJSON(t, map[string]interface{}{
+	joined := map[string]interface{}{
 		"channelId": channelID,
 		"userId":    sender.ID,
 		"username":  sender.Username,
 		"timestamp": eventAt.Format(time.RFC3339Nano),
-	}))
+	}
+	handleAdmittedServerJoin(t, ts, sub, joined)
 
 	state, found, err := presence.NewActivityStore(ts.Redis).Get(
 		context.Background(), uuid.MustParse(sender.ID), presence.CategoryServerVoice,
@@ -1297,12 +1313,13 @@ func TestHandleLeft_ServerStaleEventPreservesNewerParticipantAndActivity(t *test
 	require.NoError(t, err)
 	joinedAt := time.Date(2026, 7, 15, 13, 0, 0, 0, time.UTC)
 
-	sub.HandleJoined(mustJSON(t, map[string]interface{}{
+	joined := map[string]interface{}{
 		"channelId": channelID,
 		"userId":    sender.ID,
 		"username":  sender.Username,
 		"timestamp": joinedAt.Format(time.RFC3339Nano),
-	}))
+	}
+	handleAdmittedServerJoin(t, ts, sub, joined)
 	sub.HandleLeft(mustJSON(t, map[string]interface{}{
 		"channelId": channelID,
 		"userId":    sender.ID,
@@ -1448,12 +1465,13 @@ func TestHandleHeartbeat_ServerAdvancesActiveWatermarkAndActivity(t *testing.T) 
 	joinedAt := time.Date(2026, 7, 15, 16, 0, 0, 0, time.UTC)
 	heartbeatAt := joinedAt.Add(30 * time.Second)
 
-	sub.HandleJoined(mustJSON(t, map[string]interface{}{
+	joined := map[string]interface{}{
 		"channelId": channelID,
 		"userId":    sender.ID,
 		"username":  sender.Username,
 		"timestamp": joinedAt.Format(time.RFC3339Nano),
-	}))
+	}
+	handleAdmittedServerJoin(t, ts, sub, joined)
 	sub.HandleHeartbeat(mustJSON(t, map[string]interface{}{
 		"channelId": channelID,
 		"userIds":   []string{sender.ID},
@@ -1493,12 +1511,13 @@ func TestHandleHeartbeat_ServerStaleOmissionPreservesNewerParticipantAndActivity
 	require.NoError(t, err)
 	joinedAt := time.Date(2026, 7, 15, 16, 30, 0, 0, time.UTC)
 
-	sub.HandleJoined(mustJSON(t, map[string]interface{}{
+	joined := map[string]interface{}{
 		"channelId": channelID,
 		"userId":    sender.ID,
 		"username":  sender.Username,
 		"timestamp": joinedAt.Format(time.RFC3339Nano),
-	}))
+	}
+	handleAdmittedServerJoin(t, ts, sub, joined)
 	sub.HandleHeartbeat(mustJSON(t, map[string]interface{}{
 		"channelId": channelID,
 		"userIds":   []string{},
@@ -1522,12 +1541,13 @@ func TestHandleHeartbeat_ServerDeduplicates256RawParticipants(t *testing.T) {
 	serverID := ts.CreateTestServer(t, sender.ID, "RP Heartbeat Raw Overflow")
 	channelID := ts.CreateVoiceChannel(t, serverID, "rp-heartbeat-raw-overflow")
 	joinedAt := time.Date(2026, 7, 15, 16, 45, 0, 0, time.UTC)
-	sub.HandleJoined(mustJSON(t, map[string]interface{}{
+	joined := map[string]interface{}{
 		"channelId": channelID,
 		"userId":    sender.ID,
 		"username":  sender.Username,
 		"timestamp": joinedAt.Format(time.RFC3339Nano),
-	}))
+	}
+	handleAdmittedServerJoin(t, ts, sub, joined)
 
 	// Server rooms support more participants than the bounded Private Call path.
 	// A 256-entry server heartbeat must therefore reach parsing and safely
@@ -1572,10 +1592,15 @@ func TestHandleHeartbeat_ServerAccepts256Participants(t *testing.T) {
 	`, prefix)
 	require.NoError(t, err)
 	_, err = ts.DB.Exec(`
-		INSERT INTO server_members (server_id, user_id)
-		SELECT $1, id
-		FROM users
-		WHERE LEFT(username, LENGTH($2)) = $2
+        WITH added AS (
+            INSERT INTO server_members (server_id, user_id)
+            SELECT $1, id FROM users WHERE LEFT(username, LENGTH($2)) = $2
+            RETURNING server_id, user_id
+        )
+        INSERT INTO member_roles (server_id, user_id, role_id)
+        SELECT a.server_id, a.user_id, r.id FROM added a
+        JOIN roles r ON r.server_id = a.server_id AND r.is_default
+        ON CONFLICT DO NOTHING
 	`, serverID, prefix)
 	require.NoError(t, err)
 	_, err = ts.DB.Exec(`
@@ -1647,10 +1672,15 @@ func TestHandleHeartbeat_ServerReconcilesFullStaleSetAt1000ParticipantLimit(t *t
 	`, prefix)
 	require.NoError(t, err)
 	_, err = ts.DB.Exec(`
-		INSERT INTO server_members (server_id, user_id)
-		SELECT $1, id
-		FROM users
-		WHERE LEFT(username, LENGTH($2)) = $2
+        WITH added AS (
+            INSERT INTO server_members (server_id, user_id)
+            SELECT $1, id FROM users WHERE LEFT(username, LENGTH($2)) = $2
+            RETURNING server_id, user_id
+        )
+        INSERT INTO member_roles (server_id, user_id, role_id)
+        SELECT a.server_id, a.user_id, r.id FROM added a
+        JOIN roles r ON r.server_id = a.server_id AND r.is_default
+        ON CONFLICT DO NOTHING
 	`, serverID, prefix)
 	require.NoError(t, err)
 	_, err = ts.DB.Exec(`
@@ -1684,12 +1714,12 @@ func TestHandleHeartbeat_ServerReconcilesFullStaleSetAt1000ParticipantLimit(t *t
 	replacementUserID := allUserIDs[1000]
 	mediaUserIDs := allUserIDs[1000:]
 	deferredJoinAt := rowAt.Add(30 * time.Second)
-	sub.HandleJoined(mustJSON(t, map[string]interface{}{
+	handleAdmittedServerJoin(t, ts, sub, map[string]interface{}{
 		"channelId": channelID,
 		"userId":    replacementUserID,
 		"username":  prefix + "_replacement",
 		"timestamp": deferredJoinAt.Format(time.RFC3339Nano),
-	}))
+	})
 	var participantCountAfterDeferredJoin int
 	require.NoError(t, ts.DB.QueryRow(`
 		SELECT COUNT(*)
@@ -1951,6 +1981,7 @@ func TestHandleRoomEmpty_PrivateCallClearsActivityBeforeLeaseCleanup(t *testing.
 	require.NoError(t, err)
 	callID := uuid.New()
 	startedAt := time.Date(2026, 7, 15, 18, 0, 0, 0, time.UTC)
+	authorizeDMCallHistory(t, ts, conversationID, caller.ID, callID.String(), uuid.Nil.String())
 	for index, user := range []struct {
 		id       string
 		username string
@@ -2013,12 +2044,13 @@ func TestHandleRoomEmpty_ServerStaleEventPreservesNewerParticipantAndActivity(t 
 	`, sender.ID, presence.TierServers)
 	require.NoError(t, err)
 	joinedAt := time.Date(2026, 7, 15, 19, 0, 0, 0, time.UTC)
-	sub.HandleJoined(mustJSON(t, map[string]interface{}{
+	joined := map[string]interface{}{
 		"channelId": channelID,
 		"userId":    sender.ID,
 		"username":  sender.Username,
 		"timestamp": joinedAt.Format(time.RFC3339Nano),
-	}))
+	}
+	handleAdmittedServerJoin(t, ts, sub, joined)
 
 	sub.HandleRoomEmpty(mustJSON(t, map[string]interface{}{
 		"channelId": channelID,
@@ -2064,23 +2096,25 @@ func TestHandleJoined_ServerMoveConvergesForEitherArrivalOrder(t *testing.T) {
 			joinedOldAt := time.Date(2026, 7, 15, 20, 0, 0, 0, time.UTC)
 			leftOldAt := joinedOldAt.Add(time.Second)
 			joinedNewAt := joinedOldAt.Add(2 * time.Second)
-			sub.HandleJoined(mustJSON(t, map[string]interface{}{
+			joinedOld := map[string]interface{}{
 				"channelId": oldChannelID, "userId": sender.ID,
 				"username": sender.Username, "timestamp": joinedOldAt.Format(time.RFC3339Nano),
-			}))
+			}
+			handleAdmittedServerJoin(t, ts, sub, joinedOld)
 			left := mustJSON(t, map[string]interface{}{
 				"channelId": oldChannelID, "userId": sender.ID,
 				"timestamp": leftOldAt.Format(time.RFC3339Nano),
 			})
-			joined := mustJSON(t, map[string]interface{}{
+			joined := map[string]interface{}{
 				"channelId": newChannelID, "userId": sender.ID,
 				"username": sender.Username, "timestamp": joinedNewAt.Format(time.RFC3339Nano),
-			})
+			}
+			admitServerJoin(t, ts, joined)
 			if test.leftBefore {
 				sub.HandleLeft(left)
-				sub.HandleJoined(joined)
+				sub.HandleJoined(mustJSON(t, joined))
 			} else {
-				sub.HandleJoined(joined)
+				sub.HandleJoined(mustJSON(t, joined))
 				sub.HandleLeft(left)
 			}
 
@@ -2804,10 +2838,10 @@ func TestServerLifecycleWatermarkRejectsEqualTokenConflictAndOldRoomTerminal(t *
 		{channelID: currentChannelID, eventAt: currentAt},
 		{channelID: conflictChannelID, eventAt: currentAt},
 	} {
-		sub.HandleJoined(mustJSON(t, map[string]interface{}{
+		handleAdmittedServerJoin(t, ts, sub, map[string]interface{}{
 			"channelId": event.channelID, "userId": sender.ID,
 			"username": sender.Username, "timestamp": event.eventAt.Format(time.RFC3339Nano),
-		}))
+		})
 	}
 	// A later terminal from the old room must not tombstone the current token.
 	sub.HandleLeft(mustJSON(t, map[string]interface{}{
@@ -2839,12 +2873,13 @@ func TestHandleJoined_ServerReceiverRejectsEqualConflictThenAcceptsNextMicroseco
 	baseAt := time.Date(2026, 7, 15, 20, 47, 0, 123456000, time.UTC)
 
 	sendJoined := func(channelID string, eventAt time.Time) {
-		sub.HandleJoined(mustJSON(t, map[string]interface{}{
+		joined := map[string]interface{}{
 			"channelId": channelID,
 			"userId":    sender.ID,
 			"username":  sender.Username,
 			"timestamp": eventAt.Format(time.RFC3339Nano),
-		}))
+		}
+		handleAdmittedServerJoin(t, ts, sub, joined)
 	}
 	sendJoined(firstChannelID, baseAt)
 	sendJoined(conflictChannelID, baseAt)
@@ -3265,10 +3300,11 @@ func TestHandleServerTerminalWatermarkRejectsDelayedRestoration(t *testing.T) {
 			joinedAt := time.Date(2026, 7, 15, 21, 0, 0, 0, time.UTC)
 			terminalAt := joinedAt.Add(2 * time.Second)
 			delayedAt := joinedAt.Add(time.Second)
-			sub.HandleJoined(mustJSON(t, map[string]interface{}{
+			joined := map[string]interface{}{
 				"channelId": channelID, "userId": sender.ID,
 				"username": sender.Username, "timestamp": joinedAt.Format(time.RFC3339Nano),
-			}))
+			}
+			handleAdmittedServerJoin(t, ts, sub, joined)
 			sub.HandleLeft(mustJSON(t, map[string]interface{}{
 				"channelId": channelID, "userId": sender.ID,
 				"timestamp": terminalAt.Format(time.RFC3339Nano),
@@ -3384,9 +3420,10 @@ func testServerJoinedBroadcast(t *testing.T, heartbeat, alreadyConnected, duplic
 	joinedAt := eventAt
 	if alreadyConnected {
 		joinedAt = eventAt.Add(-time.Second)
-		sub.HandleJoined(mustJSON(t, map[string]interface{}{
+		joined := map[string]interface{}{
 			"channelId": channelID, "userId": sender.ID, "timestamp": joinedAt.Format(time.RFC3339Nano),
-		}))
+		}
+		handleAdmittedServerJoin(t, ts, sub, joined)
 		require.True(t, voiceParticipantExists(t, ts.DB, channelID, sender.ID))
 	}
 
@@ -3405,6 +3442,7 @@ func testServerJoinedBroadcast(t *testing.T, heartbeat, alreadyConnected, duplic
 		event["userId"] = sender.ID
 		event["username"] = "event_name"
 		event["displayName"] = "Event Name"
+		admitServerJoin(t, ts, event)
 		sub.HandleJoined(mustJSON(t, event))
 	}
 
@@ -3512,10 +3550,12 @@ func TestHandleJoined_LegacyServerMetadataFailureRollsBackWithoutBroadcast(t *te
 	subscribeVoiceWireServer(t, conn, serverID)
 
 	fault := errors.New("injected metadata query failure")
-	hook.Arm([]string{"WITH prior_target AS MATERIALIZED", "LEFT JOIN server_members sm"}, nil, fault)
-	sub.HandleJoined(mustJSON(t, map[string]interface{}{
+	joined := map[string]interface{}{
 		"channelId": channelID, "userId": user.ID, "timestamp": time.Now().UTC().Format(time.RFC3339Nano),
-	}))
+	}
+	admitServerJoin(t, ts, joined)
+	hook.Arm([]string{"WITH prior_target AS MATERIALIZED", "LEFT JOIN server_members sm"}, nil, fault)
+	sub.HandleJoined(mustJSON(t, joined))
 
 	seen, _ := hook.Report()
 	require.Equal(t, 2, seen, "expected the move query followed by the metadata query")
@@ -3559,12 +3599,13 @@ func TestHandleJoined_LegacyServerCommitFailureDoesNotBroadcast(t *testing.T) {
 	conn := connectVoiceWireClient(t, ts, viewer)
 	subscribeVoiceWireServer(t, conn, serverID)
 
-	sub.HandleJoined(mustJSON(t, map[string]interface{}{
+	joined := map[string]interface{}{
 		"channelId": channelID,
 		"userId":    sender.ID,
 		"username":  "legacy_event_name",
 		"timestamp": time.Now().UTC().Add(-time.Second).Format(time.RFC3339Nano),
-	}))
+	}
+	handleAdmittedServerJoin(t, ts, sub, joined)
 
 	require.False(t, voiceParticipantExists(t, ts.DB, channelID, sender.ID))
 	requireVoiceWireClosedWithoutBroadcast(t, conn, sender.ID)
@@ -3876,10 +3917,11 @@ func TestHandleJoined_ServerAmbiguousRowsHealConservatively(t *testing.T) {
 	`, sender.ID, presence.TierServers)
 	require.NoError(t, err)
 	connectVoiceWireClient(t, ts, viewer)
-	sub.HandleJoined(mustJSON(t, map[string]interface{}{
+	joined := map[string]interface{}{
 		"channelId": target, "userId": sender.ID, "username": sender.Username,
 		"timestamp": baseAt.Add(time.Second).Format(time.RFC3339Nano),
-	}))
+	}
+	handleAdmittedServerJoin(t, ts, sub, joined)
 
 	require.Eventually(t, func() bool {
 		return ts.Hub.GetUserClientCount(uuid.MustParse(viewer.ID)) == 0

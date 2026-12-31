@@ -141,12 +141,25 @@ parse_global_flags() {
 # Usage: compose ps
 #        compose up -d postgres redis
 #        compose logs control-plane
-compose() {
+compose() (
+  # Compose interpolates the entire model even on inspection and teardown.
+  # A fresh shell must be able to stop a stack without opening any key files.
+  local args=("$@")
+  while [[ "${1:-}" == --env-file && $# -ge 2 ]]; do shift 2; done
+  case "${1:-}" in
+    ps|logs|down)
+      export NATS_CERTS_DIR="$PROJECT_ROOT/.dev/nats"
+      export NATS_CONTROL_PLANE_NKEY_PUBLIC=unused NATS_MEDIA_PLANE_NKEY_PUBLIC=unused NATS_OPS_AGENT_NKEY_PUBLIC=unused
+      export NATS_CONTROL_PLANE_NKEY_SEED=unused NATS_MEDIA_PLANE_NKEY_SEED=unused NATS_OPS_AGENT_NKEY_SEED=unused
+      export BUS_MAC_KEYRING=unused
+      ;;
+  esac
+  set -- "${args[@]}"
   if [[ "$VERBOSE" -eq 1 ]]; then
     echo "+ docker compose ${COMPOSE_FILES[*]} $*" >&2
   fi
   docker compose "${COMPOSE_FILES[@]}" "$@"
-}
+)
 
 # ── Compose-project split detection ──────────────────────────────────────────
 # Containers created WITHOUT the dev overlay land under a project name derived
@@ -1296,6 +1309,84 @@ env_drift_warn() {
   return 0
 }
 
+# prepare_dev_nats() generates one private, idempotent development fixture and
+# exports only the values Compose and the local native processes consume. The
+# fixture never enters source control; values are deliberately not printed.
+prepare_dev_nats() {
+  local fixture_dir="$PROJECT_ROOT/.dev/nats"
+  local value_file server_cert="$fixture_dir/server/cert.pem"
+
+  (
+    cd "$PROJECT_ROOT/services/control-plane" || exit 1
+    go run ./cmd/natstest-gen --output "$fixture_dir"
+  ) || {
+    echo -e "${RED}✗${NC} Could not prepare local NATS credentials." >&2
+    return 1
+  }
+
+  [[ -d "$fixture_dir" && ! -L "$fixture_dir" ]] || {
+    echo -e "${RED}✗${NC} Local NATS credential directory is invalid." >&2
+    return 1
+  }
+
+  read_dev_nats_value() {
+    value_file="$1"
+    [[ -f "$value_file" && ! -L "$value_file" ]] || return 1
+    REPLY="$(<"$value_file")"
+    [[ -n "$REPLY" && "$REPLY" != *$'\n'* && "$REPLY" != *$'\r'* ]]
+  }
+
+  read_dev_nats_value "$fixture_dir/bus_mac_keyring" || {
+    echo -e "${RED}✗${NC} Local NATS keyring is invalid." >&2
+    return 1
+  }
+  DEV_NATS_BUS_MAC_KEYRING="$REPLY"
+  read_dev_nats_value "$fixture_dir/control-plane/nkey.seed" || return 1
+  DEV_NATS_CONTROL_PLANE_NKEY_SEED="$REPLY"
+  read_dev_nats_value "$fixture_dir/media-plane/nkey.seed" || return 1
+  DEV_NATS_MEDIA_PLANE_NKEY_SEED="$REPLY"
+  read_dev_nats_value "$fixture_dir/ops-agent/nkey.seed" || return 1
+  DEV_NATS_OPS_AGENT_NKEY_SEED="$REPLY"
+  read_dev_nats_value "$fixture_dir/control-plane/nkey.pub" || return 1
+  NATS_CONTROL_PLANE_NKEY_PUBLIC="$REPLY"
+  read_dev_nats_value "$fixture_dir/media-plane/nkey.pub" || return 1
+  NATS_MEDIA_PLANE_NKEY_PUBLIC="$REPLY"
+  read_dev_nats_value "$fixture_dir/ops-agent/nkey.pub" || return 1
+  NATS_OPS_AGENT_NKEY_PUBLIC="$REPLY"
+
+  DEV_NATS_CERTS_DIR="$fixture_dir"
+  DEV_NATS_CA_FILE="$fixture_dir/ca/ca.crt"
+  DEV_NATS_CONTROL_PLANE_CERT_FILE="$fixture_dir/control-plane/cert.pem"
+  DEV_NATS_CONTROL_PLANE_KEY_FILE="$fixture_dir/control-plane/key.pem"
+  DEV_NATS_MEDIA_PLANE_CERT_FILE="$fixture_dir/media-plane/cert.pem"
+  DEV_NATS_MEDIA_PLANE_KEY_FILE="$fixture_dir/media-plane/key.pem"
+  for value_file in "$DEV_NATS_CA_FILE" "$server_cert" "$DEV_NATS_CONTROL_PLANE_CERT_FILE" \
+    "$DEV_NATS_CONTROL_PLANE_KEY_FILE" "$DEV_NATS_MEDIA_PLANE_CERT_FILE" \
+    "$DEV_NATS_MEDIA_PLANE_KEY_FILE"; do
+    [[ -f "$value_file" && ! -L "$value_file" ]] || {
+      echo -e "${RED}✗${NC} Local NATS TLS material is invalid." >&2
+      return 1
+    }
+  done
+
+  # A restart keeps Docker running. Change the Compose label when the
+  # broker needs to load a renewed CA or server certificate.
+  NATS_SERVER_TLS_REVISION="$(_lock_sha256 "$DEV_NATS_CA_FILE" "$server_cert")" || return 1
+  export NATS_SERVER_TLS_REVISION
+  export NATS_TEST_FIXTURE_DIR="$DEV_NATS_CERTS_DIR"
+  export NATS_URL=tls://127.0.0.1:4222
+  export NATS_NKEY_SEED="$DEV_NATS_CONTROL_PLANE_NKEY_SEED"
+  export NATS_TLS_CA_FILE="$DEV_NATS_CA_FILE"
+  export NATS_TLS_CERT_FILE="$DEV_NATS_CONTROL_PLANE_CERT_FILE"
+  export NATS_TLS_KEY_FILE="$DEV_NATS_CONTROL_PLANE_KEY_FILE"
+  export NATS_CERTS_DIR="$DEV_NATS_CERTS_DIR"
+  export BUS_MAC_KEYRING="$DEV_NATS_BUS_MAC_KEYRING"
+  export NATS_CONTROL_PLANE_NKEY_SEED="$DEV_NATS_CONTROL_PLANE_NKEY_SEED"
+  export NATS_MEDIA_PLANE_NKEY_SEED="$DEV_NATS_MEDIA_PLANE_NKEY_SEED"
+  export NATS_OPS_AGENT_NKEY_SEED="$DEV_NATS_OPS_AGENT_NKEY_SEED"
+  export NATS_CONTROL_PLANE_NKEY_PUBLIC NATS_MEDIA_PLANE_NKEY_PUBLIC NATS_OPS_AGENT_NKEY_PUBLIC
+}
+
 # The controlled media lifecycle has no autonomous source watcher. Every
 # replacement holds the same retained lock through predecessor verification.
 VOICE_NATIVE_LOCK_HELD=0
@@ -1474,9 +1565,14 @@ verb_up() {
   fi
   pre_flight_checks
   bootstrap_env
+  prepare_dev_nats || return 1
   mkdir -p "$LOG_DIR"
 
   _up_infra "$reset_db" || return 1
+  # Only Compose needs all three identities. Each native launch sets its own.
+  unset NATS_CONTROL_PLANE_NKEY_SEED NATS_MEDIA_PLANE_NKEY_SEED NATS_OPS_AGENT_NKEY_SEED
+  unset NATS_NKEY_SEED NATS_TLS_KEY_FILE NATS_TLS_CA_FILE NATS_TLS_CERT_FILE BUS_MAC_KEYRING
+  unset NATS_TEST_FIXTURE_DIR NATS_CERTS_DIR NATS_SERVER_TLS_REVISION
   _up_control_plane "$no_rebuild" || return 1
   _up_media_plane "$no_rebuild" || return 1
   voice_native_activate || return 1
@@ -1555,7 +1651,14 @@ _up_control_plane() {
   voice_native_paths || return 1
   VOICE_NATIVE_CONTROL_ARTIFACT="$(python3 "$PROJECT_ROOT/infrastructure/deploy/voice-boot-containment.py" stage-native \
     --source "$PROJECT_ROOT/services/control-plane" --destination "$VOICE_NATIVE_CONTROL_RUNTIME" --kind control)" || return 1
-  ENVIRONMENT="${ENVIRONMENT:-development}" nohup "$VOICE_NATIVE_CONTROL_RUNTIME/control-plane" 7>&- > "$LOG_DIR/control-plane.log" 2>&1 &
+  ENVIRONMENT="${ENVIRONMENT:-development}" \
+  NATS_URL=tls://127.0.0.1:4222 \
+  NATS_NKEY_SEED="$DEV_NATS_CONTROL_PLANE_NKEY_SEED" \
+  NATS_TLS_CA_FILE="$DEV_NATS_CA_FILE" \
+  NATS_TLS_CERT_FILE="$DEV_NATS_CONTROL_PLANE_CERT_FILE" \
+  NATS_TLS_KEY_FILE="$DEV_NATS_CONTROL_PLANE_KEY_FILE" \
+  BUS_MAC_KEYRING="$DEV_NATS_BUS_MAC_KEYRING" \
+  nohup "$VOICE_NATIVE_CONTROL_RUNTIME/control-plane" 7>&- > "$LOG_DIR/control-plane.log" 2>&1 &
   local control_pid=$!
   if ! track_started_process "$LOG_DIR/control-plane.pid" "$control_pid" \
     "$PROJECT_ROOT/services/control-plane" "Control Plane"; then
@@ -1673,6 +1776,13 @@ _up_media_plane() {
   voice_native_paths || return 1
   VOICE_NATIVE_MEDIA_ARTIFACT="$(python3 "$PROJECT_ROOT/infrastructure/deploy/voice-boot-containment.py" stage-native \
     --source "$PROJECT_ROOT/services/media-plane" --destination "$VOICE_NATIVE_MEDIA_RUNTIME" --kind media)" || return 1
+  ENVIRONMENT="${ENVIRONMENT:-development}" \
+  NATS_URL=tls://127.0.0.1:4222 \
+  NATS_NKEY_SEED="$DEV_NATS_MEDIA_PLANE_NKEY_SEED" \
+  NATS_TLS_CA_FILE="$DEV_NATS_CA_FILE" \
+  NATS_TLS_CERT_FILE="$DEV_NATS_MEDIA_PLANE_CERT_FILE" \
+  NATS_TLS_KEY_FILE="$DEV_NATS_MEDIA_PLANE_KEY_FILE" \
+  BUS_MAC_KEYRING="$DEV_NATS_BUS_MAC_KEYRING" \
   nohup "$VOICE_NATIVE_MEDIA_RUNTIME/node" "$VOICE_NATIVE_MEDIA_RUNTIME/dist/index.js" 7>&- > "$LOG_DIR/media-plane.log" 2>&1 &
   local media_pid=$!
   if ! track_started_process "$LOG_DIR/media-plane.pid" "$media_pid" \
@@ -2165,6 +2275,7 @@ verb_freshstart() {
   verb_up
 }
 verb_validate_config() {
+  prepare_dev_nats || return 1
   if compose config --quiet 2>&1; then
     [[ "$QUIET" -eq 0 ]] && echo -e "  ${GREEN}✓${NC} docker compose config validates (base + dev overlay)"
     return 0

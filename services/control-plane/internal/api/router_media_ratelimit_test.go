@@ -19,11 +19,14 @@ import (
 
 func TestPublicMediaRateLimitExceededResponsesAreNotStored(t *testing.T) {
 	ts := testhelpers.SetupTestServer(t)
+	natsURL, busKeys := testhelpers.RouterBus(t)
 	router, hub, natsClient, opsRuntime, permissionEnforcer, _, closePresence, _, _, _, err := api.NewRouter(
 		t.Context(),
 		ts.DB,
 		ts.Redis,
 		&config.Config{
+			NATSUrl:                 natsURL,
+			BusMAC:                  busKeys,
 			WSEventBudget:           config.WSEventBudgetConfig{Enabled: false, ScalePercent: 100},
 			Environment:             "test",
 			JWTSecret:               testhelpers.TestJWTSecret,
@@ -97,9 +100,12 @@ func TestPublicMediaRateLimitExceededResponsesAreNotStored(t *testing.T) {
 
 func TestNewRouterReturnsActivePlanRail(t *testing.T) {
 	ts := testhelpers.SetupTestServer(t)
+	natsURL, busKeys := testhelpers.RouterBus(t)
 	_, hub, natsClient, opsRuntime, permissionEnforcer, _, closePresence, rail, _, _, err := api.NewRouter(
 		t.Context(), ts.DB, ts.Redis,
 		&config.Config{
+			NATSUrl:       natsURL,
+			BusMAC:        busKeys,
 			WSEventBudget: config.WSEventBudgetConfig{Enabled: false, ScalePercent: 100},
 			Environment:   "test", JWTSecret: testhelpers.TestJWTSecret, AllowedOrigins: []string{"*"},
 			MFAEncryptionKey:        "0000000000000000000000000000000000000000000000000000000000000000",

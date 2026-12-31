@@ -1,12 +1,20 @@
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import './mocks/logger.js';
 
 // Mock config
 vi.mock('@/config/index.js', () => ({
   config: {
-    natsUrl: 'nats://localhost:4222',
+    natsUrl: 'tls://nats.test:4222',
+    natsNkeySeed: 'SUFAKESEED',
+    natsTlsCaFile: '/run/nats/ca.crt',
+    natsTlsCertFile: '/run/nats/client.crt',
+    natsTlsKeyFile: '/run/nats/client.key',
+    busMacKeyring: 'a:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
   },
 }));
+
 
 // Build mock NATS connection — vi.hoisted ensures these exist before vi.mock runs
 const { mockNc, mockConnect, mockEncode, mockDecode } = vi.hoisted(() => {
@@ -31,9 +39,27 @@ const { mockNc, mockConnect, mockEncode, mockDecode } = vi.hoisted(() => {
 vi.mock('nats', () => ({
   connect: (...args: unknown[]) => mockConnect(...args),
   JSONCodec: () => ({ encode: mockEncode, decode: mockDecode }),
+  nkeyAuthenticator: vi.fn(() => vi.fn()),
 }));
 
+import { config } from '@/config/index.js';
 import { NatsService } from '../src/lib/nats.js';
+import { FAMILY_LIFECYCLE, FAMILY_TELEMETRY, parseKeyring } from '../src/lib/busMac.js';
+import { voiceEnforcementNodeBootId } from '../src/lib/voiceEnforcementIdentity.js';
+
+function publishedEnvelope(): Record<string, unknown> {
+  const wire = mockNc.publish.mock.calls.at(-1)?.[1];
+  // Decode once, as the control plane does: a second JSON layer must fail here.
+  const text = typeof wire === 'string' ? wire : new TextDecoder().decode(wire as Uint8Array);
+  return JSON.parse(text) as Record<string, unknown>;
+}
+
+function publishedPayload(): Record<string, unknown> {
+  const envelope = publishedEnvelope();
+  return typeof envelope.body === 'string'
+    ? JSON.parse(envelope.body) as Record<string, unknown>
+    : envelope;
+}
 
 describe('NatsService', () => {
   let service: NatsService;
@@ -48,16 +74,38 @@ describe('NatsService', () => {
   });
 
   describe('connect', () => {
+    it.each(['', 'nats://nats.test:4222', 'tls://nats.test:4222/extra'])(
+      'refuses an unconfigured or invalid broker endpoint before dialing (%s)',
+      async (url) => {
+        const prior = config.natsUrl;
+        const calls = mockConnect.mock.calls.length;
+        try {
+          Object.assign(config, { natsUrl: url });
+          await expect(service.connect()).rejects.toThrow('invalid_nats_security_configuration');
+          expect(mockConnect).toHaveBeenCalledTimes(calls);
+        } finally {
+          Object.assign(config, { natsUrl: prior });
+        }
+      }
+    );
+
     it('connects with correct URL and reconnect options', async () => {
       await service.connect();
 
       expect(mockConnect).toHaveBeenCalledWith(
         expect.objectContaining({
-          servers: 'nats://localhost:4222',
+          servers: 'tls://nats.test:4222',
           name: 'media-plane',
           reconnect: true,
           maxReconnectAttempts: -1,
           reconnectTimeWait: 2000,
+          inboxPrefix: '_INBOX.mp',
+          authenticator: expect.any(Function),
+          tls: {
+            caFile: '/run/nats/ca.crt',
+            certFile: '/run/nats/client.crt',
+            keyFile: '/run/nats/client.key',
+          },
         })
       );
     });
@@ -97,8 +145,57 @@ describe('NatsService', () => {
 
       service.publish('voice.joined', { channelId: 'ch-1', userId: 'u-1' });
 
-      expect(mockEncode).toHaveBeenCalledWith({ channelId: 'ch-1', userId: 'u-1' });
+      expect(publishedPayload()).toEqual({ channelId: 'ch-1', userId: 'u-1' });
+      const envelope = publishedEnvelope();
+      expect(envelope).toMatchObject({ v: 1, kid: 'a' });
+      expect(
+        parseKeyring('a:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA').open(
+          FAMILY_LIFECYCLE,
+          'voice.joined',
+          JSON.stringify(envelope),
+          Date.now()
+        )
+      ).toBe(JSON.stringify({ channelId: 'ch-1', userId: 'u-1' }));
       expect(mockNc.publish).toHaveBeenCalledWith('voice.joined', expect.anything());
+    });
+
+    it('sends exactly the envelope bytes that the control plane accepts', async () => {
+      // The Go suite opens these same envelopes (busmac_test.go TestVectors).
+      const { sign } = JSON.parse(
+        readFileSync(
+          path.resolve(
+            import.meta.dirname,
+            '../../control-plane/pkg/busmac/testdata/vectors.json'
+          ),
+          'utf8'
+        )
+      ) as {
+        sign: {
+          name: string;
+          keyring: string;
+          family: string;
+          subject: string;
+          body: string;
+          now_ms: number;
+          envelope: string;
+        }[];
+      };
+      const row = sign.find(({ name }) => name === 'ascii');
+      if (!row) throw new Error('shared vector missing');
+      expect([row.family, row.subject]).toEqual([FAMILY_LIFECYCLE, 'voice.joined']);
+      const priorKeyring = config.busMacKeyring;
+      Object.assign(config, { busMacKeyring: row.keyring });
+      const now = vi.spyOn(Date, 'now').mockReturnValue(row.now_ms);
+      try {
+        await service.connect();
+        const body = JSON.parse(row.body) as Record<string, unknown>;
+        expect(service.publish(row.subject, body)).toBe(true);
+        const wire = mockNc.publish.mock.calls.at(-1)?.[1] as Uint8Array;
+        expect(Buffer.from(wire).toString('utf8')).toBe(row.envelope);
+      } finally {
+        now.mockRestore();
+        Object.assign(config, { busMacKeyring: priorKeyring });
+      }
     });
 
     it('drops message and logs warning when not connected', () => {
@@ -173,10 +270,11 @@ describe('NatsService', () => {
         callId: 'call-1',
         admissionId: 'admission-1',
         socketId: 'socket-1',
+        nodeBootId: voiceEnforcementNodeBootId,
       });
 
       expect(mockNc.publish).toHaveBeenCalled();
-      const encodedData = mockEncode.mock.calls.at(-1)?.[0];
+      const encodedData = publishedPayload();
       expect(encodedData).toMatchObject({
         channelId: 'conv-1',
         userId: 'u-1',
@@ -207,7 +305,7 @@ describe('NatsService', () => {
         disconnectKind: 'explicit',
       });
 
-      expect(mockEncode.mock.calls.at(-1)?.[0]).toMatchObject({
+      expect(publishedPayload()).toMatchObject({
         colour: 'green',
         instance_id: 'green-42',
       });
@@ -228,7 +326,7 @@ describe('NatsService', () => {
         timestamp: '2026-10-15T12:00:00.000000Z',
       });
 
-      expect(mockEncode.mock.calls.at(-1)?.[0]).toMatchObject({
+      expect(publishedPayload()).toMatchObject({
         colour: 'blue',
         instance_id: 'blue-77',
         participants_authoritative: false,
@@ -241,7 +339,7 @@ describe('NatsService', () => {
         userIds: ['user-1'],
         timestamp: '2026-10-15T12:00:30.000000Z',
       });
-      expect(mockEncode.mock.calls.at(-1)?.[0]).toMatchObject({
+      expect(publishedPayload()).toMatchObject({
         participants_authoritative: true,
       });
     });
@@ -261,7 +359,7 @@ describe('NatsService', () => {
 
       const subject = mockNc.publish.mock.calls.at(-1)?.[0];
       expect(subject).toBe('voice.left');
-      expect(mockEncode.mock.calls.at(-1)?.[0]).toMatchObject({
+      expect(publishedPayload()).toMatchObject({
         callId: 'call-1',
         disconnectKind: 'unclean',
       });
@@ -282,7 +380,7 @@ describe('NatsService', () => {
 
       const subject = mockNc.publish.mock.calls.at(-1)?.[0];
       expect(subject).toBe('voice.room_empty');
-      expect(mockEncode.mock.calls.at(-1)?.[0]).toMatchObject({
+      expect(publishedPayload()).toMatchObject({
         callId: 'call-1',
         ringId: 'call-1',
         callerUserId: 'u-1',
@@ -304,7 +402,7 @@ describe('NatsService', () => {
         e2eeEpoch: 3,
         disconnectKind: 'explicit',
       });
-      const leftTimestamp = mockEncode.mock.calls.at(-1)?.[0].timestamp as string;
+      const leftTimestamp = publishedPayload().timestamp as string;
 
       handler({
         type: 'user-joined',
@@ -314,7 +412,7 @@ describe('NatsService', () => {
         displayName: 'Alice',
         e2eeEpoch: 4,
       });
-      const joinedTimestamp = mockEncode.mock.calls.at(-1)?.[0].timestamp as string;
+      const joinedTimestamp = publishedPayload().timestamp as string;
 
       expect(leftTimestamp).toMatch(/\.\d{6}Z$/);
       expect(joinedTimestamp).toMatch(/\.\d{6}Z$/);
@@ -335,7 +433,7 @@ describe('NatsService', () => {
         displayName: 'Alice',
         e2eeEpoch: 1,
       });
-      const joinedTimestamp = mockEncode.mock.calls.at(-1)?.[0].timestamp as string;
+      const joinedTimestamp = publishedPayload().timestamp as string;
       const heartbeatTimestamp = service.nextVoiceLifecycleTimestamp();
 
       expect(heartbeatTimestamp).toMatch(/\.\d{6}Z$/);
@@ -357,7 +455,7 @@ describe('NatsService', () => {
 
       const subject = mockNc.publish.mock.calls.at(-1)?.[0];
       expect(subject).toBe('voice.producer_added');
-      const payload = mockEncode.mock.calls.at(-1)?.[0];
+      const payload = publishedPayload();
       expect(payload).toMatchObject({
         producerId: 'p-1',
         kind: 'audio',
@@ -392,7 +490,15 @@ describe('NatsService', () => {
 
       expect(mockNc.publish).toHaveBeenCalledTimes(1);
       expect(mockNc.publish.mock.calls[0][0]).toBe('voice.tier_violation');
-      const payload = mockEncode.mock.calls.at(-1)?.[0] as Record<string, unknown>;
+      const payload = publishedPayload() as Record<string, unknown>;
+      expect(
+        parseKeyring(config.busMacKeyring).open(
+          FAMILY_TELEMETRY,
+          'voice.tier_violation',
+          JSON.stringify(publishedEnvelope()),
+          Date.now()
+        )
+      ).toBe(JSON.stringify(payload));
       // The control plane bounds this payload before parsing it; the room id
       // and every media detail stay on the media plane.
       expect(Object.keys(payload).sort()).toEqual(['reason', 'timestamp', 'userId']);

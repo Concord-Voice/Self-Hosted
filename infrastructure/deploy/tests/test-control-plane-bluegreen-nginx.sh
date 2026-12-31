@@ -185,8 +185,6 @@ HEALTH_LOC="$(cut_block "$VHOST_SRC" '    location = /health {' '    }')" \
   || die "shipped vhost: no single 'location = /health' block"
 WS_LOC="$(cut_block "$VHOST_SRC" '    location /api/v1/ws {' '    }')" \
   || die "shipped vhost: no single 'location /api/v1/ws' block"
-# The location logs to absolute /var/log/nginx paths; keep them under $TMP.
-WS_LOC="${WS_LOC//\/var\/log\/nginx\//$NG/logs/}"
 [[ "$WS_LOC" != */var/log/* ]] || die "WebSocket location still logs outside \$TMP"
 
 # build_conf: wrap the rendered control_plane upstream and the cut blocks in a
@@ -207,13 +205,11 @@ build_conf() {
     # limit_req cannot fire and only upstream failures can show as non-200.
     cat <<'NGINX'
     map $host $validated_host { default $host; }  # nosemgrep: generic.nginx.security.request-host-used.request-host-used -- test stand-in, loopback only
-    map $http_user_agent $is_scanner { default 0; }
     map $binary_remote_addr $source_addr_bucket {
         "~^\x00{10}\xff\xff(\C{4})$" $1;
         "~^(\C{8})" $1;
         default $binary_remote_addr;
     }
-    log_format timed_ws '[$time_local] "$request_method $uri $server_protocol" $status';
     limit_req_zone $source_addr_bucket zone=ws_handshake:1m rate=20r/s;
     limit_req_zone $source_addr_bucket zone=api:1m rate=1000000r/s;
     limit_req_zone $source_addr_bucket zone=api_preflight:1m rate=1000000r/s;

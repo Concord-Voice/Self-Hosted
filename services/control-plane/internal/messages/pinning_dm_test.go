@@ -535,10 +535,13 @@ func TestGetChannelPins_DMParticipantRemovedAfterPreCheckReadsNothing(t *testing
 	}()
 	require.Eventually(t, func() bool {
 		var waiting bool
-		queryErr := ts.DB.QueryRow(`SELECT EXISTS (
-			SELECT 1 FROM pg_stat_activity
-			WHERE datname = current_database() AND wait_event_type = 'Lock'
-			  AND query LIKE '%INNER JOIN users u ON dm.user_id = u.id%'
+		// Observe the read blocked by this transaction, independent of how
+		// the pin query joins the optional author profile.
+		queryErr := blocker.QueryRow(`SELECT EXISTS (
+			SELECT 1 FROM pg_locks
+			WHERE locktype = 'relation' AND relation = 'dm_messages'::regclass
+			  AND mode = 'AccessShareLock' AND NOT granted
+			  AND pg_backend_pid() = ANY(pg_blocking_pids(pid))
 		)`).Scan(&waiting)
 		return queryErr == nil && waiting
 	}, 5*time.Second, 10*time.Millisecond, "the pin query should be waiting, past the participant pre-check")

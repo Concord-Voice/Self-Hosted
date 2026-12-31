@@ -12,6 +12,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/securityevent"
@@ -48,16 +49,23 @@ func TestChallengeDefaultMethod(t *testing.T) {
 		require.Equal(t, []string{"totp", "email"}, offered)
 	})
 
-	t.Run("a read failure is logged and omitted, never fatal", func(t *testing.T) {
+	t.Run("a read failure emits a restricted dependency verdict and omits the field", func(t *testing.T) {
 		var logs bytes.Buffer
 		var user string
 		var offered []string
 		h := &Handler{log: logger.NewWithWriter(&logs)}
+		recorder := &securityEventRecorder{}
+		h.SetSecurityEvents(recorder)
 		h.SetDefaultMethodReader(fixedDefaultMethod("webauthn", errors.New("db unavailable"), &user, &offered))
 
 		require.Equal(t, "", h.ChallengeDefaultMethod(ctx, "user-1", []string{"webauthn"}))
-		require.Contains(t, logs.String(), "Failed to read step-up factors")
-		require.Contains(t, logs.String(), "db unavailable")
+		require.Equal(t, []securityevent.Event{{
+			EventType: securityevent.EventDependency, Outcome: securityevent.OutcomeDegraded,
+			Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonDependencyUnavailable,
+		}}, recorder.events)
+		require.False(t, strings.Contains(logs.String(), "Failed to read step-up factors"))
+		require.False(t, strings.Contains(logs.String(), "db unavailable"))
+		require.False(t, strings.Contains(logs.String(), "user-1"))
 	})
 }
 

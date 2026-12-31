@@ -144,13 +144,6 @@ func insertWebAuthnCredential(t *testing.T, db *sql.DB, userID string) string {
 	return id
 }
 
-// enableEmailFactor turns email codes on, which makes removing the last inline
-// factor a D1 refusal: the delete runs, then the transaction rolls back.
-func enableEmailFactor(t *testing.T, h *Handler, userID string) {
-	t.Helper()
-	require.NoError(t, h.redis.Set(context.Background(), fmt.Sprintf(redisKeyEmailSmsEnabledEmail, userID), "1", 0).Err())
-}
-
 // Kills: the hook removed from withMFAFactorWriteTx (the commit arm sees no
 // bump), the hook moved before tx.Commit() (the commit arm observes the
 // uncommitted insert as absent), and the hook moved above the write or its
@@ -263,7 +256,7 @@ func runTOTPDisable(t *testing.T, h *Handler, userID string) (int, map[string]in
 
 // Kills: the hook removed from TOTPDisable (the success arm sees no bump), the
 // hook moved above tx.Commit() (the success arm observes the TOTP row still
-// present), and the hook moved into verifyAndDeleteTOTPTx after the DELETE (the
+// present), and the hook moved into deleteTOTPTx after the DELETE (the
 // D1 arm, which deletes and then rolls back, bumps).
 func TestInvalidatePermissionState_TOTPDisable(t *testing.T) {
 	db := iuNewTestDB(t)
@@ -273,6 +266,7 @@ func TestInvalidatePermissionState_TOTPDisable(t *testing.T) {
 		spy.reset()
 		userID := iuCreateUser(t, db, iuPassword)
 		iuEnrollTOTP(t, db, kr, userID)
+		insertWebAuthnCredential(t, db, userID)
 
 		code, body := runTOTPDisable(t, h, userID)
 		require.Equal(t, http.StatusOK, code, i5BodyFmt, body)
@@ -284,7 +278,6 @@ func TestInvalidatePermissionState_TOTPDisable(t *testing.T) {
 		spy.reset()
 		userID := iuCreateUser(t, db, iuPassword)
 		iuEnrollTOTP(t, db, kr, userID)
-		enableEmailFactor(t, h, userID)
 
 		code, body := runTOTPDisable(t, h, userID)
 		require.Equal(t, http.StatusConflict, code, i5BodyFmt, body)
@@ -320,11 +313,12 @@ func runWebAuthnDelete(t *testing.T, h *Handler, userID, credentialID string, pr
 // after the DELETE (the D1 arm bumps).
 func TestInvalidatePermissionState_WebAuthnDeleteCredential(t *testing.T) {
 	db := iuNewTestDB(t)
-	h, spy, observer, _ := newInvalidationFixture(t, db, logger.New("test"))
+	h, spy, observer, kr := newInvalidationFixture(t, db, logger.New("test"))
 
 	t.Run("a committed delete bumps once, after the commit", func(t *testing.T) {
 		spy.reset()
 		userID := iuCreateUser(t, db, iuPassword)
+		iuEnrollTOTP(t, db, kr, userID)
 		credentialID := insertWebAuthnCredential(t, db, userID)
 
 		code, body := runWebAuthnDelete(t, h, userID, credentialID)
@@ -337,7 +331,6 @@ func TestInvalidatePermissionState_WebAuthnDeleteCredential(t *testing.T) {
 		spy.reset()
 		userID := iuCreateUser(t, db, iuPassword)
 		credentialID := insertWebAuthnCredential(t, db, userID)
-		enableEmailFactor(t, h, userID)
 
 		code, body := runWebAuthnDelete(t, h, userID, credentialID)
 		require.Equal(t, http.StatusConflict, code, i5BodyFmt, body)
@@ -405,6 +398,7 @@ func TestInvalidatePermissionState_Contract(t *testing.T) {
 		require.NoError(t, h.withMFAFactorWriteTx(context.Background(), gainer, emailSmsState{known: true},
 			func(tx *sql.Tx) error { return insertWebAuthnCredentialTx(context.Background(), tx, gainer) }))
 		loser := iuCreateUser(t, db, iuPassword)
+		iuEnrollTOTP(t, db, iuKeyring(t), loser)
 		code, body := runWebAuthnDelete(t, h, loser, insertWebAuthnCredential(t, db, loser))
 		require.Equal(t, http.StatusOK, code, "a failed bump must not fail the committed request; "+i5BodyFmt, body)
 
@@ -484,6 +478,7 @@ func TestInvalidatePermissionState_CommitErrorStillBumps(t *testing.T) {
 		spy.reset()
 		userID := iuCreateUser(t, db, iuPassword)
 		iuEnrollTOTP(t, db, kr, userID)
+		insertWebAuthnCredential(t, db, userID)
 		failCommitsOn(t, db, i5FailCommitTOTP, i5FailCommitTOTPDrop)
 
 		code, body := runTOTPDisable(t, h, userID)
@@ -496,6 +491,7 @@ func TestInvalidatePermissionState_CommitErrorStillBumps(t *testing.T) {
 	t.Run("WebAuthnDeleteCredential", func(t *testing.T) {
 		spy.reset()
 		userID := iuCreateUser(t, db, iuPassword)
+		iuEnrollTOTP(t, db, kr, userID)
 		credentialID := insertWebAuthnCredential(t, db, userID)
 		proof := mintWebAuthnDeleteProof(t, h, userID)
 		failCommitsOn(t, db, i5FailCommitWebAuthn, i5FailCommitWebAuthnDrop)

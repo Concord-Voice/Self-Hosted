@@ -40,9 +40,14 @@ type TURNConfig struct {
 
 // Response is the payload for GET /api/v1/client/config.
 type Response struct {
-	// MinVersion is the minimum client version allowed to connect.
+	// MinVersion is the minimum desktop client version allowed to connect.
 	// Clients below this version must update before continuing.
 	MinVersion string `json:"minVersion"`
+
+	// MinVersionIOS and MinVersionAndroid are the minimums of the mobile apps.
+	// The apps read them before they send a password.
+	MinVersionIOS     string `json:"minVersionIos"`
+	MinVersionAndroid string `json:"minVersionAndroid"`
 
 	// FeatureFlags toggles client capabilities server-side.
 	FeatureFlags FeatureFlags `json:"featureFlags"`
@@ -76,7 +81,9 @@ func (h *Handler) GetConfig(c *gin.Context) {
 	}
 
 	resp := Response{
-		MinVersion: h.cfg.ClientMinVersion,
+		MinVersion:        h.cfg.ClientMinVersion,
+		MinVersionIOS:     h.cfg.ClientMinVersionIOS,
+		MinVersionAndroid: h.cfg.ClientMinVersionAndroid,
 		FeatureFlags: FeatureFlags{
 			GifsEnabled: h.cfg.KlipyAPIKey != "",
 		},
