@@ -44,6 +44,7 @@ An authenticator app can now be replaced without turning MFA off, also with a ba
 - **Voice:** After a crash of the voice service or a power cut, voice stayed down until an operator released its ownership record by hand. `concord-selfhost up` now removes the crashed container, releases that record and starts voice again.
 - **MFA:** Removing a passkey or security key now emails the account.
 - **Email:** When the mail server refuses a message, the log now keeps only its reply code, not its text.
+- **Host Agent:** You can configure a deployment user for restore on a root-owned installation. Restore checks the account and startup files before it stops services.
 
 ### Security
 
