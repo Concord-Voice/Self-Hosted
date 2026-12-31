@@ -171,7 +171,7 @@ an identity, rewrite ciphertext or issue old keys to compensate.
 ## Limits of the local verification
 
 On 27 December 2026, an isolated PostgreSQL 16 rehearsal applied the five
-erasure migrations (then 276–280, now 290–294),
+erasure migrations (then 276–280, now 291–295),
 reversed all five and applied them again. It retained 10,000 conversations
 and 50,000 DM messages after each pass. The 15 successful invocations on
 the reviewed schema took 26–47 ms each including client startup.
@@ -209,7 +209,7 @@ Database voice rows alone cannot prove that a media connection has closed.
 
 ## Drain, rollback and recovery
 
-1. Apply migrations through 294 before starting a binary that queries the new
+1. Apply migrations through 295 before starting a binary that queries the new
    columns and functions. Verify the capability stays disabled and the
    tracking table is empty. Rehearse the upgrade and downgrade with synthetic
    populated data and measure lock waits under anticipated load.
@@ -235,21 +235,21 @@ Database voice rows alone cannot prove that a media connection has closed.
    provider release is implied by this work.
 
 Before any scoped state exists, quiesce new readers and writers and return
-to compatible binaries before reversing 294 through 290 in descending order.
+to compatible binaries before reversing 295 through 291 in descending order.
 Migrations 276–288 belong to other work. Leave them in place when rolling back
 this change. An older target also requires the rollback checks of each of
 those migrations. See the [migrations README](../../services/control-plane/migrations/README.md).
-Stop the control plane before reversing 290. That step reads all of `messages`,
+Stop the control plane before reversing 291. That step reads all of `messages`,
 `dm_messages` and `media_files` while it blocks every other read, so its
 duration grows with those tables. The three-second limit covers only the wait
 for the lock.
 
 Each down migration refuses while its state exists: media generations, reclaim
-states or obligations (294), mutation receipts (293), holds or progress (292),
-item audience limits or viewers (291), and detached authors or uploaders (290).
+states or obligations (295), mutation receipts (294), holds or progress (293),
+item audience limits or viewers (292), and detached authors or uploaders (291).
 A refusal changes nothing but leaves the previous version marked dirty. Confirm
 that the objects of the refused migration still exist, then force the version
-back to that migration's own number, for example 294 after a refused 294 down.
+back to that migration's own number, for example 295 after a refused 295 down.
 A failed upgrade leaves its own number dirty with nothing applied. Confirm that
 its objects are absent, force the number before it, then migrate again.
 These steps need `cmd/migrate` from a source tree. A self-host install has no

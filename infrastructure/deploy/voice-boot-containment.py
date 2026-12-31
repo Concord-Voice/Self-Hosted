@@ -827,7 +827,7 @@ def main():
     owner_parser.add_argument("--container-id", required=True)
     owner_parser.add_argument("--slot", required=True, choices=sorted(SLOTS))
     owner_parser.add_argument("--compose-project", required=True)
-    owner_parser.add_argument("--timeout-seconds", type=int, choices=[45, 105], required=True)
+    owner_parser.add_argument("--timeout-seconds", type=int, choices=[45, 300], required=True)
     for operation in ("association-state", "association-invalidate", "association-read", "association-consume", "association-match", "stopped-identity"):
         association_parser = commands.add_parser(operation)
         if operation not in ("association-match", "stopped-identity"):

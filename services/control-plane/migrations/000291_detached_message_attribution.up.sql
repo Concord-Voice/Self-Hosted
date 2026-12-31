@@ -17,7 +17,7 @@ ALTER TABLE media_files ALTER COLUMN uploader_id DROP NOT NULL,
     ADD CONSTRAINT media_files_detached_uploader_ck CHECK ((uploader_id IS NULL) = uploader_deleted) NOT VALID;
 
 -- Only a reviewed, admitted item may lose attribution. There is no
--- transition out of the detached state. The guards here and in 000294 keep the
+-- transition out of the detached state. The guards here and in 000295 keep the
 -- default firing mode on purpose: a replica-role data load copies rows that
 -- these rules already accepted, and a detached row could not be inserted again.
 CREATE FUNCTION erasure_history_guard_detached_message_author() RETURNS trigger LANGUAGE plpgsql

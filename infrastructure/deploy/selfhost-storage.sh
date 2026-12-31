@@ -468,7 +468,7 @@ except OSError:
 _selfhost_storage_media_failure() {
   local result="$1" state reason='start failed' phase
   case "$result" in
-    124|137) reason='startup deadline reached (300s)' ;;
+    124|137) reason='startup deadline reached (900s)' ;;
   esac
   state="$(timeout --kill-after=1s 5s docker ps --all \
     --filter "label=com.docker.compose.project=$SELFHOST_STORAGE_PROJECT_NAME" \
@@ -520,7 +520,10 @@ selfhost_storage_compose() {
         _selfhost_storage_refuse 'selfhost-storage: install GNU coreutils timeout before starting media-plane'
         exit 1
       fi
-      deadline=(timeout --kill-after=10s 300s)
+      # Docker joins the two media networks in random order. In the slow order it
+      # publishes 2,000 UDP ports, removes them and publishes them again, which
+      # took about four times as long and passed 300 seconds on small servers.
+      deadline=(timeout --kill-after=10s 900s)
     fi
     exec {stdout_fd}>&1
     diagnostic="$(
