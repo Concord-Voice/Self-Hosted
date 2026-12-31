@@ -230,9 +230,14 @@ func hasLivePhoneLookupReferencesTx(ctx context.Context, tx *sql.Tx) (bool, erro
 }
 
 func phoneMFAConfigFingerprint(cfg config.PhoneMFAConfig) string {
-	return phoneMFAFingerprint(cfg.DestinationHMACKey, "config", cfg.APIKeySID, cfg.APIKeySecret, cfg.ServiceSID,
+	parts := []string{"config", cfg.APIKeySID, cfg.APIKeySecret, cfg.ServiceSID,
 		cfg.ConsentVersion, cfg.TermsURL, cfg.PrivacyURL, strconv.Itoa(cfg.ConsentRetentionDays),
-		strings.Join(phoneMFARouteStrings(cfg.PublicRoutes()), ","))
+		strings.Join(phoneMFARouteStrings(cfg.PublicRoutes()), ",")}
+	// Added only when set, so an upgrade keeps the fingerprint of a running deployment.
+	if cfg.USNumbersOnly {
+		parts = append(parts, "us-numbers-only")
+	}
+	return phoneMFAFingerprint(cfg.DestinationHMACKey, parts...)
 }
 
 func phoneMFALookupFingerprint(cfg config.PhoneMFAConfig) string {
