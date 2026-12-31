@@ -106,6 +106,10 @@ func TestPhoneDeploymentFingerprintsBindIndependentLookupKey(t *testing.T) {
 	require.NotEqual(t, configTag, phoneMFAConfigFingerprint(rotatedProvider))
 	require.Equal(t, lookupTag, phoneMFALookupFingerprint(rotatedProvider))
 
+	usOnly := cfg
+	usOnly.USNumbersOnly = true
+	require.NotEqual(t, configTag, phoneMFAConfigFingerprint(usOnly))
+
 	cfg.DestinationHMACKey = strings.Repeat("j", 32)
 	require.NotEqual(t, lookupTag, phoneMFALookupFingerprint(cfg))
 	require.NotEqual(t, configTag, phoneMFAConfigFingerprint(cfg))

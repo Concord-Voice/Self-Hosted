@@ -34,6 +34,8 @@ type PhoneMFAConfig struct {
 	PrivacyURL           string
 	MobilePolicyURL      string
 	Routes               []PhoneMFARoute
+	// USNumbersOnly refuses enrollment of a number outside the United States.
+	USNumbersOnly bool
 }
 
 // validatePhoneMFADestinationKeyIndependence keeps a compromise of the
@@ -115,8 +117,8 @@ func (c PhoneMFAConfig) PublicRoutes() []PhoneMFARoute {
 
 // String redacts all provider and lookup credentials.
 func (c PhoneMFAConfig) String() string {
-	return fmt.Sprintf("PhoneMFAConfig{Enabled:%t APIKeySID:[REDACTED %d bytes] APIKeySecret:[REDACTED %d bytes] ServiceSID:[REDACTED %d bytes] DestinationHMACKey:[REDACTED %d bytes] ConsentVersion:%q ConsentRetentionDays:%d TermsURL:%q PrivacyURL:%q MobilePolicyURL:%q Routes:%q}",
-		c.Enabled, len(c.APIKeySID), len(c.APIKeySecret), len(c.ServiceSID), len(c.DestinationHMACKey), c.ConsentVersion, c.ConsentRetentionDays, c.TermsURL, c.PrivacyURL, c.MobilePolicyURL, c.Routes)
+	return fmt.Sprintf("PhoneMFAConfig{Enabled:%t APIKeySID:[REDACTED %d bytes] APIKeySecret:[REDACTED %d bytes] ServiceSID:[REDACTED %d bytes] DestinationHMACKey:[REDACTED %d bytes] ConsentVersion:%q ConsentRetentionDays:%d TermsURL:%q PrivacyURL:%q MobilePolicyURL:%q Routes:%q USNumbersOnly:%t}",
+		c.Enabled, len(c.APIKeySID), len(c.APIKeySecret), len(c.ServiceSID), len(c.DestinationHMACKey), c.ConsentVersion, c.ConsentRetentionDays, c.TermsURL, c.PrivacyURL, c.MobilePolicyURL, c.Routes, c.USNumbersOnly)
 }
 
 // LoadPhoneMFAConfig reads the dormant-by-default Twilio Verify settings.
@@ -200,6 +202,14 @@ func LoadPhoneMFAConfig(lookup func(string) (string, bool)) (PhoneMFAConfig, err
 		return PhoneMFAConfig{}, err
 	}
 	cfg.Routes = routes
+
+	switch read("PHONE_MFA_US_NUMBERS_ONLY") {
+	case "", "false":
+	case "true":
+		cfg.USNumbersOnly = true
+	default:
+		return PhoneMFAConfig{}, fmt.Errorf("PHONE_MFA_US_NUMBERS_ONLY must be true or false")
+	}
 	return cfg, nil
 }
 

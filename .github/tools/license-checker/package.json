@@ -3,13 +3,13 @@
   "version": "1.0.0",
   "private": true,
   "description": "Pinned license checker used by CI",
-  "//security_rationale": "license-checker-rseidelsohn@5.0.1 replaces the unmaintained license-checker@25.0.1 chain through read-installed@4, glob@7 and vulnerable minimatch@3. GHSA-g3hv-75wg-m249 affects every minimatch version below 11.0.1. The replacement still declares parents on minimatch 10 and glob 13; the tool-local overrides force minimatch >=11.0.25 (GHSA-p9q2-3w37-w9wr affects 11.0.0 through 11.0.24) and glob >=14.0.3 (the latter also closes GHSA-3g3m-2fjr-6pw4). In a disposable install, the replacement returned byte-identical media production CSV and matched the old checker's positive and negative allowlist outcomes. The major-range skews are recorded in .override-range-baseline.json; revisit when upstream declares compatible patched majors. Pin tar 8.2.2 for the license-checker tool tree: GHSA-q375-c72j-q2hj covers every version through 8.2.0, and GHSA-h4px-73qx-fmc4 covers 8.2.0 and 8.2.1. The npm tooling is used here for read-only license inventory. Preserve the workflow allowlist and NOTICE attribution checks. Override node-gyp to ^13.2.0 (only @npmcli/run-script depends on it, declaring ^12.1.0) so undici resolves inside node-gyp 13's own ^8.4.1 range instead of 6.29.2, which carries CVE-2026-133487 and has no patched 6.x release; the tree installs with --ignore-scripts, so node-gyp never runs.",
+  "//security_rationale": "license-checker-rseidelsohn@5.0.1 replaces the unmaintained license-checker@25.0.1 chain through read-installed@4, glob@7 and vulnerable minimatch@3. GHSA-g3hv-75wg-m249 affects every minimatch version below 11.0.1. The replacement still declares parents on minimatch 10 and glob 13; the tool-local overrides force minimatch >=11.0.26 (GHSA-p9q2-3w37-w9wr affects 11.0.0 through 11.0.24; glob 15.0.14 declares ^11.0.26) and glob >=15.0.14 (GHSA-w4g8-mp59-hhc3 affects every version below it; it also closes GHSA-ph72-6qx5-m2gq, GHSA-c2rc-mfgr-7g6v, GHSA-hp5p-9wvv-f553 and GHSA-3g3m-2fjr-6pw4). glob 15.0.14 and minimatch 11.0.26 were published on 2026-12-25 and locked on 2026-12-31, inside the seven-day release-age window, because they are the security fix. In a disposable install, the replacement returned byte-identical media production CSV and matched the old checker's positive and negative allowlist outcomes. The major-range skews are recorded in .override-range-baseline.json; revisit when upstream declares compatible patched majors. Pin tar 8.2.2 for the license-checker tool tree: GHSA-q375-c72j-q2hj covers every version through 8.2.0, and GHSA-h4px-73qx-fmc4 covers 8.2.0 and 8.2.1. The npm tooling is used here for read-only license inventory. Preserve the workflow allowlist and NOTICE attribution checks. Override node-gyp to ^13.2.0 (only @npmcli/run-script depends on it, declaring ^12.1.0) so undici resolves inside node-gyp 13's own ^8.4.1 range instead of 6.29.2, which carries CVE-2026-133487 and has no patched 6.x release; the tree installs with --ignore-scripts, so node-gyp never runs.",
   "devDependencies": {
     "license-checker-rseidelsohn": "5.0.1"
   },
   "overrides": {
-    "minimatch": "^11.0.25",
-    "glob": "^14.0.3",
+    "minimatch": "^11.0.26",
+    "glob": "^15.0.14",
     "tar": "8.2.2",
     "node-gyp": "^13.2.0"
   }
