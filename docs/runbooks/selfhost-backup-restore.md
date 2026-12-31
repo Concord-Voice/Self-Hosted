@@ -1,6 +1,16 @@
 # Self-host backup and restore
 
-`concord-selfhost backup` and `concord-selfhost restore` save and recover one self-hosted instance. Run both from the repository root. Run `backup` as the user who runs `concord-selfhost up`. Run `restore` as root, for example `sudo ./infrastructure/deploy/concord-selfhost restore ARCHIVE --confirm`, for every archive, including one taken before an update. Restore reads the database owner password from its root-only secret file under `/etc/concord-db/secrets` itself; the password is never on the command line and never printed. A `restore` that does not run as root changes nothing and prints the exact `sudo` line to run. Restore starts the stack again with `up` and `health` as the owner of `infrastructure/deploy`, not as root, so files they create stay owned by that user. That owner must be the user who runs `concord-selfhost up`. If the directory is owned by root, or its owner has no user account, restore refuses before it changes anything; give the directory to that user and run restore again.
+`concord-selfhost backup` saves one self-hosted instance. `concord-selfhost restore` recovers one instance. Run both commands from the repository root.
+
+For a standalone checkout, run `backup` as the deployment user. For a root-owned Host Agent installation, use the console to create the backup. Run a command-line restore as root.
+
+```bash
+sudo ./infrastructure/deploy/concord-selfhost restore ARCHIVE --confirm
+```
+
+Restore reads the database owner password from its root-only secret file. The password is not on the command line. The command does not print the password. A non-root restore changes nothing. It prints the required `sudo` command.
+
+> **Root-owned Host Agent installations:** Configure the deployment user before the first restore. Root runs privileged restore steps. It runs `up` and `health` as the configured deployment user. Do not transfer ownership of the wrapper or release files to fix a restore refusal.
 
 ## What a backup holds
 
@@ -82,7 +92,30 @@ When every check passes, the command:
 6. Deletes old opaque admin sessions, enrollment and login challenges, step-up grants, WebSocket tickets, recovery-code markers, email verification tokens, and SSO continuation tokens from Redis, plus the cached credential epochs, then verifies none remain. Other Redis state is preserved.
 7. In bundled mode, unpacks the archived MinIO copy into the volume, then replaces the old objects with it.
 8. Removes the selected Compose project's containers and networks while preserving its named volumes.
-9. Runs `concord-selfhost up`, then `concord-selfhost health`, as the owner of `infrastructure/deploy` (not as root).
+9. Runs `concord-selfhost up`, then `concord-selfhost health`, as the configured deployment user.
+
+### Configure a root-owned Host Agent installation
+
+Use this procedure only when the Host Agent runs a root-owned wrapper. Do this after setup and before the first restore. Do not run another Host Agent write or `concord-selfhost` command during this procedure.
+
+1. Use a local, non-root deployment user. The user must have a usable home directory and Docker access.
+2. Confirm that the wrapper and its release files match the installed release. Package upgrades leave `/opt/concord` unchanged.
+3. Run this command from the installation root as root:
+
+   ```bash
+   sudo ./infrastructure/deploy/concord-selfhost configure-restore-user USER
+   ```
+
+4. The command records the installation path, user name, and user ID in `/etc/concord-voice/restore-user`.
+5. The command prepares the deployment lock and restart-association state under `/var/lib/concord`.
+6. Check that root or the deployment user owns the installation environment file and that its mode is 0600. Restore stages the new file for the deployment user.
+7. Run `sudo ./infrastructure/deploy/concord-selfhost restore ARCHIVE --confirm` only after this command succeeds.
+
+The command is an offline adoption step. It refuses an unsafe wrapper, invalid user, unsafe state path, or active deployment state. Before it stops the stack, restore also checks the message broker credentials and that Activity History is disabled. Fix the reported condition and run the command again.
+
+For a package upgrade, install the matching package first. Then apply the matching release scripts to `/opt/concord` with the supported release procedure. Run `configure-restore-user` again before a restore. The package updates the agent and release archive. It does not replace `/opt/concord` or its environment file.
+
+To return to a source checkout, stop the Host Agent and use a checkout owned by the deployment user. Run backup, restore, `up`, and `health` from that checkout. Use a matching release and coordinated recovery set for a release rollback. This configuration command does not make an in-place rollback safe.
 
 The new signing secret invalidates every pre-restore signed access, challenge, and recovery token; restored refresh tokens are revoked and old opaque Redis authorization state is cleared too. Sign in again after a successful restore. This prevents a recovery token consumed after the backup was made from becoming valid when the restored system has no Redis replay marker, and prevents an old refresh token or admin session from regaining access. Both application planes start together with the same new secret.
 
