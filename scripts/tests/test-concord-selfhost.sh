@@ -1675,7 +1675,7 @@ fi
 : >"$SELFHOST_DOCKER_LOG"
 run_selfhost stop
 if [[ $selfhost_rc -eq 0 && -e "$SELFHOST_VOICE_STATE/association.media-plane.json" ]] \
-  && awk '/voice-boot-containment hold-container .*--slot media-plane .*--timeout-seconds 105 / { held = NR }
+  && awk '/voice-boot-containment hold-container .*--slot media-plane .*--timeout-seconds 300 / { held = NR }
     held && /compose .* stop --timeout 45 media-plane$/ { media = NR }
     media && /voice-boot-containment association-read .*--slot media-plane/ { retired = NR }
     retired && /compose .* stop$/ { stopped = NR }
@@ -2164,7 +2164,7 @@ fi
 write_selfhost_contract false
 reset_selfhost_behavior false 1 '' ''
 {
-  nats_writer_fixture shell | sed 's/fixture-NATS_MEDIA_PLANE_TLS_REVISION/stale/'
+  nats_writer_fixture shell | sed 's/fixture-NATS_MEDIA_PLANE_TLS_REVISION/stale/'  # pragma: allowlist secret
   printf 'ACTIVITY_HISTORY_CLUSTER_ENABLED=false\n'
   printf 'CONTROL_PLANE_REPLICA_COUNT=1\n'
   printf 'ACTIVITY_HISTORY_OPERATOR_NAME=\n'

@@ -1409,16 +1409,20 @@ if not math.isfinite(remaining) or remaining <= 0 or len(sys.argv) < 3:
 os.execv("/usr/bin/timeout", ["/usr/bin/timeout", "--signal=TERM", "--kill-after=5s",
         "--", str(remaining) + "s", *sys.argv[2:]])
 """
-# The selected eight services include two 45-second shutdown grace periods;
-# allow those and six default ten-second periods, plus bounded command overhead.
-_STOP_TIMEOUT = 180
+# The selected eight services include two 45-second shutdown grace periods and
+# six default ten-second periods. Docker also returns from stop only after it
+# removes media's 2,000 published UDP ports, which took 115 seconds on a 4-CPU
+# host after the container had exited (Docker 29.10.1). That sums to 265.
+_STOP_TIMEOUT = 360
+# Docker answers no container query while it adds or removes media's UDP ports.
+_MEDIA_DIAG_TIMEOUT = 150
 # Leave a minute inside the legacy workflow step for reap/evidence, and
 # separate prerequisite/upload reserves inside its 50-minute job budget.
 _RUN_TIMEOUT = 2580
 # The isolated attested guest may run under software emulation.
 _ATTESTED_RUN_TIMEOUT = 150 * 60
 # Retain time inside that deadline for two bounded media observations.
-_ATTESTED_STARTUP_OBSERVATION_RESERVE = 20
+_ATTESTED_STARTUP_OBSERVATION_RESERVE = 2 * _MEDIA_DIAG_TIMEOUT + 20
 # Startups use the remaining shared run budget and retain startup diagnostics.
 _START_TIMEOUT = _RUN_TIMEOUT
 _LIVE_READY_TIMEOUT = 180
@@ -2070,7 +2074,8 @@ class AcceptanceRunner:
             try:
                 startup_budget = self._run_budget()
                 if attested_observe:
-                    startup_budget = self._bounded_timeout(startup_budget) - _ATTESTED_STARTUP_OBSERVATION_RESERVE
+                    startup_budget = self._bounded_timeout(startup_budget)
+                    startup_budget -= min(_ATTESTED_STARTUP_OBSERVATION_RESERVE, startup_budget / 2)
                     if startup_budget <= 0:
                         raise AcceptanceError("COMMAND_FAILED", 124)
                 result = self._execute(command, timeout=startup_budget)
@@ -2193,7 +2198,7 @@ class AcceptanceRunner:
         try:
             inspected = self._execute(
                 ["docker", "inspect", "--type", "container", "--format", template,
-                 "concordvoice-media-plane"], timeout=8)
+                 "concordvoice-media-plane"], timeout=_MEDIA_DIAG_TIMEOUT)
             size = len((inspected.stdout + inspected.stderr).encode("utf-8"))
             if size > 65536:
                 return "startup_mp_diag_limit"
@@ -2250,7 +2255,7 @@ class AcceptanceRunner:
             # Keep validated state even if optional log collection fails.
             fallback = context
             logs = self._execute(
-                ["docker", "logs", "--tail=20", "concordvoice-media-plane"], timeout=8)
+                ["docker", "logs", "--tail=20", "concordvoice-media-plane"], timeout=_MEDIA_DIAG_TIMEOUT)
             private = logs.stdout + "\n" + logs.stderr
             if size + len(private.encode("utf-8")) > 65536:
                 return fallback
@@ -2915,7 +2920,7 @@ class UpgradeRunner(AcceptanceRunner):
         self._step("db_role_secrets")
         wrapper = ["bash", str(self.workspace / "infrastructure/deploy/concord-selfhost"), "up"]
         if not previous_prepared:
-            # The moved `.env` still holds the owner password: `up` must refuse
+            # The moved `.env` has not been migrated yet, so `up` must refuse
             # until root has run the back-fill.
             refused = self._execute(wrapper, timeout=_HOST_TIMEOUT)
             if (refused.returncode <= 0 or refused.returncode == 124
