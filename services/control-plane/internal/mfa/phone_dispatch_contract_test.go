@@ -81,6 +81,35 @@ func TestPhoneDispatchContractRejectsLocalInputBeforeProviderEffect(t *testing.T
 	assert.Zero(t, checks)
 }
 
+func TestPhoneDispatchContractUSNumbersOnlyRefusesBeforeProviderEffect(t *testing.T) {
+	provider := &dispatchContractProvider{start: phoneverify.Verification{
+		SID: "VE0123456789abcdef0123456789abcdef", Status: phoneverify.StatusPending, Channel: phoneverify.ChannelText}}
+	ts, _, request, ctx := newDispatchContractFixture(t, provider)
+	// A settings change needs phone MFA off first, as the runbook says.
+	_, err := mfa.InitializePhoneGeneration(ctx, ts.DB, config.PhoneMFAConfig{})
+	require.NoError(t, err)
+	ts.Config.PhoneMFA.USNumbersOnly = true
+	engine := phoneReplica(t, ts, provider)
+	for _, route := range []config.PhoneMFARoute{config.PhoneMFARouteText, config.PhoneMFARouteWhatsApp} {
+		for _, number := range []string{"+442079460000", "+14165550151"} {
+			foreign := request
+			foreign.Phone, foreign.Route = number, route
+			_, err := engine.StartEnrollment(ctx, foreign)
+			var rejection *phoneverify.Rejection
+			require.ErrorAs(t, err, &rejection)
+			assert.Equal(t, phoneverify.ReasonNumberUnsupported, rejection.Reason)
+		}
+	}
+	starts, _ := provider.counts()
+	assert.Zero(t, starts)
+	var stored int
+	require.NoError(t, ts.DB.QueryRow(`SELECT count(*) FROM phone_mfa_operations`).Scan(&stored))
+	assert.Zero(t, stored, "a refused number must not be stored")
+
+	_, err = engine.StartEnrollment(ctx, request)
+	require.NoError(t, err, "a US number still works")
+}
+
 func TestPhoneDispatchContractProviderFailureQuarantinesDestination(t *testing.T) {
 	provider := &dispatchContractProvider{startErr: phoneverify.ErrRateLimited}
 	ts, engine, request, ctx := newDispatchContractFixture(t, provider)

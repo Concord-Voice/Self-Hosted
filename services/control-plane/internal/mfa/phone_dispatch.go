@@ -44,6 +44,11 @@ func (p *PhoneOperations) StartEnrollment(ctx context.Context, r PhoneStartReque
 	if err != nil {
 		return PhoneOperation{}, ErrPhoneMFAInvalid
 	}
+	// Verify's own country block does not cover WhatsApp, so check here, before
+	// anything is stored or sent.
+	if p.phone.USNumbersOnly && !phoneverify.IsUSNumber(number) {
+		return PhoneOperation{}, &phoneverify.Rejection{Reason: phoneverify.ReasonNumberUnsupported}
+	}
 	return p.send(ctx, phoneSendRequest{userID: r.UserID, sessionID: r.SessionID, epoch: r.CredentialEpoch,
 		candidate: number, consent: r.ConsentVersion, purpose: PhonePurposeEnrollment, route: r.Route})
 }

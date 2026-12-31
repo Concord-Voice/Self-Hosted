@@ -21,6 +21,7 @@ control-plane configuration.
 | TWILIO_VERIFY_SERVICE_SID | The dedicated Verify Service SID. |
 | PHONE_MFA_DESTINATION_HMAC_KEY | Independently generated secret of at least 32 bytes for destination lookup. Keep it distinct from every active and retired MFA encryption key. |
 | PHONE_MFA_ROUTES | Comma-separated text, whatsapp, or both. |
+| PHONE_MFA_US_NUMBERS_ONLY | Set to true to accept only United States numbers, territories included, at enrollment on every route. Defaults to false. Twilio Verify Geo Permissions cover SMS and voice, not WhatsApp. Phones enrolled before you set it keep working. |
 | PHONE_MFA_CONSENT_VERSION | Your published consent-disclosure revision. |
 | PHONE_MFA_TERMS_URL | Absolute public HTTPS Terms URL. |
 | PHONE_MFA_PRIVACY_URL | Absolute public HTTPS Privacy URL. |

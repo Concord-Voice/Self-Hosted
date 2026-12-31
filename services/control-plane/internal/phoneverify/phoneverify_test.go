@@ -397,3 +397,20 @@ func TestOnlyStartReturnsRejection(t *testing.T) {
 		assert.NotErrorAs(t, err, &rejection)
 	}
 }
+
+func TestIsUSNumber(t *testing.T) {
+	for number, want := range map[string]bool{
+		"+12025550151":   true,
+		"+17875550151":   true,  // Puerto Rico
+		"+16715550151":   true,  // Guam
+		"+12045550151":   false, // first listed code
+		"+14165550151":   false, // Canada
+		"+18765550151":   false, // last listed code
+		"+442079460000":  false,
+		"+4915112345678": false,
+		"+1202555015":    false,
+		"":               false,
+	} {
+		assert.Equal(t, want, IsUSNumber(number), number)
+	}
+}

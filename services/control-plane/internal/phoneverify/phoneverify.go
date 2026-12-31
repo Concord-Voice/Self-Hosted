@@ -250,6 +250,21 @@ func NormalizeE164(raw string) (string, error) {
 	return "+" + string(digits), nil
 }
 
+// nonUSAreaCodes lists the +1 area codes that belong to Canada, Bermuda and the
+// Caribbean. United States territories are absent, so they count as US numbers.
+// A code missing here is treated as a US number, so a new US area code works
+// without a release. Source: libphonenumber metadata 9.0.46 and the Canadian
+// non-geographic 6XX codes.
+const nonUSAreaCodes = " 204 226 236 249 250 257 263 273 289 306 343 354 365 367 368 382 403 416 418 428 431 437 438" +
+	" 450 468 474 506 514 519 548 579 581 584 587 600 604 613 622 633 639 644 647 655 672 677 683 688 705 709 742 753" +
+	" 778 780 782 807 819 825 867 873 879 902 905 942" + // Canada
+	" 242 246 264 268 284 345 441 473 649 658 664 721 758 767 784 809 829 849 868 869 876 " // Bermuda and the Caribbean
+
+// IsUSNumber reports whether a NormalizeE164 result is a United States number.
+func IsUSNumber(e164 string) bool {
+	return len(e164) == 12 && strings.HasPrefix(e164, "+1") && !strings.Contains(nonUSAreaCodes, " "+e164[2:5]+" ")
+}
+
 // MaskE164 returns a non-routable display value for an already validated number.
 // The mask has a fixed width, so it shows the last four digits and never the
 // number's length: a challenge offer returns it before any code is sent.
