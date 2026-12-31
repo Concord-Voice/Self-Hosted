@@ -906,12 +906,7 @@ func (h *Handler) UpdateServer(c *gin.Context) {
 		return
 	}
 
-	// Clean up orphaned media objects from storage after successful DB update
-	for _, key := range res.mediaKeysToDelete {
-		if err := media.CleanupObject(c.Request.Context(), h.db, h.store, key); err != nil {
-			h.log.Warn("Server media cleanup incomplete")
-		}
-	}
+	h.cleanupServerImages(c.Request.Context(), res.mediaKeysToDelete...)
 
 	server := res.server
 	h.log.Info("Server updated", "server_id", serverID, "user_id", userID)
@@ -1230,6 +1225,9 @@ func (h *Handler) DeleteServer(c *gin.Context) {
 				"server_id": serverID,
 			},
 		})
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		h.cleanupServerImages(cleanupCtx, "server-icons/"+serverUUID.String(), "server-banners/"+serverUUID.String())
+		cleanupCancel()
 	}
 	if err != nil {
 		if outcome.committed {
@@ -1244,6 +1242,16 @@ func (h *Handler) DeleteServer(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, gin.H{"message": "Server deleted successfully"})
+}
+
+// cleanupServerImages deletes server images after the change that retired them
+// has committed. The daily orphan sweep retries what fails here.
+func (h *Handler) cleanupServerImages(ctx context.Context, keys ...string) {
+	for _, key := range keys {
+		if err := media.CleanupObject(ctx, h.db, h.store, key); err != nil {
+			h.log.Warn("Server media cleanup incomplete")
+		}
+	}
 }
 
 // respondServerDeleteError answers a refused or failed deletion: the route's

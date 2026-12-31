@@ -96,9 +96,14 @@ func (r *AdminRepo) CreatePendingTx(ctx context.Context, tx *sql.Tx, username, p
 	if err := refuseConfusable(ctx, tx, username); err != nil {
 		return AdminUser{}, err
 	}
+	// The sign-in notice falls back to created_at once the audit row expired. Taken
+	// under the notice lock, it is never before a notice that missed this admin.
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared($1)`, signInNoticeLockKey); err != nil {
+		return AdminUser{}, fmt.Errorf("take sign-in notice lock: %w", err)
+	}
 	const q = `
-		INSERT INTO admin_users (username, password_hash, status)
-		VALUES ($1, $2, $3)
+		INSERT INTO admin_users (username, password_hash, status, created_at)
+		VALUES ($1, $2, $3, clock_timestamp())
 		RETURNING id, username, password_hash, status, credential_generation, session_generation,
 		          created_at, updated_at, disabled_at
 	`

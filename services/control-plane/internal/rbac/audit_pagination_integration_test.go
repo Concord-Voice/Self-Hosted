@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -18,7 +19,7 @@ func TestGetAuditLogNegotiatedPageTraversalPreservesLegacyOffset(t *testing.T) {
 	for i := 0; i < 3; i++ {
 		createRoleViaAPI(t, ts, serverID, owner.AccessToken, fmt.Sprintf("audit-page-%d", i), 0)
 	}
-	_, err := ts.DB.Exec(`UPDATE audit_log SET created_at = $2 WHERE server_id = $1`, serverID, time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC))
+	_, err := testdb.AdminDB(t).Exec(`UPDATE audit_log SET created_at = $2 WHERE server_id = $1`, serverID, time.Now().UTC().Add(-time.Hour).Truncate(time.Second))
 	require.NoError(t, err)
 
 	legacy := ts.DoRequest("GET", auditLogPath(serverID)+"?limit=2&offset=0", nil, testhelpers.AuthHeaders(owner.AccessToken))
@@ -60,6 +61,24 @@ func TestGetAuditLogNegotiatedPageTraversalPreservesLegacyOffset(t *testing.T) {
 
 	bad := ts.DoRequest("GET", auditLogPath(serverID)+"?page=v1&cursor=forged", nil, testhelpers.AuthHeaders(owner.AccessToken))
 	assert.Equal(t, http.StatusBadRequest, bad.Code)
+}
+
+// Both readers stop at 45 days from the event, before the hourly pass deletes
+// the row.
+func TestGetAuditLogStopsAt45Days(t *testing.T) {
+	ts, owner, _, serverID := setupOwnerAndMember(t)
+	db := testdb.AdminDB(t)
+	_, err := db.Exec(`DELETE FROM audit_log WHERE server_id = $1`, serverID)
+	require.NoError(t, err)
+	_, err = db.Exec(`INSERT INTO audit_log (server_id, action, target_type, created_at)
+		VALUES ($1, 'kept', 'role', NOW() - INTERVAL '44 days 23 hours'), ($1, 'expired', 'role', NOW() - INTERVAL '45 days')`, serverID)
+	require.NoError(t, err)
+	for _, query := range []string{"", "?page=v1"} {
+		w := ts.DoRequest("GET", auditLogPath(serverID)+query, nil, testhelpers.AuthHeaders(owner.AccessToken))
+		require.Equal(t, http.StatusOK, w.Code)
+		assert.Contains(t, w.Body.String(), `"kept"`, query)
+		assert.NotContains(t, w.Body.String(), `"expired"`, query)
+	}
 }
 
 func auditUniqueStrings(values []string) map[string]struct{} {

@@ -26,7 +26,6 @@ import json
 import os
 import re
 import secrets
-import shutil
 import stat
 import subprocess
 import sys
@@ -250,14 +249,14 @@ def inspect(entry, now, limits):
                 identity = hashlib.sha256(base64.b64decode(head["wrapped_key"])).hexdigest(), hashlib.sha256(raw + tag).hexdigest()
                 key_id = head["key_id"]
             except Refused:
-                pass
+                pass  # a damaged header: the name and the file times still limit it
     named = SEALED_NAME.fullmatch(entry.name) or PLAIN_NAME.fullmatch(entry.name)
     if named:
         kind = kind or ("sealed" if entry.name.endswith(".sealed") else "plain")
         try:
             captures.append(parse_time(named[1], "%Y%m%dT%H%M%SZ"))
         except ValueError:
-            pass
+            pass  # not a real date: the other times still limit it
 
     def until(captured):
         return min([captured + MAX_AGE, binding_cutoff(limits, captured), *cutoffs])
@@ -476,7 +475,9 @@ def read_secret(prompt):
 
 def unwrap_command(wrapped, key_id):
     return (f"  echo '{wrapped}' | openssl base64 -d -A | openssl pkeyutl -decrypt -inkey {key_file(key_id)} \\\n"
-            "    -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 -pkeyopt rsa_mgf1_md:sha256")
+            "    -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 -pkeyopt rsa_mgf1_md:sha256\n\n"
+            "This needs OpenSSL 3. The openssl that comes with macOS cannot open the key file. There, first run:\n"
+            '  brew install openssl@3 && export PATH="$(brew --prefix openssl@3)/bin:$PATH"')
 
 
 def say(text):
@@ -708,7 +709,7 @@ def thin(directory, limits, current, newest, now):
             os.unlink(path)
             removed += 1
         except FileNotFoundError:
-            pass
+            pass  # the timer removed it first
         except OSError:
             say("selfhost-backup: an older backup could not be deleted. It stays until its limit")
     if removed:
@@ -731,7 +732,7 @@ def seal_plain(directory, pub, limits, now):
             continue  # a copy that backup-open wrote: health asks the operator to delete it
         captured = parse_time(named[1], "%Y%m%dT%H%M%SZ")
         try:
-            with open(os.open(entry.path, os.O_RDONLY | os.O_NOFOLLOW), "rb") as source:
+            with os.fdopen(os.open(entry.path, os.O_RDONLY | os.O_NOFOLLOW), "rb") as source:
                 def fill(f, source=source, captured=captured):
                     archive_key = seal(source, f.fileno(), pub, captured, limit(limits, captured))
                     source.seek(0)
@@ -904,8 +905,9 @@ def key_init(keys, export_dir):
     public = with_passphrase(["openssl", "pkey", "-pubout", "-passin"], input=sealed.stdout)
     if public.returncode:
         raise Refused("the exported key does not open with the passphrase")
-    os.makedirs(keys, mode=0o755, exist_ok=True)
-    os.chmod(keys, 0o755)  # the owner must read the public half, whatever root's umask is
+    mask = os.umask(0o022)  # the owner must read the public half, whatever root's umask is
+    os.makedirs(keys, exist_ok=True)
+    os.umask(mask)
     fd, temporary = tempfile.mkstemp(dir=keys)
     with os.fdopen(fd, "wb") as f:
         f.write(public.stdout)

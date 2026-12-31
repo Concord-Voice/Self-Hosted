@@ -54,7 +54,7 @@ func (a *AuditWriter) pageItems(ctx context.Context, server string, p collection
          THEN jsonb_set(metadata,'{reason}',to_jsonb(left(metadata->>'reason',512))) ELSE metadata END AS preview,
     coalesce(jsonb_typeof(metadata->'reason')='string' AND char_length(metadata->>'reason')>512,false) AS truncated
   FROM audit_log
-  WHERE server_id=$1 AND (
+  WHERE server_id=$1 AND (created_at > NOW() - INTERVAL '45 days') IS NOT FALSE AND (
     $2::uuid IS NULL OR
     ($3::timestamptz IS NULL AND (created_at IS NOT NULL OR id<$2)) OR
     (created_at,id)<($3,$2))

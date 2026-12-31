@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
 	"github.com/stretchr/testify/require"
 )
 
@@ -78,9 +79,10 @@ func TestCreateServerDailyQuota(t *testing.T) {
 	require.Equal(t, http.StatusTooManyRequests, create(creator, "Back At Quota").Code,
 		"the create that just succeeded is counted")
 
-	exec(`UPDATE audit_log SET created_at = NOW() - INTERVAL '25 hours'
+	_, err = testdb.AdminDB(t).Exec(`UPDATE audit_log SET created_at = NOW() - INTERVAL '25 hours'
 		WHERE actor_id = $1 AND action = 'server_created'
 		  AND server_id = (SELECT id FROM servers WHERE name = 'Quota Server 2')`, creator.ID)
+	require.NoError(t, err)
 	require.Equal(t, http.StatusCreated, create(creator, "After Aging").Code,
 		"a create older than 24h drops out of the count")
 }

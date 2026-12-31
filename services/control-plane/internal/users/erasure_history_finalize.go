@@ -56,12 +56,14 @@ func removeHistoryAccount(ctx context.Context, tx *sql.Tx, id uuid.UUID) error {
 	}
 	// Every surviving shared object must already have independent attribution.
 	// Only a profile object covered by the account profile reclaimer may remain,
-	// or an attachment row whose object the storage sweep confirmed deleted.
+	// a retired generation whose exclusion the reclaimer released after it
+	// deleted the object, or an attachment row whose object the storage sweep
+	// confirmed deleted.
 	var residual bool
 	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT FROM media_files f WHERE f.uploader_id=$1 AND (
  f.deleted_at IS NULL OR
  (f.media_tier<>1 AND f.blob_reaped_at IS NULL) OR
- (f.media_tier=1 AND NOT EXISTS(SELECT FROM tier1_erasure_delete_obligations ob WHERE ob.storage_key=f.storage_key))
+ (f.media_tier=1 AND f.profile_slot IS NULL AND NOT EXISTS(SELECT FROM tier1_erasure_delete_obligations ob WHERE ob.storage_key=f.storage_key))
  OR EXISTS(SELECT FROM message_attachments a WHERE a.file_id=f.id)
  OR EXISTS(SELECT FROM dm_message_attachments a WHERE a.file_id=f.id)))`, id).Scan(&residual); err != nil {
 		return eh.ErrUnavailable

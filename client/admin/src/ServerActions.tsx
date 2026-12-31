@@ -445,6 +445,11 @@ export function ServerActions({
                 value={unwrapCommand(wrapped, chosen.key_id)}
               />
             </label>
+            <p>
+              The command needs OpenSSL 3. The openssl that comes with macOS
+              cannot open the key file: install openssl@3 with Homebrew and use
+              that one.
+            </p>
             <label>
               <span>Archive key</span>
               <input

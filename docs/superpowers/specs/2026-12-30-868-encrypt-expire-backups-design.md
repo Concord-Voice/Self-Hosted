@@ -125,7 +125,7 @@ Each pass writes one record of counts and times to the journal and to `status.js
 1. Run `init`, move the key file and run `confirm`, once, after the update. Until then backups and later updates are refused.
 2. Keep the private key and its passphrase away from the server. Nobody can open an archive without them.
 3. Run backups as the owner of `infrastructure/deploy`.
-4. Have the key machine at hand for every restore. It needs OpenSSL 3.
+4. Have the key machine at hand for every restore. It needs OpenSSL 3; the `openssl` that comes with macOS cannot open the key file.
 5. Expect at most seven recent archives in each directory, and none older than 30 days.
 
 ## Limits
@@ -141,7 +141,7 @@ Each pass writes one record of counts and times to the journal and to `status.js
 - A server that never runs `confirm` keeps its old archives. `health` warns every time.
 - [#862](https://github.com/Concord-Voice/Self-Hosted/issues/862) still owns erasure replay after a restore.
 
-**Checked on OpenSSL 3.0.13.** A 4.5 GiB stream went through `openssl enc` and back unchanged, and each process stayed under 7 MB of memory. The RSA-4096 OAEP wrap and unwrap commands also round-trip. Other operator systems still need a check of the unwrap command.
+**Checked on OpenSSL 3.0.13.** A 4.5 GiB stream went through `openssl enc` and back unchanged, and each process stayed under 7 MB of memory. The RSA-4096 OAEP wrap and unwrap commands also round-trip. On macOS, LibreSSL 3.3.6 cannot open the key file, because its passphrase protection uses scrypt. scrypt stays, because the file leaves the server; the printed line and the runbook name the OpenSSL 3 requirement.
 
 ## Delivery
 

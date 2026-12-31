@@ -932,7 +932,7 @@ printf 'POSTGRES_PASSWORD=x\nJWT_SECRET=%s\n' "$MARK" >"$ROOT/.env"  # pragma: a
 out="$(run_fn verb_restore "$WORK/killed/$name" --confirm 2>&1)"; rc=$?
 [[ $rc -eq 0 ]] && ! compgen -G "$ROOT/.env.restore.*" >/dev/null \
   && pass "the next restore removes the .env copy of a killed one" || fail "restore after a kill rc=$rc out=$out"
-[[ "$out" == *'openssl pkeyutl -decrypt'* && "$out" != *"$(archive_key "$WORK/killed/$name")"* ]] \
+[[ "$out" == *'openssl pkeyutl -decrypt'* && "$out" == *'brew --prefix openssl@3'* && "$out" != *"$(archive_key "$WORK/killed/$name")"* ]] \
   && pass "restore prints the command for the key machine, never the archive key" || fail "restore prompt: $out"
 
 # ── the key is created, moved, proven, and then used ──────────────────

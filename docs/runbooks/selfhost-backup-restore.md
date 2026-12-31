@@ -26,7 +26,7 @@ Backups are encrypted to an RSA-4096 key. The server keeps only the public half.
 
 2. Move the file that `init` names, `DIR/concord-backup-<key>.pem`, to another machine and delete it from the server. Every key has its own file name, and the restore command names the one that it needs. The file belongs to root: to copy it with your own account, first run `sudo chown "$USER"` on it. Keep a second copy of the file and its passphrase somewhere safe. **Without them, nobody can open a backup.**
 3. **`confirm` deletes old backups at once.** It keeps the newest seven in `./backups` and removes any that are 30 days old. First copy an older archive that you still need to another machine, and delete that copy by its own 30-day limit.
-4. Confirm the key. The server must be running and must use systemd. The command prints a line to run on the machine that holds the private key, which needs OpenSSL 3. Type the code that it returns: 32 characters, `0-9` and `a-f`. The other machine's prompt can follow the code on the same line; do not copy it.
+4. Confirm the key. The server must be running and must use systemd. The command prints a line to run on the machine that holds the private key, which needs OpenSSL 3. The `openssl` that comes with macOS cannot open the key file: there, first run `brew install openssl@3 && export PATH="$(brew --prefix openssl@3)/bin:$PATH"` in the same terminal. Type the code that it returns: 32 characters, `0-9` and `a-f`. The other machine's prompt can follow the code on the same line; do not copy it.
 
    ```bash
    sudo ./infrastructure/deploy/concord-selfhost backup-key confirm
@@ -226,7 +226,8 @@ Restore returns the database objects in the dump to their backed-up contents. Ob
 - MFA resets and used backup codes;
 - removed trusted recovery devices and replaced recovery keys;
 - revoked server invites and redeemed redemption codes;
-- reversed or completed ownership transfers, whose emailed reversal tokens work again.
+- reversed or completed ownership transfers, whose emailed reversal tokens work again;
+- audit holds: a newer hold is lost, and a hold that you released since then returns.
 
 After a successful restore, re-apply each such change that you know of, starting with any made in response to a compromise.
 

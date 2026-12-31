@@ -61,7 +61,8 @@ RETURNING intents.storage_key`
 
 // acknowledgeTier1ErasureQuery removes only a proven published immutable
 // generation. A missing metadata row is intentional evidence of an ambiguous
-// PutObject and retains its permanent tombstone for late-write reclamation.
+// PutObject and retains its tombstone for late-write reclamation until
+// SweepRetiredImages releases it.
 const acknowledgeTier1ErasureQuery = `WITH removed AS (
 	DELETE FROM tier1_erasure_delete_obligations AS obligations
 	WHERE obligations.storage_key = $1
@@ -172,7 +173,7 @@ func (r *Tier1ErasureReclaimer) Wake() {
 	}
 }
 
-// reclaimDue claims and processes all permanent obligations due at the start of
+// reclaimDue claims and processes all obligations due at the start of
 // the pass. Its draining behaviour is package-test-callable and intentionally
 // remains separate from Start's fair two-rail scheduling.
 func (r *Tier1ErasureReclaimer) reclaimDue(
@@ -239,8 +240,8 @@ func (s *Tier1ErasureReclaimStats) add(other Tier1ErasureReclaimStats) {
 }
 
 // reclaimFairDue first terminalizes expired upload intents, then reclaims
-// permanent tombstones. Intents never invoke storage directly: their exact,
-// immutable keys become the existing permanent deletion rail before deletion.
+// tombstones. Intents never invoke storage directly: their exact,
+// immutable keys become the existing deletion rail before deletion.
 func (r *Tier1ErasureReclaimer) reclaimFairDue(ctx context.Context) {
 	if r == nil || r.db == nil {
 		r.logReclaimFailure(nil, "database")
@@ -422,7 +423,7 @@ func (r *Tier1ErasureReclaimer) logStats(stats Tier1ErasureReclaimStats) {
 	r.log.Info("tier1 erasure reclaim pass", fields...)
 }
 
-// deleteAndReschedule records a successful delete without removing the permanent tombstone.
+// deleteAndReschedule records a successful delete without removing the tombstone.
 func (r *Tier1ErasureReclaimer) deleteAndReschedule(ctx context.Context, key string) bool {
 	if r.legacy == nil {
 		return false

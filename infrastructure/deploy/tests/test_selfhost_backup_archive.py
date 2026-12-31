@@ -11,17 +11,18 @@ import subprocess
 import tempfile
 import time
 import unittest
+import unittest.mock
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
-from unittest import mock
 
 SPEC = importlib.util.spec_from_file_location("archive", Path(__file__).parents[1] / "selfhost-backup-archive.py")
 archive = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(archive)
 
+mock = unittest.mock
 DAY = archive.DAY
 T0 = archive.parse_time("2026-01-01T00:00:00Z")
-SECRET = b"synthetic-secret-marker " * 5000
+CONTENT = b"synthetic-content-marker " * 5000
 
 
 def rsa(directory, name, bits=4096):
@@ -53,7 +54,7 @@ class ArchiveTest(unittest.TestCase):
     def locations(self, value):
         (self.state / "locations.json").write_text(json.dumps(value))
 
-    def seal(self, captured=T0, expires=None, name=None, body=SECRET):
+    def seal(self, captured=T0, expires=None, name=None, body=CONTENT):
         name = name or f"concord-backup-{archive.datetime.fromtimestamp(captured, archive.timezone.utc):%Y%m%dT%H%M%SZ}.tar.gz.sealed"
         source = self.root / "source"
         source.write_bytes(body)
@@ -74,7 +75,7 @@ class ArchiveTest(unittest.TestCase):
     # ── format ──────────────────────────────────────────────────────────
 
     def test_round_trip_and_no_plaintext(self):
-        for body in (b"", b"x", SECRET, os.urandom(archive.CHUNK * 2 + 7)):
+        for body in (b"", b"x", CONTENT, os.urandom(archive.CHUNK * 2 + 7)):
             with self.subTest(size=len(body)):
                 path = self.seal(body=body)
                 self.assertEqual(self.unseal(path), body)
@@ -85,9 +86,11 @@ class ArchiveTest(unittest.TestCase):
     def test_the_documented_command_unwraps_the_key_away_from_the_server(self):
         with open(self.seal(), "rb") as f:
             wrapped = archive.read_header(f)[0]["wrapped_key"]
-        command = (f"echo '{wrapped}' | openssl base64 -d -A | openssl pkeyutl -decrypt -inkey {self.private} "
-                   "-pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 -pkeyopt rsa_mgf1_md:sha256")
-        self.assertEqual(subprocess.run(command, shell=True, check=True, capture_output=True).stdout, self.key)
+        plain = subprocess.run(["openssl", "base64", "-d", "-A"], input=wrapped.encode(), check=True, capture_output=True)
+        opened = subprocess.run(["openssl", "pkeyutl", "-decrypt", "-inkey", self.private, "-pkeyopt", "rsa_padding_mode:oaep",
+                                 "-pkeyopt", "rsa_oaep_md:sha256", "-pkeyopt", "rsa_mgf1_md:sha256"],
+                                input=plain.stdout, check=True, capture_output=True)
+        self.assertEqual(opened.stdout, self.key)
 
     def test_a_changed_archive_opens_nothing(self):
         path = self.seal(body=os.urandom(3 * archive.CHUNK))
@@ -138,8 +141,9 @@ class ArchiveTest(unittest.TestCase):
 
     def test_weak_or_wrong_keys_and_long_limits_are_refused(self):
         _, small = rsa(self.root, "small", 3072)
-        subprocess.run(f"openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-384 | openssl pkey -pubout -out {self.root}/ec.pub",
-                       shell=True, check=True, capture_output=True)
+        curve = subprocess.run(["openssl", "genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-384"],
+                               check=True, capture_output=True)
+        subprocess.run(["openssl", "pkey", "-pubout", "-out", f"{self.root}/ec.pub"], input=curve.stdout, check=True)
         for public in (small, f"{self.root}/ec.pub", self.private, "/dev/null"):
             with self.subTest(public), self.assertRaises(archive.Refused):
                 archive.public_key_id(public)
@@ -249,8 +253,8 @@ class ArchiveTest(unittest.TestCase):
 
     def test_stale_staging_goes_unless_a_backup_runs(self):
         (self.backups / ".staging.abc123").mkdir()
-        (self.backups / ".staging.abc123" / "env").write_bytes(SECRET)
-        (self.backups / ".concord-backup-20260101T000000Z.tar.gz.partial").write_bytes(SECRET)
+        (self.backups / ".staging.abc123" / "env").write_bytes(CONTENT)
+        (self.backups / ".concord-backup-20260101T000000Z.tar.gz.partial").write_bytes(CONTENT)
         fd = os.open(self.backups, os.O_RDONLY)
         fcntl.flock(fd, fcntl.LOCK_EX)
         self.assertEqual(self.expire(T0)["stale_staging"], 0)
@@ -386,7 +390,7 @@ class ArchiveTest(unittest.TestCase):
         stage, key = self.root / "stage", archive.secrets.token_hex(32)
         shutil.rmtree(stage, ignore_errors=True)
         stage.mkdir()
-        for name, data in (("postgres.dump", SECRET), ("env", b"JWT_SECRET=x\n")):
+        for name, data in (("postgres.dump", CONTENT), ("env", b"JWT_SECRET=x\n")):
             subprocess.run(["openssl", "enc", "-aes-256-ctr", "-pbkdf2", "-md", "sha384", "-pass", f"pass:{key}", "-out", stage / name],
                            input=data, check=True)
         with mock.patch.object(archive, "stage_key", lambda: bytes.fromhex(key)):
@@ -513,7 +517,7 @@ class ArchiveTest(unittest.TestCase):
         path = self.backups / name
         code, digest, err, out = self.restore(path)
         self.assertEqual((code, len(digest)), (0, 64), err)
-        self.assertNotIn(SECRET[:20], (out / "postgres.dump").read_bytes())
+        self.assertNotIn(CONTENT[:20], (out / "postgres.dump").read_bytes())
         self.assertEqual((out / "env").stat().st_mode & 0o777, 0o600)
         self.assertNotIn(self.unwrap(path), err)
         self.assertEqual(self.restore(path, release="r2")[0], 1)
