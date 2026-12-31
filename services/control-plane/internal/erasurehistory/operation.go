@@ -91,9 +91,7 @@ func (s *Service) Prepare(ctx context.Context, a lf.AccessIdentity, p PrepareReq
 	if err != nil {
 		return Review{}, err
 	}
-	if len(m.Snapshot.Blockers) > 0 || rev != p.Revision || !slices.EqualFunc(m.Decisions, p.ContextDecisions, func(required, chosen Decision) bool {
-		return required.ContextID == chosen.ContextID && required.Revision == chosen.Revision && chosen.ApproveRetirement
-	}) {
+	if len(m.Snapshot.Blockers) > 0 || rev != p.Revision || !slices.EqualFunc(m.Decisions, p.ContextDecisions, approves) {
 		return Review{}, ErrConflict
 	}
 	m.Decisions = slices.Clone(p.ContextDecisions)
@@ -105,7 +103,7 @@ func (s *Service) Prepare(ctx context.Context, a lf.AccessIdentity, p PrepareReq
 	}
 	existing, err := s.active(ctx, tx, x, true)
 	if err == nil {
-		if existing.State == InProgress || existing.OperationNonce != p.OperationNonce || existing.Action != p.Action || existing.revision != rev || existing.manifest.PreviewID != p.PreviewID || !slices.Equal(existing.ContextDecisions, p.ContextDecisions) {
+		if !existing.repeats(p, rev) {
 			return Review{}, ErrConflict
 		}
 		return existing.Review, nil
@@ -113,7 +111,21 @@ func (s *Service) Prepare(ctx context.Context, a lf.AccessIdentity, p PrepareReq
 	if !errors.Is(err, sql.ErrNoRows) {
 		return Review{}, err
 	}
-	if _, err = tx.ExecContext(ctx, `INSERT INTO erasure_history_revisions(domain_id) SELECT unnest($1::uuid[]) ORDER BY 1 ON CONFLICT DO NOTHING`, pq.Array(domains(x.user, m.Snapshot))); err != nil {
+	return s.stage(ctx, tx, x, p, m, rev)
+}
+
+func approves(required, chosen Decision) bool {
+	return required.ContextID == chosen.ContextID && required.Revision == chosen.Revision && chosen.ApproveRetirement
+}
+
+// repeats reports whether p asks again for this same waiting operation.
+func (o operation) repeats(p PrepareRequest, rev string) bool {
+	return o.State != InProgress && o.OperationNonce == p.OperationNonce && o.Action == p.Action && o.revision == rev && o.manifest.PreviewID == p.PreviewID && slices.Equal(o.ContextDecisions, p.ContextDecisions)
+}
+
+// stage stores and commits a new operation with its manifest, contexts and audience.
+func (s *Service) stage(ctx context.Context, tx *sql.Tx, x identity, p PrepareRequest, m manifest, rev string) (Review, error) {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO erasure_history_revisions(domain_id) SELECT unnest($1::uuid[]) ORDER BY 1 ON CONFLICT DO NOTHING`, pq.Array(domains(x.user, m.Snapshot))); err != nil {
 		return Review{}, dbError(err)
 	}
 	id := uuid.New()
