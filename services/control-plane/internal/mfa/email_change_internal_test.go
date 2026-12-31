@@ -3,6 +3,7 @@ package mfa
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -168,4 +169,18 @@ func TestEmailChangeRefusesAnUnknownUser(t *testing.T) {
 		require.Equal(t, http.StatusUnauthorized, status, id)
 		require.NoError(t, tx.Rollback())
 	}
+}
+
+// A database fault must not read as an ended session: the apps sign out on a 401.
+func TestVerifyBackupEmailStorageFailureIsNot401(t *testing.T) {
+	rig := newEmailChangeRig(t)
+	backupID := uuid.NewString()
+	require.NoError(t, rig.h.redis.Set(t.Context(), fmt.Sprintf(redisKeyBackupEmailVerifyCode, backupID),
+		rig.userID+":"+rig.newEmail+":"+hashCodeSHA256("123456"), time.Minute).Err())
+	rig.hook.Arm([]string{"FROM users WHERE id = $1 FOR SHARE"}, nil, stmthook.ErrInjected)
+	w := doInternalReq(newBackupEmailInternalRouter(rig.h, rig.userID, ""), http.MethodPost,
+		"/backup-emails/"+backupID+"/verify", `{"code":"123456"}`)
+	seen, _ := rig.hook.Report()
+	require.Equal(t, 1, seen, "the statement never ran")
+	require.Equal(t, http.StatusInternalServerError, w.Code, w.Body.String())
 }

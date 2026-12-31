@@ -335,6 +335,12 @@ expire `VoiceEnforcementLease`, and use `VoiceEnforcementExpiryFence` to
 terminalize/quarantine exact sessions. Same-boot recovery requires completed
 teardown and its original proof; it cannot acquire another boot's held record.
 
+A stop signal before acquisition exits at once, because nothing is held. From
+just before acquisition it waits for the graceful shutdown, which releases. A
+startup that fails after acquisition still exits with ownership held. Keep the
+signal handler first in `main()`, and keep `tini` as the image's PID 1: it covers
+the time before Node installs any handler.
+
 Preserve `voice-enforcement-v1` on shutdown. Retain/await the one in-flight apply,
 confirm native termination and complete exact registry releases, then close all
 captured mediasoup workers and await actual subprocess closure BEFORE CAS
