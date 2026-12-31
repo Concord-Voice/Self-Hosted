@@ -40,6 +40,7 @@ An authenticator app can now be replaced without turning MFA off, also with a ba
 
 - **Accounts:** a wrong code when you confirm a new primary email or verify a backup email is now refused with status 400 instead of 401. The apps took the 401 for an ended session, sent the code a second time, and could sign you out after two wrong codes in a row.
 - **Voice:** When someone leaves a voice channel or call, the people who stay keep their connection. Before, the server closed the connection of everyone who could see that person's activity badge, and their apps had to reconnect.
+- **Voice:** A stop that arrived while the voice service was still starting was lost, so Docker killed the service after the grace period. The killed service kept its ownership of voice commands, and every later start failed. The service now completes such a stop cleanly. If an earlier process still holds ownership, the log says so and gives the values for the recovery command, which the self-host quickstart now explains.
 
 ### Security
 
