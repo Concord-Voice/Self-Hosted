@@ -47,6 +47,10 @@ const (
 	PhonePurposeLogin PhoneOperationPurpose = "login"
 	// PhonePurposeRecovery is available only after a verified recovery email.
 	PhonePurposeRecovery PhoneOperationPurpose = "recovery_challenge"
+	// PhonePurposeTOTPRotate binds a sole-TOTP rotation recovery code to the
+	// caller's login family, reusing the pre-provisioned 'mfa_upgrade'
+	// slot in phone_mfa_operations_purpose_check so no CHECK migration is needed.
+	PhonePurposeTOTPRotate PhoneOperationPurpose = "mfa_upgrade"
 )
 
 // PhoneOperations owns account-bound reservations and their Verify requests.
@@ -73,6 +77,19 @@ type PhoneChallengeStart struct {
 	UserID, ChallengeJTI, CredentialEpoch string
 	Purpose                               PhoneOperationPurpose
 	Route                                 config.PhoneMFARoute
+}
+
+// PhoneTOTPRotateStart identifies an authenticated sole-TOTP rotation phone send.
+// LoginFamily, not the sid, binds it: a token refresh between the send and the
+// check replaces the sid.
+type PhoneTOTPRotateStart struct {
+	UserID, LoginFamily, ChallengeJTI, CredentialEpoch string
+	Route                                              config.PhoneMFARoute
+}
+
+// PhoneTOTPRotateCheck verifies a sole-TOTP rotation phone code in its session.
+type PhoneTOTPRotateCheck struct {
+	UserID, LoginFamily, ChallengeJTI, CredentialEpoch, Code string
 }
 
 // PhoneOperation is the owner-visible result of a dispatch.
@@ -200,8 +217,8 @@ func (p *PhoneOperations) reserveDestinationTx(ctx context.Context, tx *sql.Tx, 
 		return err
 	}
 	if n == 0 {
-		if r.purpose == PhonePurposeLogin {
-			return p.replaceExpiredLoginTx(ctx, tx, f, operationID, r)
+		if r.purpose == PhonePurposeLogin || r.purpose == PhonePurposeTOTPRotate {
+			return p.replaceExpiredApprovalTx(ctx, tx, f, operationID, r)
 		}
 		return ErrPhoneMFAConflict
 	}
