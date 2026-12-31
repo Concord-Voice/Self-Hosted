@@ -77,7 +77,7 @@ var knownPermissionInputWriters = map[writerSiteKey]writerEntry{
 		scope:  "exempt",
 		reason: "timed_out_until is checked independently of the RBAC permission cache",
 	},
-	{file: "internal/members/handlers.go", fn: "execRemovalFenceTx"}: {
+	{file: "internal/members/handlers.go", fn: "deleteMemberRowsTx"}: {
 		scope:  "user",
 		reason: "RemoveMember calls PublishPermissionInputChange(UserPermissionChange)",
 	},
@@ -85,7 +85,7 @@ var knownPermissionInputWriters = map[writerSiteKey]writerEntry{
 		scope:  "user",
 		reason: "BanMember calls PublishPermissionInputChange(UserPermissionChange)",
 	},
-	// Departure support writes run only inside execRemovalFenceTx or writeBanTx;
+	// Departure support writes run only inside applyRemovalTx or writeBanTx;
 	// their callers publish the departing user's generation after commit.
 	{file: "internal/members/departure_overrides.go", fn: "clearDepartureOverridesTx"}: {
 		scope:         "user",

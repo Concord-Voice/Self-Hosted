@@ -21,7 +21,7 @@
 ## Precedence Model A (Strict Tier Dominance)
 
 Pure deterministic `Reconcile(existing, incoming, mode)`:
-1. **Rule 1 (Tier dominance):** SSO `assurance` always overwrites `attestation` (preserving historical `attestation_date`/`attestation_signature`). Once an `assurance` exists, later `attestation` claims (including `v1`) are non-mutating idempotent no-ops (`Changed = false`, `last_change` preserved, no WS/voice kick).
+1. **Rule 1 (Tier dominance):** SSO `assurance` always overwrites `attestation` (the earlier `attestation_date`/`attestation_signature` are dropped since #873). Once an `assurance` exists, later `attestation` claims (including `v1`) are non-mutating idempotent no-ops (`Changed = false`, `last_change` preserved, no WS/voice kick).
 2. **Rule 2 (First provider authoritative):** `assurance_provider` pins to the first SSO provider (`p1`) and never changes on a later `p2`. If `p1` is later unlinked, resync fails closed (`422 provider_not_linked` / `409 provider_mismatch`).
 3. **Rule 3 (More-restrictive-wins on ingest):** Same-tier ingest merges `valid_age = e && i`, `nsfw_auth = e && i`, `jurisdiction_obligation = max(e, i)`, `obligation_sources = union`, sets `conflict_flag = true` on flag disagreement, and lowers `confidence` on conflict.
 4. **Rule 4 (Manual Resync — `POST /api/v1/age/resync`):** Fail-closed rate limit `3 / 24h` per user (`middleware.RateLimitByUserFailClosed`). Accepts only `v2` `assurance` claims from the authoritative provider with `assured_date >= existing.assured_date` on an active (`disabled = FALSE`) account. Allows promoting `nsfw_auth: false -> true` as well as stricter updates, and is idempotent when nothing changes. Never re-enables disabled accounts (`#62`).

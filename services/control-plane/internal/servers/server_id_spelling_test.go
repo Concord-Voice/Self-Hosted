@@ -2,15 +2,18 @@ package servers_test
 
 import (
 	"context"
+	"database/sql"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/activepresence"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/middleware"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/requestid"
@@ -74,6 +77,26 @@ func (d *recordingDeleter) DeleteObject(_ context.Context, key string) error {
 	return nil
 }
 
+// plainTxRail runs the delete in an ordinary transaction. This test is about
+// what follows the commit.
+type plainTxRail struct{ db *sql.DB }
+
+func (r plainTxRail) WithGatedRevocationTx(ctx context.Context, _ []uuid.UUID, begin func() func(), run func(*sql.Tx) error) error {
+	defer begin()()
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback() //nolint:errcheck
+	return run(tx)      // the delete commits
+}
+
+func (plainTxRail) CapturePlansTx(context.Context, *sql.Tx, []activepresence.Plan) error { return nil }
+
+func (plainTxRail) CompleteAlreadyGated(context.Context, *sql.Tx, []activepresence.PlanKey) error {
+	return nil
+}
+
 // The stored image is named after the canonical id. Removing it through another
 // spelling used to clear the column and leave the file.
 func TestUpdateServerRemovesTheStoredImageForAnySpelling(t *testing.T) {
@@ -83,9 +106,12 @@ func TestUpdateServerRemovesTheStoredImageForAnySpelling(t *testing.T) {
 		rbac.NewResolver(ts.DB, rbac.NewPermissionCache(ts.Redis), logger.New("test")), fixedServerTierResolver{})
 	h.SetRedis(ts.Redis)
 	h.SetMediaStore(store)
+	h.SetActivePlanRail(plainTxRail{db: ts.DB})
 	r := gin.New()
 	r.PATCH("/servers/:id", middleware.AuthRequired(testhelpers.TestJWTSecret, ts.Redis, ts.DB, nil),
 		requestid.CanonicalServerParams(), h.UpdateServer)
+	r.DELETE("/servers/:id", middleware.AuthRequired(testhelpers.TestJWTSecret, ts.Redis, ts.DB, nil),
+		requestid.CanonicalServerParams(), h.DeleteServer)
 
 	user := newInlineOwner(t, ts)
 	serverID := ts.CreateTestServer(t, user.ID, "Spelling")
@@ -96,5 +122,15 @@ func TestUpdateServerRemovesTheStoredImageForAnySpelling(t *testing.T) {
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
-	assert.ElementsMatch(t, []string{"server-icons/" + serverID, "server-banners/" + serverID}, store.keys)
+	images := []string{"server-icons/" + serverID, "server-banners/" + serverID}
+	assert.ElementsMatch(t, images, store.keys)
+
+	// Deleting the server removes them too: the public routes read by key alone.
+	store.keys = nil
+	req = httptest.NewRequest(http.MethodDelete, "/servers/"+strings.ToUpper(serverID), nil)
+	req.Header.Set("Authorization", "Bearer "+user.AccessToken)
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.ElementsMatch(t, images, store.keys)
 }

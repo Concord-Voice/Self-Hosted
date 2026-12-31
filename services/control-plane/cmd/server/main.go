@@ -1397,6 +1397,11 @@ func runCleanupWithLoginFamilySweep(ctx context.Context, db *sql.DB, redisClient
 	logLoginFamilyCleanup(familyCtx, log, result, sweepErr)
 	familyCancel()
 
+	// Task 9: Remove single fields and finished work at their own limits.
+	for _, pass := range retentionPasses {
+		pass.run(ctx, db, log)
+	}
+
 	log.Debug("Cleanup pass finished")
 }
 

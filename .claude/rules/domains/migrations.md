@@ -1162,7 +1162,7 @@ TRUNCATE and REFERENCES from the runtime's reach and pins every function's
 
 - **Runtime grants come from default privileges.** A new table gets the runtime's
   rights from `ALTER DEFAULT PRIVILEGES`; a migration adds a grant only for a carve-out
-  (`schema_migrations`, `admin_audit_log`) or a narrower right.
+  (`schema_migrations`, `admin_audit_log`, `audit_log`, `audit_holds`) or a narrower right.
 - **Grant by role name, never `current_user`.** A grant to `current_user` reaches the
   owner, not the runtime. 000229 re-grants 000077, 000159 and 000189's
   `current_user` grants by name.

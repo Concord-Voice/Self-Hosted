@@ -107,7 +107,8 @@ func TestReconcile_AllCases(t *testing.T) {
 		assert.True(t, out.Changed)
 		assert.True(t, out.Next.NSFWAuth)
 		assert.Equal(t, AssuranceProviderApple, out.Next.AssuranceProvider)
-		assert.Equal(t, "sig-att-minor", out.Next.AttestationSignature, "preserves historical attestation audit")
+		assert.Empty(t, out.Next.AttestationSignature, "a replaced attestation is not kept")
+		assert.Nil(t, out.Next.AttestationDate)
 		assert.Equal(t, "sig-apple-adult", out.Next.AssuranceSignature)
 	})
 

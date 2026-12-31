@@ -27,6 +27,11 @@ func TestFinalizeHistoryRequiresCommittedContentAndScrubsSubject(t *testing.T) {
     (id,sender_id,category,payload_version,payload,started_at,recorded_at,expires_at)
     VALUES($1,$2,'custom_text',1,'{}',now(),now(),now()+interval '1 hour')`, uuid.New(), subject)
 			require.NoError(t, err)
+			// A replaced avatar whose object the reclaimer has already deleted
+			// leaves a retired record and no exclusion.
+			_, err = db.Exec(`INSERT INTO media_files (uploader_id, file_type, media_tier, mime_type, file_size, storage_key, profile_slot, deleted_at)
+    VALUES($1::uuid,'photo',1,'image/png',1,'avatars/'||$1::uuid::text||'/'||gen_random_uuid(),'avatar',now())`, subject)
+			require.NoError(t, err)
 			service := workerAdapterService(t, db)
 			ctx, r, lease := reviewedWorkerAdapterOperation(t, db, subject, service)
 			account := users.NewAccountService(db, nil)
