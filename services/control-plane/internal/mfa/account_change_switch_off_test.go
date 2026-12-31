@@ -102,3 +102,21 @@ func TestSwitchOff_NewRoutesDoNotExist(t *testing.T) {
 		}
 	}
 }
+
+// A change begun while the switch was off never had the device check. It has no
+// reservation, and once the switch is on it can't be confirmed.
+func TestSwitchTurnedOn_EmailChangeBegunBeforeCannotBeConfirmed(t *testing.T) {
+	ts := setupRecoveryTS(t)
+	u := ts.CreateTestUser(t, "switchedon")
+	changeID, _ := beginEmailChange(t, ts, u.AccessToken, "")
+	_, err := ts.DB.Exec(`DELETE FROM user_email_reservations WHERE user_id = $1 AND reason = 'pending_change'`, u.ID)
+	require.NoError(t, err)
+
+	w := confirmEmailChange(ts, u.AccessToken, changeID)
+	require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+	require.Contains(t, w.Body.String(), "Email change request expired or not found")
+	var email string
+	require.NoError(t, ts.DB.QueryRow(`SELECT email FROM users WHERE id = $1`, u.ID).Scan(&email))
+	require.Equal(t, u.Email, email)
+	requireNoRecoveryRows(t, ts, u.ID)
+}

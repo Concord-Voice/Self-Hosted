@@ -77,8 +77,10 @@ no migration.
 One more change is needed before it is turned on. The device check reads the machine IDs of
 older sessions, and the server now clears those one hour after a session is rotated or ended.
 Most devices would therefore count as new, so an account with a second factor would be asked
-for it on every change. The check errs on the strict side, but it needs its own record of
-known devices.
+for it on every change. On an account under 24 hours old, an earlier login whose machine ID
+is gone counts as another device. The check errs on the strict side, but it needs its own
+record of known devices. An email change begun while the switch was off cannot be confirmed
+after it is turned on: the user starts again.
 
 **Recovery attempt policy (revised 2026-11-18, #344):** email recovery now
 sends a single-use recovery key with 256 random bits. Guessing one is

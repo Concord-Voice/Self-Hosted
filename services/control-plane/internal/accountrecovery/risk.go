@@ -85,8 +85,8 @@ func AssessDeviceRisk(ctx context.Context, db *sql.DB, sig DeviceSignal) (Device
 	}
 
 	// Step 4: New-account initial session grace (< 24h since signup) with no
-	// other distinct machine_id on an earlier refresh_tokens row.
-	inGrace, err := checkNewAccountGrace(ctx, db, sig.UserID, reqMachineID)
+	// sign of another device on an earlier refresh_tokens row.
+	inGrace, err := checkNewAccountGrace(ctx, db, sig.UserID, strings.TrimSpace(sig.RefreshTokenID), reqMachineID)
 	if err != nil {
 		return DeviceRiskResult{Risky: true, Reason: RiskReasonDBError}, err
 	}
@@ -167,7 +167,10 @@ func checkDeviceHistory(ctx context.Context, db *sql.DB, userID, reqMachineID, r
 	return seen, nil
 }
 
-func checkNewAccountGrace(ctx context.Context, db *sql.DB, userID, reqMachineID string) (bool, error) {
+// checkNewAccountGrace passes the first device of an account under 24 hours old.
+// A session of another login with no machine ID may have been on another device:
+// sessions.SweepRevokedSignals clears the ID an hour after the session ends.
+func checkNewAccountGrace(ctx context.Context, db *sql.DB, userID, refreshTokenID, reqMachineID string) (bool, error) {
 	var youngAccount bool
 	err := db.QueryRowContext(ctx, `
 		SELECT created_at > NOW() - INTERVAL '24 hours'
@@ -187,11 +190,16 @@ func checkNewAccountGrace(ctx context.Context, db *sql.DB, userID, reqMachineID 
 	err = db.QueryRowContext(ctx, `
 		SELECT EXISTS (
 			SELECT 1
-			FROM refresh_tokens
-			WHERE user_id = $1
-			  AND COALESCE(machine_id, '') <> ''
-			  AND machine_id <> $2
-		)`, userID, reqMachineID).Scan(&otherMachine)
+			FROM refresh_tokens r
+			WHERE r.user_id = $1
+			  AND r.id <> $3
+			  AND CASE WHEN COALESCE(r.machine_id, '') <> '' THEN r.machine_id <> $2
+			      ELSE NOT EXISTS (
+				SELECT 1
+				FROM login_family_sids other
+				JOIN login_family_sids own ON own.family_id = other.family_id
+				WHERE other.sid = r.id AND own.sid = $3) END
+		)`, userID, reqMachineID, refreshTokenID).Scan(&otherMachine)
 	if err != nil {
 		return false, fmt.Errorf("accountrecovery: check other machine ids: %w", err)
 	}

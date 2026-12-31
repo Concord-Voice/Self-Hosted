@@ -15173,7 +15173,7 @@ paths:
                   type: string
                 mfa_code:
                   type: string
-                  description: Required when MFA is enabled. A TOTP code, a backup code, or a WebAuthn inline token minted with purpose `account.email_change`. The purpose used for backup emails is still accepted for released apps.
+                  description: Required when MFA is enabled. A TOTP code, a backup code, or a WebAuthn inline token minted with purpose `account.email_change`. The purpose used for backup emails, `mfa_settings.backup_email_set`, is still accepted for released apps, and is the only one accepted while ACCOUNT_RECOVERY_WINDOW is off.
                 sso_reauth_token:
                   type: string
                   description: Single-use SSO re-authentication proof (purpose `account.email_change`). Accepted only from an account whose password sign-in is off.

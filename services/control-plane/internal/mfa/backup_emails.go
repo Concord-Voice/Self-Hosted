@@ -54,6 +54,7 @@ const (
 	errMsgInvalidEmailAddress        = "Invalid email address"
 	codeSecondaryMFAInvalid          = "secondary_mfa_invalid"
 	methodBackupEmail                = "backup_email"
+	errMsgEmailChangeExpired         = "Email change request expired or not found"
 	errMsgSecondaryChallengeInvalid  = "Secondary challenge is invalid or expired"
 	errMsgInvalidSecondaryCode       = "Invalid secondary verification code"
 	errMsgEmailCodesUnavailable      = "Email codes are not available on this server"
@@ -1743,7 +1744,7 @@ func (h *Handler) consumePrimaryEmailChangeCode(ctx context.Context, userID, cha
 	key := redisKeyPrimaryEmailChangePfx + changeID
 	stored, err := h.redis.Get(ctx, key).Result()
 	if errors.Is(err, redis.Nil) {
-		return "", "", http.StatusBadRequest, "Email change request expired or not found"
+		return "", "", http.StatusBadRequest, errMsgEmailChangeExpired
 	}
 	if err != nil {
 		return "", "", http.StatusServiceUnavailable, errMsgVerificationUnavailable
@@ -1759,7 +1760,7 @@ func (h *Handler) consumePrimaryEmailChangeCode(ctx context.Context, userID, cha
 	}
 	parts := strings.SplitN(stored, ":", 3)
 	if len(parts) != 3 || parts[0] != userID {
-		return "", "", http.StatusBadRequest, "Email change request expired or not found"
+		return "", "", http.StatusBadRequest, errMsgEmailChangeExpired
 	}
 	if status, msg := h.chargeOTPAttempt(ctx, key); status != 0 {
 		return "", "", status, msg
@@ -1836,12 +1837,17 @@ func (h *Handler) applyPrimaryEmailChangeTx(ctx context.Context, tx *sql.Tx, use
 		out.recoveryStateErr = err
 		return out, http.StatusForbidden, errMsgFailedUpdateEmail
 	}
-	// The caller's own reservation must not make its address unavailable.
-	if _, err := tx.ExecContext(ctx, `
+	// The caller's own reservation must not make its address unavailable. A change
+	// begun with the recovery window off has none, and never had the device check.
+	res, err := tx.ExecContext(ctx, `
 		DELETE FROM user_email_reservations
 		WHERE user_id = $1 AND normalized_email = $2 AND reason = 'pending_change'
-	`, userID, newEmail); err != nil {
+	`, userID, newEmail)
+	if err != nil {
 		return out, http.StatusInternalServerError, errMsgFailedUpdateEmail
+	}
+	if reserved, err := res.RowsAffected(); h.acctRecovery != nil && (err != nil || reserved == 0) {
+		return out, http.StatusBadRequest, errMsgEmailChangeExpired
 	}
 	if err := auth.CheckAddressAvailableTx(ctx, tx, newEmail, "", ""); err != nil {
 		if errors.Is(err, auth.ErrEmailAddressTaken) {

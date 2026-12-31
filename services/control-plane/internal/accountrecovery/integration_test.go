@@ -491,6 +491,30 @@ func TestIntegrationAssessDeviceRisk(t *testing.T) {
 	if err != nil || res.Risky || res.Reason != RiskReasonNewAccountGrace {
 		t.Fatalf("expected new_account_grace, got res=%+v err=%v", res, err)
 	}
+
+	// The server clears the machine ID of an ended session after an hour. The
+	// caller's own rotated session still leaves the grace, another login ends it.
+	youngFamily := uuid.NewString()
+	own, rotated := newSession(youngUserID, "first-device"), newSession(youngUserID, "")
+	if _, err := db.ExecContext(ctx, `
+		INSERT INTO login_families (family_id, user_id, credential_epoch) VALUES ($1, $2, '')`, youngFamily, youngUserID); err != nil {
+		t.Fatalf("insert login family: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `
+		INSERT INTO login_family_sids (sid, family_id, user_id, access_expires_at)
+		SELECT unnest(ARRAY[$1, $2]::uuid[]), $3, $4, NOW() + INTERVAL '15 minutes'`, own, rotated, youngFamily, youngUserID); err != nil {
+		t.Fatalf("bind sessions to family: %v", err)
+	}
+	youngSignal := DeviceSignal{UserID: youngUserID, RefreshTokenID: own, MachineID: "first-device"}
+	res, err = AssessDeviceRisk(ctx, db, youngSignal)
+	if err != nil || res.Risky || res.Reason != RiskReasonNewAccountGrace {
+		t.Fatalf("expected new_account_grace after the session's own rotation, got res=%+v err=%v", res, err)
+	}
+	newSession(youngUserID, "")
+	res, err = AssessDeviceRisk(ctx, db, youngSignal)
+	if err != nil || !res.Risky || res.Reason != RiskReasonUnseenDevice {
+		t.Fatalf("expected an earlier login without a machine ID to end the grace, got res=%+v err=%v", res, err)
+	}
 }
 
 func TestIntegrationChallenges(t *testing.T) {
