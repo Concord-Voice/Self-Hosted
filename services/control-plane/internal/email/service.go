@@ -278,13 +278,16 @@ func canonicalAccountErasureToken(value string) bool {
 	return true
 }
 
-// smtpStepError wraps the error of one SMTP step. A server's reply can repeat
-// the recipient's address, and callers log these errors, so of a reply only its
-// code is kept.
+// smtpStepError wraps the error of one SMTP step. Of a server's reply it keeps
+// only the code.
 func smtpStepError(step string, err error) error {
 	var reply *textproto.Error
 	if errors.As(err, &reply) {
 		return fmt.Errorf("%s: server answered %d", step, reply.Code)
+	}
+	var malformed textproto.ProtocolError
+	if errors.As(err, &malformed) {
+		return fmt.Errorf("%s: malformed server reply", step)
 	}
 	return fmt.Errorf("%s: %w", step, err)
 }

@@ -523,10 +523,12 @@ func TestSendMailAuthFailure(t *testing.T) {
 	assert.Regexp(t, `^SMTP auth: server answered \d{3}$`, err.Error())
 }
 
-// A server's reply can repeat the recipient, and callers log the error.
+// Of a server's reply only the code is kept.
 func TestSMTPStepErrorDropsTheServerText(t *testing.T) {
 	reply := fmt.Errorf("wrapped: %w", &textproto.Error{Code: 550, Msg: "no such user " + testUserEmail})
 	assert.EqualError(t, smtpStepError("SMTP RCPT TO", reply), "SMTP RCPT TO: server answered 550")
+	malformed := textproto.ProtocolError("invalid response code: no such user " + testUserEmail)
+	assert.EqualError(t, smtpStepError("SMTP RCPT TO", malformed), "SMTP RCPT TO: malformed server reply")
 	require.ErrorIs(t, smtpStepError("SMTP DATA", io.EOF), io.EOF)
 }
 

@@ -291,8 +291,8 @@ old active version. Then wait 10 minutes, because an authenticator replacement
 started before the change can still be finished with the old key version until it
 expires. Run `mfa-rekey` from the same release as the server or
 later, because an older one does not know about consent records and can report
-success too early. It re-encrypts verified phone factors and the numbers in
-consent records, including records whose account is gone. A pending phone
+success too early. It re-encrypts authenticator app secrets, verified phone
+factors and the numbers in consent records, including records whose account is gone. A pending phone
 enrollment or replacement can still need the old key until it finishes or
 expires. Keep the decrypt-only key available and rerun `mfa-rekey` until it
 exits successfully with no factors, consent records or live enrollments

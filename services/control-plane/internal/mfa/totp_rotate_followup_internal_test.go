@@ -118,7 +118,12 @@ func TestTOTPRevealAndRotate_EmailTheOwner(t *testing.T) {
 	last := events.events[len(events.events)-1]
 	require.Equal(t, securityevent.ReasonFactorRotated, last.ReasonCode)
 	require.Equal(t, securityevent.SeverityMedium, last.Severity, "a backup code approved it")
-	require.Equal(t, securityevent.SeverityInformational, totpRotateSeverity("totp"))
+	for proof, want := range map[string]securityevent.Severity{
+		"email": securityevent.SeverityMedium, "phone": securityevent.SeverityMedium,
+		"totp": securityevent.SeverityInformational, "webauthn": securityevent.SeverityInformational,
+	} {
+		require.Equal(t, want, totpRotateSeverity(proof), proof)
+	}
 }
 
 // A Commit error does not prove a rollback, so finish bumps the permission
@@ -156,8 +161,7 @@ func (h rrOnceHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
 	}
 }
 
-// A code of the replaced app must not write new backup codes when the swap
-// lands between the check of the code and the write.
+// Backup codes are not regenerated with a code of an app that was replaced.
 func TestRegenerateBackupCodes_SecretReplacedMeanwhile(t *testing.T) {
 	db := iuNewTestDB(t)
 	kr := iuKeyring(t)

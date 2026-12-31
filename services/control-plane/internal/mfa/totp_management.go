@@ -80,8 +80,7 @@ type totpRotatePending struct {
 	SecurityKeys      string `json:"security_keys,omitempty"`
 }
 
-// totpRotateChallenge is one sent code. CodeHash is set for email; the phone
-// provider holds its own code.
+// totpRotateChallenge is one sent code.
 type totpRotateChallenge struct {
 	ChallengeID string `json:"challenge_id"`
 	// CodeHash is of the emailed code, or of the phoned code that the provider
@@ -422,7 +421,7 @@ func (h *Handler) guardTOTPRotateSessionTx(c *gin.Context, tx *sql.Tx, userID st
 
 // TOTPRotateSendCode sends an Email or Phone verification code for sole-TOTP
 // rotation recovery when the account has no usable WebAuthn credentials. It
-// takes the password, because a code interrupts the owner and holds the number.
+// checks the password before it sends anything.
 // POST /api/v1/mfa/totp/rotate/send-code
 func (h *Handler) TOTPRotateSendCode(c *gin.Context) {
 	userID := c.GetString("user_id")
@@ -847,8 +846,8 @@ func totpRotateAuthMethod(proof string) securityevent.AuthMethod {
 	return securityevent.AuthTOTP
 }
 
-// totpRotateSeverity rates a replacement approved without the old app or a
-// security key higher: that is also how an account takeover would look.
+// totpRotateSeverity is medium for a replacement approved by a backup, email or
+// phone code, and informational otherwise.
 func totpRotateSeverity(proof string) securityevent.Severity {
 	switch proof {
 	case "email", "phone", "backup_code":
@@ -1041,6 +1040,9 @@ func (h *Handler) rememberApprovedPhoneCode(ctx context.Context, r *totpRotateBe
 	if ch.CodeHash == hash {
 		return
 	}
+	// The approval is recorded even when the client left, so its code is too.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), postCommitTimeout)
+	defer cancel()
 	ch.CodeHash = hash
 	next, err := json.Marshal(ch)
 	if err != nil {
@@ -1071,7 +1073,7 @@ func (h *Handler) checkTOTPRotatePasswordAlone(c *gin.Context, userID, password 
 	defer h.settleStepUpPassword(attempt)
 	tx, err := h.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
-		h.failTOTPRotate(c, http.StatusInternalServerError, "begin phone password check", err)
+		h.failTOTPRotate(c, http.StatusInternalServerError, "begin password check", err)
 		return false
 	}
 	defer h.rollbackQuietly(tx)
