@@ -14,6 +14,8 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
+const redisKeyRecoveryPhoneApproved = "mfa_recovery_phone_approved:%s"
+
 type phoneChallengeSendRequest struct {
 	ChallengeToken string `json:"mfa_challenge_token" binding:"required"`
 	Route          string `json:"route" binding:"required"`
@@ -130,7 +132,7 @@ func (h *Handler) verifyPhoneChallenge(ctx context.Context, c *gin.Context, req 
 		return
 	}
 	recovery, code := state.purpose == PurposeRecoveryChallenge, strings.TrimSpace(req.Code)
-	approvedKey, approved := "mfa_recovery_phone_approved:"+claims.ID, ""
+	approvedKey, approved := fmt.Sprintf(redisKeyRecoveryPhoneApproved, claims.ID), ""
 	if recovery {
 		var err error
 		if approved, err = h.redis.Get(ctx, approvedKey).Result(); err != nil && !errors.Is(err, redis.Nil) {
@@ -160,8 +162,9 @@ func (h *Handler) verifyPhoneChallenge(ctx context.Context, c *gin.Context, req 
 	}
 	if recovery {
 		// Kept for a repeat when a fault stops the proof below. Without it no code resumes.
+		// A value already there is this code: it keeps its end.
 		keepCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), postCommitTimeout)
-		if err := h.redis.Set(keepCtx, approvedKey, sha256Hex(code), phoneOperationTTL).Err(); err != nil {
+		if err := h.redis.SetNX(keepCtx, approvedKey, sha256Hex(code), phoneOperationTTL).Err(); err != nil {
 			h.log.Warn("Could not keep an approved recovery phone code", "error", err)
 		}
 		cancel()

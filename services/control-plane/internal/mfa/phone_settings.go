@@ -222,6 +222,10 @@ func (h *Handler) PhoneEnrollmentStart(c *gin.Context) {
 	if !ok {
 		return
 	}
+	// Before the step-up: a refused number must not cost a backup code.
+	if _, err := phone.enrollmentNumber(req.Phone); h.writePhoneOperationError(c, err) {
+		return
+	}
 	userID := c.GetString("user_id")
 	subj, ok := h.requirePasswordAndMFA(c, userID, req.mfaStepUpCredentials, phoneEnrollmentStepUp)
 	if !ok {

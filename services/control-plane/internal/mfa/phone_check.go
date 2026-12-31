@@ -329,10 +329,17 @@ func (p *PhoneOperations) recordCheckResult(ctx context.Context, candidate pendi
 	if err := p.approveCheckTx(ctx, tx, candidate); err != nil {
 		return PhoneProof{}, err
 	}
-	if err := tx.Commit(); err != nil {
+	if err := tx.Commit(); err != nil && !p.approvalRecorded(ctx, candidate) {
 		return PhoneProof{}, fmt.Errorf("commit approved phone check: %w", err)
 	}
 	return candidate.PhoneProof, nil
+}
+
+// approvalRecorded is rotationApplied for an approved check.
+func (p *PhoneOperations) approvalRecorded(ctx context.Context, candidate pendingPhoneCheckResult) bool {
+	var recorded bool
+	err := p.db.QueryRowContext(ctx, `SELECT state='approved' FROM public.phone_mfa_operations WHERE operation_id=$1 AND dispatch_generation=$2 FOR SHARE`, candidate.OperationID, candidate.dispatchID).Scan(&recorded)
+	return err == nil && recorded
 }
 
 func (p *PhoneOperations) approveCheckTx(ctx context.Context, tx *sql.Tx, candidate pendingPhoneCheckResult) error {

@@ -575,7 +575,9 @@ func (h *Handler) sendTOTPRotatePhoneCode(c *gin.Context, userID string, challen
 	// creates, so the two get the same end. Only the expiry: a begin can have
 	// spent the challenge, or saved an approval in it, while the code went out.
 	// The code is already out: a failure here only shortens it.
-	if err := h.redis.PExpire(ctx, fmt.Sprintf(redisKeyTOTPRotatePhoneChal, userID), max(time.Second, time.Until(op.ExpiresAt))).Err(); err != nil {
+	keepCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), postCommitTimeout)
+	defer cancel()
+	if err := h.redis.PExpire(keepCtx, fmt.Sprintf(redisKeyTOTPRotatePhoneChal, userID), max(time.Second, time.Until(op.ExpiresAt))).Err(); err != nil {
 		h.log.Warn("Could not extend a TOTP rotation phone challenge", "user_id", userID, "error", err)
 	}
 	c.JSON(http.StatusOK, gin.H{

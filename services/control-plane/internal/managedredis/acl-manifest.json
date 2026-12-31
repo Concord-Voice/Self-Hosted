@@ -110,6 +110,7 @@
         "mfa_totp_rotate_attempts:*",
         "mfa_totp_rotate_email_code:*",
         "mfa_totp_rotate_phone_challenge:*",
+        "mfa_recovery_phone_approved:*",
         "mfa_inline_purpose_session:*",
         "mfa_webauthn_session:*",
         "mfa_setup_lockout:*",

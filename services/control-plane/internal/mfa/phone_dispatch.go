@@ -35,19 +35,27 @@ type phoneSendRequest struct {
 	purpose                                                        PhoneOperationPurpose
 }
 
+// enrollmentNumber normalizes raw and refuses a number this server does not
+// serve. Verify's own country block does not cover WhatsApp.
+func (p *PhoneOperations) enrollmentNumber(raw string) (string, error) {
+	number, err := phoneNormalizeE164(raw)
+	if err != nil {
+		return "", ErrPhoneMFAInvalid
+	}
+	if p.phone.USNumbersOnly && !phoneverify.IsUSNumber(number) {
+		return "", &phoneverify.Rejection{Reason: phoneverify.ReasonNumberUnsupported}
+	}
+	return number, nil
+}
+
 // StartEnrollment records consent before sending the first verification.
 func (p *PhoneOperations) StartEnrollment(ctx context.Context, r PhoneStartRequest) (PhoneOperation, error) {
 	if r.Purpose != PhonePurposeEnrollment || r.SessionID == "" || r.ConsentVersion != p.phone.ConsentVersion {
 		return PhoneOperation{}, ErrPhoneMFAInvalid
 	}
-	number, err := phoneNormalizeE164(r.Phone)
+	number, err := p.enrollmentNumber(r.Phone)
 	if err != nil {
-		return PhoneOperation{}, ErrPhoneMFAInvalid
-	}
-	// Verify's own country block does not cover WhatsApp, so check here, before
-	// anything is stored or sent.
-	if p.phone.USNumbersOnly && !phoneverify.IsUSNumber(number) {
-		return PhoneOperation{}, &phoneverify.Rejection{Reason: phoneverify.ReasonNumberUnsupported}
+		return PhoneOperation{}, err
 	}
 	return p.send(ctx, phoneSendRequest{userID: r.UserID, sessionID: r.SessionID, epoch: r.CredentialEpoch,
 		candidate: number, consent: r.ConsentVersion, purpose: PhonePurposeEnrollment, route: r.Route})

@@ -41,6 +41,7 @@ An authenticator app can now be replaced without turning MFA off, also with a ba
 
 - **MFA:** Removing a passkey or security key now emails the account.
 - **MFA:** Closing the app while a phone code was being sent or checked could block that phone number for a day. The server now finishes the request.
+- **Phone verification:** A phone number that the server does not accept is now refused before your second factor is checked, so it no longer uses up a backup code.
 - **MFA:** A request to finish adding a passkey or security key from another sign-in no longer ends the registration.
 - **MFA:** Account recovery that is repeated after an approved phone code now needs that same code.
 - **Email:** When the mail server refuses a message, the log now keeps only its reply code, not its text.
