@@ -758,6 +758,15 @@ func TestDMDeliveryScheduler_ShutdownJoinsActiveWorkerAndAbandonsQueuedJob(t *te
 		close(shutdownDone)
 	}()
 	<-fixture.hub.done
+	// A client busy with another frame drops the delivery by design. Let the
+	// final presence frames go first, so that only the join is under test.
+	for _, client := range []*Client{fixture.actorClient, fixture.peerClient} {
+		require.Eventually(t, func() bool {
+			client.sendMu.Lock()
+			defer client.sendMu.Unlock()
+			return len(client.Send) == 1
+		}, 5*time.Second, time.Millisecond, "the other user's offline frame")
+	}
 	require.NoError(t, clearTx.Commit())
 
 	select {
