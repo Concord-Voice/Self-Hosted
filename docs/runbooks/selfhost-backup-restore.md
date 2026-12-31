@@ -130,7 +130,7 @@ When every check passes, the command:
 1. Writes the pending recovery marker, then stops the stack.
 2. Replaces `JWT_SECRET` with a new random value while preserving every other `.env` byte.
 3. Starts Redis and Postgres alone.
-4. Runs `pg_restore --clean --if-exists --single-transaction`. It checks for scoped account-erasure state before and after this step and stops if there is any.
+4. Resets the default grants in the `public` schema and runs `pg_restore --clean --if-exists --single-transaction`, which sets them. It checks for scoped account-erasure state before and after this step and stops if there is any.
 5. Revokes every restored active refresh token with a timestamp one hour in the past, so the 30-second grace-recovery path cannot revive it.
 6. Deletes old opaque admin sessions, enrollment and login challenges, step-up grants, WebSocket tickets, recovery-code markers, email verification tokens, and SSO continuation tokens from Redis, plus the cached credential epochs, then verifies none remain. Other Redis state is preserved.
 7. In bundled mode, unpacks the archived MinIO copy into the volume, then replaces the old objects with it.
