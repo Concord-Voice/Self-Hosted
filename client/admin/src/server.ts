@@ -29,6 +29,7 @@ export interface ServerStatus {
 export interface ServerHealth {
   checks: { name: string; ok: boolean }[];
   ok: boolean;
+  warnings: string[];
 }
 
 const isRecord = (v: unknown): v is Record<string, unknown> =>
@@ -66,7 +67,13 @@ export function parseServerHealth(value: unknown): ServerHealth {
     );
     return { name: item.name as string, ok: item.ok as boolean };
   });
-  return { checks, ok: value.ok as boolean };
+  const warnings = value.warnings ?? [];
+  ensure(
+    Array.isArray(warnings) &&
+      warnings.length <= 32 &&
+      warnings.every((w) => typeof w === "string" && /^\w{1,64}$/.test(w)),
+  );
+  return { checks, ok: value.ok as boolean, warnings: warnings as string[] };
 }
 
 async function get(path: string, signal?: AbortSignal): Promise<Response> {
@@ -129,6 +136,10 @@ export type WriteAction = (typeof WRITE_ACTIONS)[number];
 // The same shapes the control plane and agent accept.
 export const UPDATE_TAG = /^v\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?$/;
 const ARCHIVE = /^concord-backup-\d{8}T\d{6}Z\.tar\.gz$/;
+const SEALED_ARCHIVE = /^concord-backup-\d{8}T\d{6}Z\.tar\.gz\.sealed$/;
+// It goes into a shell command that the operator copies, so nothing else fits.
+const WRAPPED_KEY = /^[A-Za-z0-9+/]+={0,2}$/;
+export const ARCHIVE_KEY = /^[0-9a-f]{64}$/;
 const JOB_ID = /^[0-9a-f]{32}$/;
 const JOB_STATES = ["running", "succeeded", "failed"] as const;
 export const APPLIANCES = { truenas: "TrueNAS" } as const;
@@ -141,12 +152,17 @@ export interface ServerJob {
   started: string;
   finished?: string;
   archive?: string;
+  sealed_archive?: string;
   output?: string;
 }
 export interface ServerBackup {
   name: string;
   size: number;
   modified: string;
+  // Only an encrypted backup has these.
+  expires?: string;
+  key_id?: string;
+  wrapped_key?: string;
 }
 
 export interface ServerActionArguments {
@@ -184,6 +200,11 @@ export function parseServerJob(value: unknown): ServerJob {
     value.archive === undefined ||
       (typeof value.archive === "string" && ARCHIVE.test(value.archive)),
   );
+  ensure(
+    value.sealed_archive === undefined ||
+      (typeof value.sealed_archive === "string" &&
+        SEALED_ARCHIVE.test(value.sealed_archive)),
+  );
   ensure(value.output === undefined || typeof value.output === "string");
   return value as unknown as ServerJob;
 }
@@ -195,17 +216,36 @@ export function parseServerJobs(value: unknown): ServerJob[] {
 
 export function parseServerBackups(value: unknown): ServerBackup[] {
   ensure(isRecord(value) && Array.isArray(value.backups));
-  return (value.backups as unknown[]).map((item) => {
+  // An agent from an older release sends no encrypted backups.
+  const sealed = value.sealed ?? [];
+  ensure(Array.isArray(sealed));
+  const parse = (item: unknown, name: RegExp) => {
     ensure(
       isRecord(item) &&
         typeof item.name === "string" &&
-        ARCHIVE.test(item.name) &&
+        name.test(item.name) &&
         Number.isInteger(item.size) &&
         (item.size as number) >= 0 &&
         isTime(item.modified),
     );
     return item as unknown as ServerBackup;
+  };
+  const encrypted = (sealed as unknown[]).map((item) => {
+    const backup = parse(item, SEALED_ARCHIVE);
+    ensure(
+      isTime(backup.expires) &&
+        typeof backup.key_id === "string" &&
+        /^[0-9a-f]{64}$/.test(backup.key_id) &&
+        typeof backup.wrapped_key === "string" &&
+        WRAPPED_KEY.test(backup.wrapped_key),
+    );
+    return backup;
   });
+  const plain = (value.backups as unknown[]).map((item) =>
+    parse(item, ARCHIVE),
+  );
+  // The name starts with the capture time, so it sorts by age.
+  return [...encrypted, ...plain].sort((a, b) => b.name.localeCompare(a.name));
 }
 
 async function send(

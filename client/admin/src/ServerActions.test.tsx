@@ -274,6 +274,104 @@ describe("ServerActions", () => {
     );
   });
 
+  it("restores an encrypted backup with its archive key", async () => {
+    const sealed = "concord-backup-20261106T010203Z.tar.gz.sealed";
+    const key = "ab".repeat(32);
+    const plain = { name: archive, size: 1, modified: started };
+    lists([]);
+    let stepUpBody: unknown;
+    let actionBody: Record<string, unknown> = {};
+    server.use(
+      http.get(`${base}/backups`, () =>
+        HttpResponse.json({
+          backups: [plain],
+          sealed: [
+            {
+              name: sealed,
+              size: 1,
+              modified: started,
+              expires: "2026-12-06T01:02:03Z",
+              key_id: "0a".repeat(32),
+              wrapped_key: "QUJD",
+            },
+          ],
+        }),
+      ),
+      http.post(`${base}/stepup`, async ({ request }) => {
+        stepUpBody = await request.json();
+        return HttpResponse.json(stepUpOptions);
+      }),
+      http.post(`${base}/actions/restore`, async ({ request }) => {
+        actionBody = (await request.json()) as Record<string, unknown>;
+        return HttpResponse.json(job("running", { action: "restore" }), {
+          status: 202,
+        });
+      }),
+      http.get(`${base}/jobs/${id}`, () =>
+        HttpResponse.json(
+          job("succeeded", { action: "restore", finished: started }),
+        ),
+      ),
+    );
+    renderActions();
+    const user = userEvent.setup();
+    const input = await screen.findByLabelText("Archive key");
+    const restore = screen.getByRole("button", { name: "Restore" });
+    expect(
+      screen.getByRole("option", { name: /encrypted, deleted by/ }),
+    ).toHaveValue(sealed);
+    expect(
+      (
+        screen.getByLabelText(
+          "Command for the machine with the private backup key",
+        ) as HTMLTextAreaElement
+      ).value,
+    ).toMatch(
+      /^echo 'QUJD' \| openssl base64 -d -A \| openssl pkeyutl -decrypt -inkey concord-backup-0a0a0a0a\.pem /,
+    );
+    expect(restore).toBeDisabled();
+    await user.type(input, "short");
+    expect(restore).toBeDisabled();
+    await user.clear(input);
+    await user.type(input, key);
+    await user.click(restore);
+    await waitFor(() => expect(actionBody.archive_key).toBe(key));
+    expect(stepUpBody).toEqual({ action: "restore", archive: sealed });
+    await waitFor(() => expect(input).toHaveValue(""));
+
+    // An unencrypted backup asks for no key.
+    await user.selectOptions(
+      screen.getByRole("combobox", { name: "Restore from backup" }),
+      archive,
+    );
+    expect(screen.queryByLabelText("Archive key")).toBeNull();
+  });
+
+  it("drops a typed key when a refresh changes the chosen backup", async () => {
+    const sealed = (hour: string) => ({
+      name: `concord-backup-20261106T${hour}0203Z.tar.gz.sealed`,
+      size: 1,
+      modified: started,
+      expires: "2026-12-06T01:02:03Z",
+      key_id: "0a".repeat(32),
+      wrapped_key: "QUJD",
+    });
+    let list = [sealed("01")];
+    lists([]);
+    server.use(
+      http.get(`${base}/backups`, () =>
+        HttpResponse.json({ backups: [], sealed: list }),
+      ),
+    );
+    renderActions();
+    const user = userEvent.setup();
+    const input = await screen.findByLabelText("Archive key");
+    await user.type(input, "ab".repeat(32));
+    expect(input).toHaveValue("ab".repeat(32));
+    list = [sealed("02")];
+    await waitFor(() => expect(input).toHaveValue(""));
+  });
+
   it("explains a refused step-up without ending the session", async () => {
     lists();
     server.use(
@@ -564,6 +662,7 @@ describe("ServerActions", () => {
   it.each([
     ["update_requires_checkout", "Tag updates require a Git checkout"],
     ["update_requires_signers", "trusted release keys configured"],
+    ["update_requires_backup_key", "this server has no backup key"],
     [
       "update_check_failed",
       "could not verify whether this installation can update",
@@ -767,6 +866,30 @@ describe("server write parsers", () => {
         }),
       ).toThrow();
     }
+    const sealed = {
+      name: `${archive}.sealed`,
+      size: 1,
+      modified: started,
+      expires: started,
+      key_id: "0a".repeat(32),
+      wrapped_key: "QUJD",
+    };
+    expect(parseServerBackups({ backups: [], sealed: [sealed] })).toHaveLength(
+      1,
+    );
+    for (const bad of [
+      { ...sealed, name: archive },
+      { ...sealed, expires: undefined },
+      { ...sealed, wrapped_key: "A'; id #" },
+      { ...sealed, key_id: "A'; id #" },
+    ]) {
+      expect(() =>
+        parseServerBackups({ backups: [], sealed: [bad] }),
+      ).toThrow();
+    }
+    expect(() =>
+      parseServerJob(job("succeeded", { sealed_archive: archive })),
+    ).toThrow();
     expect(() => parseServerBackups({})).toThrow();
     expect(() => parseServerJobs({})).toThrow();
   });
