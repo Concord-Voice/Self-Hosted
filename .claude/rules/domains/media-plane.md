@@ -357,6 +357,11 @@ need complete operator generation reconciliation; no automatic proof rebinding
 or empty-stream reset is supported. See the
 transport runbook.
 
+Self-Hosted `up` runs that command itself, and only there: `concord-ctl.sh` first
+removes a crashed media container, then requires that the host has no media
+container in any state, and passes exactly the revision and boot it read. Never
+widen this to a healthy container, to Hosted's blue/green slots or to elapsed time.
+
 The strict shared envelope uses schema `concord.voice-enforcement`, version one,
 canonical generation/command/session/boot UUIDs and decimal-string positive
 BIGINT sequence/revision values. Parse with `BigInt`, never `Number`; enforce the

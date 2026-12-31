@@ -182,16 +182,17 @@ and UDP 49152-49252 for TURN. A test call with fewer ports does not establish
 capacity or a safe minimum for your host. Keep signaling on loopback and
 backing services private.
 
-### Recover from a partial start
+### Recover from a crash or a partial start
 
-If `up` fails before the media plane finishes starting, the media plane can be left stopped or restarting. Then `stop` and a second `up` refuse with "media-plane lacks its exact retired association" or "media-plane has no retirement route". This guard protects voice enforcement, so do not work around it. Remove the containers, fix the cause (often the [port reservation](#reserve-the-media-and-turn-ports)), then start again:
+If the media plane crashes, or the server loses power, voice can stay down: Docker restarts the media plane, but it refuses to start while the crashed process still counts as the owner of voice commands. Run `up` again:
 
 ```bash
-./infrastructure/deploy/concord-selfhost down
 ./infrastructure/deploy/concord-selfhost up
 ```
 
-`down` keeps your volumes, so no data is lost.
+`up` removes the crashed media container, releases its ownership and starts a new one. This can take several minutes, because Docker opens and closes about 2,000 ports. It never does this to a media plane that serves calls. Your volumes stay.
+
+The same applies when an earlier `up` failed before the media plane finished starting. Fix the cause first, often the [port reservation](#reserve-the-media-and-turn-ports). If `up` still refuses with "media-plane lacks its exact retired association" or "media-plane has no retirement route", do not work around this guard, because it protects voice enforcement. Run `down`, which also keeps your volumes, and then `up`.
 
 ## Updating
 

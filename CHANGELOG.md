@@ -32,6 +32,7 @@ belongs in it, and write it if the section has none. Do not edit the
 
 ### Fixed
 
+- **Voice:** After a crash of the voice service or a power cut, voice stayed down until an operator released its ownership record by hand. `concord-selfhost up` now removes the crashed container, releases that record and starts voice again.
 - **Self-Hosted:** On a slower server, `concord-selfhost up` could stop with an error while Docker was still opening the 2,000 voice ports, and `stop` or `update` could fail while Docker was closing them. Starting the voice server now has up to 15 minutes instead of 5, and stopping it has more time too.
 
 ### Security

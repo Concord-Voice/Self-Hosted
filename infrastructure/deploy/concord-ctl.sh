@@ -3016,6 +3016,57 @@ voice_enforcement_rollout_stop_media() {
   done <<<"${inventory#*$'\n'}"
 }
 
+# Self-Hosted only. A crashed media plane loops or stays stopped without a
+# retired association, which the retirement fence refuses for good. Remove its
+# container, as `down` does, so that `up` alone brings voice back. A media plane
+# that serves is never touched: it is healthy, or was and turned unhealthy.
+selfhost_clear_crashed_media() {
+  [[ "$ACTIVITY_HISTORY_CONTRACT_MODE" == selfhost ]] || return 0
+  local project="$SELFHOST_STORAGE_PROJECT_NAME" id state
+  id="$(docker ps -a --no-trunc --filter "label=com.docker.compose.project=$project" \
+    --filter 'label=com.docker.compose.service=media-plane' --format '{{.ID}}')" || return 1
+  [[ -n "$id" ]] || return 0
+  [[ "$id" =~ ^[0-9a-f]{64}$ ]] || return 1
+  state="$(docker inspect --type container \
+    --format '{{.State.Status}}/{{if .State.Health}}{{.State.Health.Status}}{{end}}' "$id")" || return 1
+  case "$state" in
+    restarting/* | running/starting) ;;
+    created/* | exited/* | dead/*)
+      ! voice_enforcement_rollout_association association-read "$project" media-plane \
+        --container-id "$id" --allow-dead >/dev/null 2>&1 || return 0
+      ;;
+    *) return 0 ;;
+  esac
+  echo 'voice-enforcement-rollout: the media-plane crashed or never finished starting; removing its container (this can take several minutes)'
+  # End the restart loop first, so nothing can start between stop and rm.
+  docker update --restart=no "$id" >/dev/null || return 1
+  docker stop -t 45 "$id" >/dev/null || return 1
+  docker rm "$id" >/dev/null || return 1
+}
+
+# A media plane that was killed keeps voice command ownership, and every later
+# one refuses to start. Recovery needs proof that the old process and its workers
+# are gone and cannot restart. Here that proof is that this host has no media
+# container in any state: the workers lived in its PID namespace. The deploy lock
+# keeps it so. Elapsed time is never proof, and `recover` changes only the exact
+# revision and boot read here.
+# ponytail: Self-Hosted runs one media plane on one host. A second media host on
+# the same NATS would need its own proof.
+selfhost_release_orphaned_voice_owner() {
+  [[ "$ACTIVITY_HISTORY_CONTRACT_MODE" == selfhost ]] || return 0
+  local ids owner
+  ids="$(docker ps -a --quiet --filter 'label=com.docker.compose.service=media-plane')" || return 1
+  [[ -z "$ids" ]] || return 0
+  owner="$(control_plane_cli voice-command-owner inspect </dev/null)" || {
+    echo 'voice-enforcement-rollout: cannot read voice command ownership; starting the media-plane without recovery' >&2
+    return 0
+  }
+  [[ "$owner" =~ phase=held\ revision=([1-9][0-9]*)\ node_boot_id=([0-9a-f-]{36})\ receipt=verified ]] || return 0
+  echo 'voice-enforcement-rollout: releasing the voice command ownership of the removed media-plane'
+  control_plane_cli voice-command-owner recover --expected-revision "${BASH_REMATCH[1]}" \
+    --expected-boot-id "${BASH_REMATCH[2]}" --confirm-predecessor-stopped </dev/null || return 1
+}
+
 voice_enforcement_rollout_deploy() {
   [[ $# -eq 0 ]] || {
     echo "Usage: concord-ctl.sh voice-enforcement-rollout deploy" >&2
@@ -3023,6 +3074,7 @@ voice_enforcement_rollout_deploy() {
   }
   local -a restore_pull=()
   [[ ${STAGE_RESTORE_MODE:-0} -eq 0 ]] || restore_pull=(--pull never)
+  selfhost_clear_crashed_media || return 1
   # Refuse an unretirable media slot before the control plane is replaced.
   voice_enforcement_rollout_preflight_media || return 1
 
@@ -3060,6 +3112,7 @@ voice_enforcement_rollout_deploy() {
   # created or started. A single compose up for CP+MP has ambiguous ordering
   # and can leave old sockets unregistered during the handoff.
   voice_enforcement_rollout_stop_media || return 1
+  selfhost_release_orphaned_voice_owner || return 1
   echo "voice-enforcement-rollout: starting the new media-plane"
   echo "voice-enforcement-rollout: waiting for media-plane liveness"
   (cd "$DEPLOY_DIR" && managed_compose_mutate up -d --no-deps --no-build "${restore_pull[@]}" --wait \
