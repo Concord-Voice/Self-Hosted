@@ -477,7 +477,7 @@ Restore accepts only a backup taken by the same release. To restore a backup tak
 
 #### Before the update: keep a rollback point
 
-A rollback needs two things taken together on the previous release: a backup and a copy of the NATS volume. The backup does not include NATS, and the previous release's media plane does not start on NATS state that the new release wrote. As the deploy user, in the install directory:
+A rollback needs two things taken together on the previous release: a backup and a copy of the NATS volume. The backup does not include NATS, and the previous release's media plane does not start on NATS state that the new release wrote. Create `$HOME/rollback` with mode 0700 first. The command below uses `self-hosted_nats-data`, the volume name when the install directory is `self-hosted`. Check yours with `docker volume ls` and change the command if it differs. With a wrong name, Docker makes a new empty volume and the copy is empty. As the deploy user, in the install directory:
 
 ```bash
 ./infrastructure/deploy/concord-selfhost stop
@@ -486,8 +486,6 @@ docker run --rm --entrypoint sh -v self-hosted_nats-data:/data:ro -v "$HOME/roll
 docker start concordvoice-postgres
 ./infrastructure/deploy/concord-selfhost backup
 ```
-
-`self-hosted_nats-data` is the volume name when the install directory is `self-hosted`; `docker volume ls` shows yours. Create `$HOME/rollback` with mode 0700 first.
 
 PostgreSQL is still running after these commands. Run `stop` once more, which takes a few seconds, and then `down` before you switch to the new release. `down` keeps the volumes; never add `-v`. This order worked for v0.6.0 to v0.7.2 on a public test server.
 
