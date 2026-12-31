@@ -46,9 +46,11 @@ An authenticator app can now be replaced without turning MFA off, also with a ba
 - **Voice:** When someone leaves a voice channel or call, the people who stay keep their connection. Before, the server closed the connection of everyone who could see that person's activity badge, and their apps had to reconnect.
 - **Voice:** A stop that arrived while the voice service was still starting was lost, so Docker killed the service after the grace period. The killed service kept its ownership of voice commands, and every later start failed. The service now completes such a stop cleanly. If an earlier process still holds ownership, the log says so and gives the values for the recovery command, which the self-host quickstart now explains.
 - **Voice:** After a crash of the voice service or a power cut, voice stayed down until an operator released its ownership record by hand. `concord-selfhost up` now removes the crashed container, releases that record and starts voice again.
+- **Host Agent:** You can configure a deployment user for restore on a root-owned installation. Restore checks the account and startup files before it stops services.
 
 ### Security
 
+- **Dependencies:** Updated the CI license checker to glob 15.0.14 and minimatch 11.0.26 to address four new vulnerabilities in glob. The server does not contain them.
 - **Self-Hosted:** A submitted feedback screenshot now stops being readable 45 days after its submission, and is then deleted. Its owner can withdraw it earlier with `DELETE /api/v1/feedback/screenshots/:id`. Screenshots that are already older stop being readable as soon as the update runs, and cleanup then deletes them permanently, starting with the first pass. Copy any that you want to keep before you update. The hosted service does not change. ([#867](https://github.com/Concord-Voice/Self-Hosted/issues/867))
 
 ## [0.7.2] - 2026-12-30
