@@ -617,6 +617,14 @@ require_db_roles_secrets() {
     && selfhost_db_roles_require "$SELFHOST_ENV_PATH"
 }
 
+# selfhost-backup owns the durable recovery quarantine and database probe. Load
+# it lazily so read-only verbs retain their existing no-environment behavior.
+require_erasure_recovery_gate() {
+  # shellcheck source=selfhost-backup.sh
+  { declare -F _erasure_recovery_refuse_quarantine >/dev/null || source "$SCRIPT_DIR/selfhost-backup.sh"; } \
+    && _erasure_recovery_refuse_quarantine
+}
+
 # ── Verb dispatch ──────────────────────────────────────────────────────
 
 # The operator remains unprivileged. Never launch a root process from up.
@@ -636,7 +644,7 @@ require_nats_credentials() {
 
 main() {
   case "${1:-}" in
-    up)         require_security_log_boundary && require_db_roles_secrets && require_nats_credentials && guarded_ctl rebuild && authority_lifecycle up ;;
+    up)         require_security_log_boundary && require_db_roles_secrets && require_erasure_recovery_gate && require_nats_credentials && guarded_ctl rebuild && authority_lifecycle up ;;
     activity-history-activate)
       shift
       guarded_ctl activity-history-activate "$@"

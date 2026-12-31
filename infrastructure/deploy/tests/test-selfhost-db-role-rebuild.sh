@@ -43,6 +43,14 @@ done
 
 # Stubs for everything the cut functions call.
 DEPLOY_DIR="$WORK"; CONFIG_ROOT="$WORK"; STAGE_RESTORE_MODE=0
+SCRIPT_DIR="$DEPLOY"
+selfhost_storage_compose() {
+  case "$*" in
+    *'to_regclass('*erasure_media_reclaim_states*) echo 1111 ;;
+    *'FROM public.erasure_media_reclaim_states'*) echo "${REBUILD_SCOPE_STATE:-legacy}" ;;
+    *) return 1 ;;
+  esac
+}
 MIGRATE_RC=0
 selfhost_cp_migrate_and_ensure() { log "migrate-ensure $1"; return "$MIGRATE_RC"; }
 managed_compose_mutate() {
@@ -105,6 +113,13 @@ if declare -F selfhost_cp_db_step >/dev/null; then
   : >"$LOG"; MIGRATE_RC=1; (control_plane_bluegreen_home_back 'fixture') >/dev/null 2>&1; rc=$?; MIGRATE_RC=0
   check "blue/green home back: a failed migrate ends in home-not-ready and starts nothing" \
     '[[ $rc != 0 && "$(calls)" == "migrate-ensure $WORK/.env bluegreen-fail home-not-ready " ]]'
+
+  : >"$LOG"; REBUILD_SCOPE_STATE=scoped activity_history_start_control_plane >/dev/null 2>&1; rc=$?
+  check "scoped state closes the guarded start after migration" \
+    '[[ $rc != 0 && -f "$WORK/.concord-erasure-recovery-quarantine" ]] && grep -q migrate-ensure "$LOG" && ! grep -q "^up " "$LOG"'
+  : >"$LOG"; (voice_enforcement_rollout_deploy) >/dev/null 2>&1; rc=$?
+  check "quarantine stops the next guarded start before migration" \
+    '[[ $rc != 0 ]] && ! grep -qE "migrate-ensure|^up " "$LOG"'
 fi
 
 # --- scoped `rebuild control-plane`: the drained branch ---------------------

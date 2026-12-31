@@ -70,6 +70,48 @@ persists admission before it creates the job. One admission is allowed per
 rolling hour, including when the prior backup later fails or the agent
 restarts. A second request receives 429 `backup_rate_limited`.
 
+### Staged #862 recovery boundary
+
+The wrapper checks PostgreSQL before capture, before replacing the database,
+after import and before control-plane startup. It checks for admissions even
+on releases that predate the journal. Scoped mutations, admitted operations,
+retained audience limits or media reclaim records stop the legacy path.
+A backup or a start that finds them also writes the permanent quarantine.
+An unknown schema or a failed query stops the check. The guarded controller
+uses its normal network, database and migration sequence. It checks the
+marker before migration and the live tables before starting the control
+plane. The standalone binary checks the tables before workers or listeners.
+It cannot see a marker outside its filesystem.
+
+Restore writes `.concord-erasure-recovery-quarantine` in the project root
+before stopping the stack. It blocks normal startup and backup. If a legacy
+restore is interrupted, keep traffic and workers stopped. Correct the failure
+and rerun restore with the same archive or with another verified backup of
+this release. The wrapper verifies every part, writes the digest of that
+archive's manifest into the pending marker, and repeats the database checks and
+authorization cleanup. Only the marker of the running restore can be removed
+after successful teardown. Scoped history replaces it with
+a quarantine that no retry and no other archive can clear. If the wrapper still refuses, preserve
+the artifacts and involve the operator. Never remove a marker by hand.
+An absent marker cannot prove that an older snapshot is complete.
+
+The staged replay verifier requires an independent journal, a sealed cutoff,
+a new writer generation, durable positions and verified consumer results.
+The wrapper has no production witness or release adapter. It cannot reopen a
+scoped restore. Do not use a successful legacy restore, local transaction
+receipt or archive manifest as a substitute for that evidence.
+
+Before a future recovery release may open traffic, the operator must establish
+lineage for every local, off-site, repacked and provider copy, including its
+capture position, component versions, retained object generations, earliest
+deadline and disposal result. A restore stays quarantined when an interior or
+final replay segment is missing, a reservation or outcome is unresolved, a
+hold has no scoped basis, a generation cannot be witnessed, or a legacy binary
+cannot enforce the restored restrictions. Keep inbound traffic, workers and
+external effects closed while reconciling. A failed cleanup remains an
+obligation with its original deadline. Moving or restoring a copy never renews
+that deadline.
+
 ## Restore
 
 Run restore in an exclusive maintenance window. Wait for it to finish before running another lifecycle or restore command against this project.
@@ -81,17 +123,18 @@ Run restore in an exclusive maintenance window. Wait for it to finish before run
 - Its release differs from this install. The release is the git commit in a git checkout, or the content of `VERSION` in an install without git.
 - Its storage mode differs from this install.
 - Its `env` differs from the current `.env` outside `JWT_SECRET`, or either copy has anything other than one `JWT_SECRET=` entry. A backup taken before the database-roles update is the one exception; see [Migrations 000229-000230](#migrations-000229-000230-database-roles).
+- A permanent recovery quarantine is present. A pending marker from an interrupted restore does not block another verified archive. See the [staged recovery boundary](#staged-862-recovery-boundary).
 
 When every check passes, the command:
 
-1. Stops the stack.
+1. Writes the pending recovery marker, then stops the stack.
 2. Replaces `JWT_SECRET` with a new random value while preserving every other `.env` byte.
 3. Starts Redis and Postgres alone.
-4. Runs `pg_restore --clean --if-exists --single-transaction`.
+4. Runs `pg_restore --clean --if-exists --single-transaction`. It checks for scoped account-erasure state before and after this step and stops if there is any.
 5. Revokes every restored active refresh token with a timestamp one hour in the past, so the 30-second grace-recovery path cannot revive it.
 6. Deletes old opaque admin sessions, enrollment and login challenges, step-up grants, WebSocket tickets, recovery-code markers, email verification tokens, and SSO continuation tokens from Redis, plus the cached credential epochs, then verifies none remain. Other Redis state is preserved.
 7. In bundled mode, unpacks the archived MinIO copy into the volume, then replaces the old objects with it.
-8. Removes the selected Compose project's containers and networks while preserving its named volumes.
+8. Removes the selected Compose project's containers and networks while preserving its named volumes, then clears the matching pending marker.
 9. Runs `concord-selfhost up`, then `concord-selfhost health`, as the configured deployment user.
 
 ### Configure a root-owned Host Agent installation
@@ -153,10 +196,14 @@ A restore on an existing host also needs step 7 if you removed the authority's d
 
 ### When restore fails partway
 
-- **The stop or the signing-secret install fails:** nothing was restored and `.env` is unchanged. Fix the failure, then either re-run restore or run `concord-selfhost up` to resume the prior state.
-- **Redis or Postgres startup, `pg_restore`, refresh-token revocation, or Redis cleanup fails:** The stack stays stopped. Even if `pg_restore --single-transaction` left the database unchanged, authorization invalidation is incomplete. Fix the failure and re-run restore; do not run `concord-selfhost up` first.
+- **If stopping the stack or installing the signing secret fails**, the prior data remains in place, and restore clears the marker it wrote. Correct the failure and repeat the restore, or run `concord-selfhost up` to keep the current data. If an earlier restore was already interrupted, its marker stays and normal startup stays blocked.
+- **Redis or Postgres startup, `pg_restore`, refresh-token revocation, or Redis cleanup fails:** The applications stay stopped. Redis and Postgres may be running. Even if `pg_restore --single-transaction` left the database unchanged, authorization invalidation is incomplete. Fix the failure and re-run restore with the same archive or another verified backup of this release; do not run `concord-selfhost up` first.
 - **The MinIO step fails:** the archive is unpacked beside the live objects and swapped in only after it unpacks fully, so a bad stream leaves the old objects in place. The database has already been restored by then. Fix the failure and re-run the same restore before starting the stack.
 - **Compose teardown fails:** restore exits without starting the application. Backing services may still be running. Fix the teardown failure and re-run the same restore before starting the stack.
+- **The account-erasure check finds scoped state:** the applications stay stopped and the marker becomes a quarantine that no retry clears. Keep the artifacts and involve the operator.
+- **The account-erasure check cannot read the database or does not recognize the schema:** the pending marker stays. Fix the cause and re-run restore. If it still refuses, keep the artifacts and involve the operator.
+
+While a restore is pending, `up` and `backup` stop with `an interrupted restore is pending; run restore again with the same archive or another verified backup of this release`. If one archive cannot be restored, use another one. After a permanent quarantine, `up`, `backup` and every restore stop with `erasure recovery quarantine is present; do not start or restore this deployment without independently sealed recovery evidence`.
 
 ## Updating to a release tag
 

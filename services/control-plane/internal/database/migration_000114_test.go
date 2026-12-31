@@ -175,6 +175,10 @@ func TestMigration000114_DownDropsColumnUpRestoresIt(t *testing.T) {
 
 	require.True(t, columnExists(t, tx), "precondition: 000114's up migration must already be applied by SetupTestDB")
 
+	// Migration 000295 installs a trigger on storage_backend. Reverse that
+	// dependency first, just as an ordered downgrade would, without CASCADE.
+	_, err = tx.Exec(migrationReadFile(t, "../../migrations/000295_erasure_media_reclaim.down.sql"))
+	require.NoError(t, err)
 	_, err = tx.Exec(downSQL)
 	require.NoError(t, err)
 	assert.False(t, columnExists(t, tx), "the down migration is the entire reversal — there is no CHECK or index to also drop")
@@ -182,4 +186,8 @@ func TestMigration000114_DownDropsColumnUpRestoresIt(t *testing.T) {
 	_, err = tx.Exec(upSQL)
 	require.NoError(t, err)
 	assert.True(t, columnExists(t, tx), "re-applying the up migration (ADD COLUMN IF NOT EXISTS) must be idempotent")
+	_, err = tx.Exec(upSQL)
+	require.NoError(t, err, "a second application of 000114 must succeed")
+	_, err = tx.Exec(migrationReadFile(t, "../../migrations/000295_erasure_media_reclaim.up.sql"))
+	require.NoError(t, err, "the restored column must support the media identity trigger")
 }

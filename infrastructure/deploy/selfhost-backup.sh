@@ -14,10 +14,139 @@ readonly BACKUP_PG_SERVICE=postgres
 readonly BACKUP_HELPER_IMAGE=concordvoice-postgres:16-alpine
 readonly BACKUP_MAX_ARCHIVES=24
 readonly BACKUP_RESERVE_BYTES=$((1024 * 1024 * 1024))
+readonly ERASURE_RECOVERY_QUARANTINE_NAME='.concord-erasure-recovery-quarantine'
 
 _backup_fail() { printf 'selfhost-backup: %s\n' "$1" >&2; return 1; }
 _backup_is_root() { [[ "$(id -u)" == 0 ]]; }  # seam the tests replace
 _backup_owner_uid() { stat -c %u -- "$1"; }   # seam the tests replace
+
+# The erasure journal has no production witness adapter yet, so a local marker
+# can only close a deployment. Its absence never proves a restore safe, and
+# every legacy capture or opening checks the database directly. The marker has
+# two forms: a pending restore, which any verified archive may finish, and a
+# permanent quarantine, which this wrapper never clears.
+_erasure_recovery_quarantine_path() { printf '%s/%s\n' "$PROJECT_ROOT" "$ERASURE_RECOVERY_QUARANTINE_NAME"; }
+
+_erasure_recovery_quarantine_present() {
+  local path
+  path="$(_erasure_recovery_quarantine_path)" || return 1
+  [[ -e "$path" || -L "$path" ]]
+}
+
+# A pending marker names the manifest of the restore that wrote it. Any fully
+# verified archive may take it over, because that restore repeats both database
+# checks. A scoped observation replaces it with a hard quarantine, which no
+# archive can take over.
+_erasure_recovery_is_pending() {
+  local path="$1" record
+  [[ -f "$path" && ! -L "$path" ]] || return 1
+  record="$(head -c 128 -- "$path" | tr '\0' '?')" || return 1
+  [[ "$record" =~ ^pending-restore\ [[:xdigit:]]{64}$ ]]
+}
+
+_erasure_recovery_pending_matches() {
+  local path="$1" digest="$2"
+  [[ -f "$path" && ! -L "$path" && "$digest" =~ ^[[:xdigit:]]{64}$ ]] &&
+    printf 'pending-restore %s\n' "$digest" | cmp -s - "$path"
+}
+
+_erasure_recovery_quarantine() {
+  local path stage digest="$1" replace=false record='Erasure recovery requires independently sealed verification before startup.'
+  path="$(_erasure_recovery_quarantine_path)" || return 1
+  if [[ -n "$digest" ]]; then
+    [[ "$digest" =~ ^[[:xdigit:]]{64}$ ]] || return 1
+    if _erasure_recovery_quarantine_present; then
+      _erasure_recovery_is_pending "$path" || { _erasure_recovery_refuse_quarantine; return 1; }
+      replace=true
+    fi
+    record="pending-restore $digest"
+  fi
+  [[ -n "$digest" ]] || replace=true
+  stage="$(umask 077; mktemp "$PROJECT_ROOT/.concord-erasure-recovery-quarantine.XXXXXX")" || {
+    _backup_fail 'cannot persist the erasure recovery quarantine'
+    return 1
+  }
+  if ! printf '%s\n' "$record" >"$stage" ||
+      { [[ "$replace" == false ]] && ! ln -T -- "$stage" "$path"; } ||
+      { [[ "$replace" == true ]] && ! mv -fT -- "$stage" "$path"; }; then
+    rm -f -- "$stage"
+    _backup_fail 'cannot persist the erasure recovery quarantine'
+    return 1
+  fi
+  rm -f -- "$stage"
+}
+
+_erasure_recovery_clear_quarantine() {
+  local path
+  path="$(_erasure_recovery_quarantine_path)" || return 1
+  _erasure_recovery_pending_matches "$path" "$1" || {
+    _backup_fail 'restore marker changed during recovery, keeping applications stopped'
+    return 1
+  }
+  rm -f -- "$path" || {
+    _backup_fail 'cannot clear the erasure recovery quarantine after verification'
+    return 1
+  }
+}
+
+_erasure_recovery_refuse_quarantine() {
+  _erasure_recovery_quarantine_present || return 0
+  if _erasure_recovery_is_pending "$(_erasure_recovery_quarantine_path)"; then
+    _backup_fail 'an interrupted restore is pending; run restore again with the same archive or another verified backup of this release'
+    return 1
+  fi
+  _backup_fail 'erasure recovery quarantine is present; do not start or restore this deployment without independently sealed recovery evidence'
+  return 1
+}
+
+# Admissions start at 273, before the journal or reclaim tables exist.
+# Use only fixed predicates for each shipped schema prefix. Empty or
+# unexpected probe results never establish a legacy deployment.
+_erasure_recovery_live_scope() {
+  local relations state predicate
+  relations="$(compose exec -T "$BACKUP_PG_SERVICE" psql -X -U concord -d concord -v ON_ERROR_STOP=1 -Atc \
+    "SELECT (to_regclass('public.erasure_history_operations') IS NOT NULL)::int::text ||
+            (to_regclass('public.erasure_history_item_audience_limits') IS NOT NULL)::int::text ||
+            (to_regclass('public.erasure_history_mutations') IS NOT NULL)::int::text ||
+            (to_regclass('public.erasure_media_reclaim_states') IS NOT NULL)::int::text")" || {
+      _backup_fail 'cannot inspect the erasure history schema'
+      return 1
+    }
+  case "$relations" in
+    0000) printf '%s\n' legacy; return 0 ;;
+    1000|1100|1110|1111) ;;
+    *) _backup_fail 'erasure history schema is incomplete or unknown'; return 1 ;;
+  esac
+  predicate='EXISTS (SELECT 1 FROM public.erasure_history_operations WHERE admitted_at IS NOT NULL)'
+  if [[ "$relations" == 11* ]]; then
+    predicate+=' OR EXISTS (SELECT 1 FROM public.erasure_history_item_audience_limits)'
+  fi
+  if [[ "$relations" == 111* ]]; then
+    predicate+=' OR EXISTS (SELECT 1 FROM public.erasure_history_mutations)'
+  fi
+  if [[ "$relations" == 1111 ]]; then
+    predicate+=' OR EXISTS (SELECT 1 FROM public.erasure_media_reclaim_states)'
+  fi
+  state="$(compose exec -T "$BACKUP_PG_SERVICE" psql -X -U concord -d concord -v ON_ERROR_STOP=1 -Atc \
+    "SELECT CASE WHEN $predicate THEN 'scoped' ELSE 'legacy' END")" || {
+      _backup_fail 'cannot determine whether the database contains scoped erasure history'
+      return 1
+    }
+  [[ "$state" == legacy || "$state" == scoped ]] || {
+    _backup_fail 'erasure history probe returned an invalid result'
+    return 1
+  }
+  printf '%s\n' "$state"
+}
+
+_erasure_recovery_require_legacy() {
+  local state
+  state="$(_erasure_recovery_live_scope)" || return 1
+  [[ "$state" == legacy ]] && return 0
+  _erasure_recovery_quarantine '' || return 1
+  _backup_fail 'scoped erasure history is unsupported without independently sealed recovery evidence; deployment remains closed'
+  return 1
+}
 
 # In a standalone checkout the deploy owner starts the application. The Host
 # Agent must keep that directory root-owned, so only a separate local setting
@@ -209,6 +338,8 @@ _backup_run() {
   [[ -f "$PROJECT_ROOT/.env" ]] || { _backup_fail 'no .env: nothing installed to back up'; return 1; }
   _backup_prepare_dir "$out" || return 1
   _backup_admit "$out" || return 1
+  _erasure_recovery_refuse_quarantine || return 1
+  _erasure_recovery_require_legacy || return 1
   stage="$(umask 077; mktemp -d "$out/.staging.XXXXXX")" || { _backup_fail 'cannot create staging'; return 1; }
   local rc=0
   _backup_body "$out" "$stage" "$release" || rc=$?
@@ -506,7 +637,7 @@ _restore_purge_redis_authority() {
 }
 
 _restore_body() {
-  local archive="$1" stage="$2" release="$3" i staged_env=''
+  local archive="$1" stage="$2" release="$3" i staged_env='' digest inherited=false
   # One read of the archive: only a top-level directory and the known parts as
   # regular files are accepted, and each is written by name, never by path.
   python3 - "$archive" "$stage" <<'PY' || { _backup_fail 'archive is not a Concord backup'; return 1; }
@@ -529,6 +660,9 @@ except (OSError, tarfile.TarError, EOFError):
     sys.exit(1)
 PY
   _restore_verify "$stage" "$release" "$SELFHOST_STORAGE_MODE_RESOLVED" || return 1
+  digest="$(sha256sum <"$stage/manifest.json")" || return 1
+  digest="${digest%% *}"
+  [[ "$digest" =~ ^[[:xdigit:]]{64}$ ]] || return 1
   staged_env="$(umask 077; mktemp "$PROJECT_ROOT/.env.restore.XXXXXX")" || {
     _backup_fail 'cannot stage the restored environment'
     return 1
@@ -538,11 +672,17 @@ PY
     return 1
   }
 
+  # Persist quarantine before the first restore-side state transition. It is
+  # removed only after direct checks prove both the replaced and restored
+  # databases are legacy; it is never a success receipt.
+  _erasure_recovery_quarantine_present && inherited=true
+  _erasure_recovery_quarantine "$digest" || { rm -f -- "$staged_env"; return 1; }
+
   echo 'Stopping the stack...'
-  compose stop || { rm -f -- "$staged_env"; _backup_fail 'stop failed; nothing was restored'; return 1; }
+  compose stop || { rm -f -- "$staged_env"; _restore_unchanged "$digest" "$inherited" 'stop failed; nothing was restored'; return 1; }
   echo 'Rotating the signing secret...'
   mv -f -- "$staged_env" "$PROJECT_ROOT/.env" \
-    || { rm -f -- "$staged_env"; _restore_stopped 'cannot install the new signing secret'; return 1; }
+    || { rm -f -- "$staged_env"; _restore_unchanged "$digest" "$inherited" 'cannot install the new signing secret'; return 1; }
   staged_env=''
   _restore_start_redis || return 1
   echo 'Restoring the database...'
@@ -552,10 +692,12 @@ PY
     (( i < 30 )) || { _restore_auth_incomplete 'postgres did not become ready before authorization cleanup'; return 1; }
     sleep 2
   done
+  _erasure_recovery_require_legacy || return 1
   # --single-transaction: a failed restore leaves the database as it was.
   compose exec -T "$BACKUP_PG_SERVICE" pg_restore -U concord -d concord --clean --if-exists \
     --no-owner --single-transaction <"$stage/postgres.dump" \
     || { _restore_auth_incomplete 'pg_restore failed; the database is unchanged but authorization cleanup did not run'; return 1; }
+  _erasure_recovery_require_legacy || return 1
   # An older backup can revive a refresh token revoked after it was taken.
   # Use a past timestamp so the 30-second grace-refresh path cannot recover it.
   compose exec -T "$BACKUP_PG_SERVICE" psql -U concord -d concord -v ON_ERROR_STOP=1 \
@@ -585,6 +727,9 @@ PY
     || { _restore_incomplete 'cannot remove restore containers before guarded startup. Backing services may remain'; return 1; }
   if (( RESTORE_AGENT )); then
     _restore_prepare_proxy || { _restore_incomplete 'cannot prepare the services network before startup'; return 1; }
+  fi
+  _erasure_recovery_clear_quarantine "$digest" || return 1
+  if (( RESTORE_AGENT )); then
     # Guarded up acquires this same lock itself. Do not bypass its checks.
     exec 9<&-
   fi
@@ -594,23 +739,28 @@ PY
   echo 'Restore complete. Every user must sign in again. Password, MFA, key, invite and ownership-transfer changes made after this backup were rolled back; re-apply them (see the restore runbook).'
 }
 
-# _restore_stopped MSG — a pre-restore failure left the prior authorization
-# state intact, so the operator can resume it.
-_restore_stopped() {
-  _backup_fail "$1"
-  printf 'selfhost-backup: the stack is stopped; run concord-selfhost up to resume the prior state\n' >&2
+# _restore_unchanged DIGEST INHERITED MSG — this run failed before it changed
+# any state. Clear only the marker it created; an inherited marker still
+# describes an earlier interrupted restore and keeps normal startup blocked.
+_restore_unchanged() {
+  _backup_fail "$3"
+  if [[ "$2" == false ]] && _erasure_recovery_clear_quarantine "$1"; then
+    printf 'selfhost-backup: this restore changed no data. Services may be stopped; retry restore, or run concord-selfhost up to keep the current data\n' >&2
+  else
+    printf 'selfhost-backup: an interrupted restore is still pending; DO NOT run concord-selfhost up; re-run restore with the same archive or another verified backup of this release\n' >&2
+  fi
 }
 
 # _restore_auth_incomplete MSG — JWT rotation or database restore has started,
 # but its matching opaque authorization cleanup did not complete.
 _restore_auth_incomplete() {
   _backup_fail "$1"
-  printf 'selfhost-backup: authorization invalidation is incomplete; DO NOT run concord-selfhost up; fix the failure and re-run restore\n' >&2
+  printf 'selfhost-backup: authorization invalidation is incomplete; DO NOT run concord-selfhost up; fix the failure and re-run restore with the same archive or another verified backup of this release\n' >&2
 }
 
 # _restore_incomplete MSG — persistent state has changed but the restore did
 # not reach its completed state.
 _restore_incomplete() {
   _backup_fail "$1"
-  printf 'selfhost-backup: the stack is stopped; the restore is incomplete; DO NOT run concord-selfhost up; fix the failure and re-run restore\n' >&2
+  printf 'selfhost-backup: the stack is stopped; the restore is incomplete; DO NOT run concord-selfhost up; fix the failure and re-run restore with the same archive or another verified backup of this release\n' >&2
 }
