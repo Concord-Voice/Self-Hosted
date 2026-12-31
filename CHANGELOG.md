@@ -30,13 +30,16 @@ belongs in it, and write it if the section has none. Do not edit the
 
 ## [Prerelease]
 
+### Fixed
+
+- **Voice:** After a crash of the voice service or a power cut, voice stayed down until an operator released its ownership record by hand. `concord-selfhost up` now removes the crashed container, releases that record and starts voice again.
+
 ## [0.7.2] - 2026-12-30
 
 This is the first published release with the [0.7.0 changes](https://github.com/Concord-Voice/Self-Hosted/blob/v0.7.2/CHANGELOG.md#070---2026-12-30), because the installation tests of 0.7.0 and 0.7.1 found the problems fixed in 0.7.1 and here. Sign-in can now work without the app ever sending the password: an account moves over at its next sign-in with Concord Desktop 0.7.0 or the matching phone app, and older apps can no longer sign in to it after that. Before you upgrade from 0.6.0, follow the upgrade steps in the self-host quickstart: keep a backup and a copy of the NATS volume (the only way back), run the one root command for the message broker, and note that new accounts now need a one-time invite.
 
 ### Fixed
 
-- **Voice:** After a crash of the voice service or a power cut, voice stayed down until an operator released its ownership record by hand. `concord-selfhost up` now removes the crashed container, releases that record and starts voice again.
 - **Self-Hosted:** On a slower server, `concord-selfhost up` could stop with an error while Docker was still opening the 2,000 voice ports, and `stop` or `update` could fail while Docker was closing them. Starting the voice server now has up to 15 minutes instead of 5, and stopping it has more time too.
 
 ### Security

@@ -628,7 +628,11 @@ require_nats_credentials() {
 
 main() {
   case "${1:-}" in
-    up)         require_security_log_boundary && require_db_roles_secrets && require_nats_credentials && guarded_ctl rebuild && authority_lifecycle up ;;
+    up)         require_security_log_boundary && require_db_roles_secrets && require_nats_credentials || return
+                # Docker answers no question about a container whose ports it
+                # opens or closes, so the next step can block without output.
+                echo 'Checking the containers. This can take 10 minutes without output while Docker opens or closes the voice ports. Let it finish.'
+                guarded_ctl rebuild && authority_lifecycle up ;;
     activity-history-activate)
       shift
       guarded_ctl activity-history-activate "$@"
