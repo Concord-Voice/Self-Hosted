@@ -30,6 +30,14 @@ belongs in it, and write it if the section has none. Do not edit the
 
 ## [Prerelease]
 
+### Fixed
+
+- **Self-Hosted:** On a slower server, `concord-selfhost up` could stop with an error while Docker was still opening the 2,000 voice ports, and `stop` or `update` could fail while Docker was closing them. Starting the voice server now has up to 15 minutes instead of 5, and stopping it has more time too.
+
+### Security
+
+- **Voice server:** The WebSocket library `ws` is now 8.23.4, which fixes two denial-of-service problems (GHSA-8862-65x6-997w and GHSA-25qv-j4h4-x525).
+
 ## [0.7.1] - 2026-12-30
 
 This is the first published release with the [0.7.0 changes](https://github.com/Concord-Voice/Self-Hosted/blob/v0.7.1/CHANGELOG.md#070---2026-12-30), because the installation test of 0.7.0 found the problem fixed here. Sign-in can now work without the app ever sending the password: an account moves over at its next sign-in with Concord Desktop 0.7.0 or the matching phone app, and older apps can no longer sign in to it after that. Before you upgrade from 0.6.0, follow the upgrade steps in the self-host quickstart: keep a backup and a copy of the NATS volume (the only way back), run the one root command for the message broker, and note that new accounts now need a one-time invite.
