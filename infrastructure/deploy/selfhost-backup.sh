@@ -66,7 +66,9 @@ _erasure_recovery_quarantine() {
     _backup_fail 'cannot persist the erasure recovery quarantine'
     return 1
   }
-  if ! printf '%s\n' "$record" >"$stage" ||
+  # Restore runs as root, but the deploy user must read the marker: one it can't
+  # read counts as the permanent form. It holds no secret.
+  if ! printf '%s\n' "$record" >"$stage" || ! chmod 0644 -- "$stage" ||
       { [[ "$replace" == false ]] && ! ln -T -- "$stage" "$path"; } ||
       { [[ "$replace" == true ]] && ! mv -fT -- "$stage" "$path"; }; then
     rm -f -- "$stage"

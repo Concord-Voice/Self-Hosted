@@ -280,6 +280,14 @@ The update from v0.6.0 to v0.7.2 [passed](selfhost-release.md#v072-acceptance) o
 - On a slow server, v0.6.0's `stop` can fail before the update, because closing the 2,000 voice ports takes longer than it waits. The server then stays on v0.6.0 with its data. To be safe, run `backup` while the server still runs, before you try `stop`. If `stop` fails, run `down`, which keeps the volumes (never add `-v`), then make the [copy of the NATS volume](selfhost-backup-restore.md#before-the-update-keep-a-rollback-point) before you start v0.7.2. This order is not tested. The backup and the NATS copy are then not from the same moment, so they are a weaker rollback point.
 - If accounts are bound to an account authority, keep the four `ACCOUNT_AUTHORITY_*` variables set. The first start stops without them.
 
+The update from v0.7.2 to v1.0.0 needs no new key or secret before it starts. Do or check these things first:
+
+- Keep a rollback point: a backup plus a copy of the NATS volume ([how](selfhost-backup-restore.md#before-the-update-keep-a-rollback-point)). After v1.0.0 has started once, the way back is to restore that rollback point with v0.7.2 in a fresh database, which loses everything newer. v1.0.0 refuses a v0.7.2 backup.
+- Administrator and moderation audit records now end 45 days after the event, and older ones go from the first start. Before the update, copy out what an open case still needs.
+- After the update, `backup` and the next `update` are refused, and `health` warns `backup_key_missing`, until you [set up the backup key](selfhost-backup-restore.md#set-up-the-backup-key). Do it when you no longer expect to go back: `backup-key confirm` also encrypts the older backups in `./backups`, keeps the newest seven and deletes any that are 30 days old.
+- Update the Host Agent package too, if you use it. The older one does not know encrypted backups.
+- Ask everyone to update to Concord Desktop 1.0.0.
+
 ### Trusted proxy gateway provenance
 
 For a verified release carrying this source contract, the installer owns the

@@ -45,6 +45,7 @@ An authenticator app can now be replaced without turning MFA off, also with a ba
 ### Fixed
 
 - **Backup and recovery:** Restore and migration `000296` now set the database grants explicitly.
+- **Backup and recovery:** After an interrupted restore, `up` and `backup` now tell the deployment user to run the restore again. Before, they said that the server must not be started again.
 - **MFA:** Removing a passkey or security key now emails the account.
 - **MFA:** Closing the app while a phone code was being sent or checked could block that phone number for a day. The server now finishes the request.
 - **Phone verification:** A phone number that the server does not accept is now refused before your second factor is checked, so it no longer uses up a backup code.
