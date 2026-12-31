@@ -441,3 +441,32 @@ func TestOverlappingRefusedEmailActivationsLeaveNothingOn(t *testing.T) {
 	require.Empty(t, mfaMethodsOf(t, ts, user.ID))
 	require.Zero(t, ts.Redis.Exists(t.Context(), key).Val(), "the refused method is taken back")
 }
+
+// The finish answer says what was registered, and a token refresh during the
+// ceremony does not end it.
+func TestSecurityKeyRegistrationReportsWhatItRegistered(t *testing.T) {
+	const fallbackURL = "/api/v1/mfa/webauthn/register/fallback"
+	for _, fallback := range []bool{false, true} {
+		t.Run(map[bool]string{false: "passkey", true: "fallback"}[fallback], func(t *testing.T) {
+			ts := setupTS(t)
+			user := ts.CreateTestUser(t, "fencekind")
+			access, session := tokensOf(t, passwordLogin(ts, user))
+			begun := ts.DoRequest(http.MethodPost, urlWebAuthnRegBegin,
+				map[string]any{"password": testPassword, "allow_passkey_login": true}, testhelpers.AuthHeaders(access))
+			require.Equal(t, http.StatusOK, begun.Code, begun.Body.String())
+			access, _ = tokensOf(t, refreshWith(ts, session))
+			if fallback {
+				begun = ts.DoRequest(http.MethodPost, fallbackURL, nil, testhelpers.AuthHeaders(access))
+				require.Equal(t, http.StatusOK, begun.Code, begun.Body.String())
+			}
+
+			finish := newSoftKey(t, "kind").finish(t, ts, access, begun)
+
+			require.Equal(t, http.StatusOK, finish.Code, finish.Body.String())
+			body := jsonBody(t, finish)
+			require.Equal(t, fallback, body["downgraded_from_passkey"])
+			require.Equal(t, !fallback, body["is_passkey"])
+			require.Equal(t, map[bool]string{false: "passkey", true: "hardware"}[fallback], body["credential_type"])
+		})
+	}
+}

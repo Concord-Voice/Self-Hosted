@@ -129,7 +129,7 @@ func TestBackupEmailsLifecycleAndPrimaryChange(t *testing.T) {
 	// Seed deterministic code for b1 and test wrong code + valid verify.
 	verifyKey := "backup_email_verify:" + addBody.ID
 	require.NoError(t, ts.Redis.Set(ctx, verifyKey, fmt.Sprintf("%s:%s:%s", user.ID, b1, sha256HexTest("654321")), 10*time.Minute).Err())
-	assert.Equal(t, http.StatusUnauthorized, doAuthedJSONReq(t, ts, http.MethodPost, "/api/v1/mfa/backup-emails/"+addBody.ID+"/verify", user.AccessToken, `{"code":"000000"}`).Code)
+	assert.Equal(t, http.StatusBadRequest, doAuthedJSONReq(t, ts, http.MethodPost, "/api/v1/mfa/backup-emails/"+addBody.ID+"/verify", user.AccessToken, `{"code":"000000"}`).Code)
 	assert.Equal(t, http.StatusOK, doAuthedJSONReq(t, ts, http.MethodPost, "/api/v1/mfa/backup-emails/"+addBody.ID+"/verify", user.AccessToken, `{"code":"654321"}`).Code)
 
 	// Verify list returns the verified backup email.
@@ -187,7 +187,7 @@ func TestBackupEmailsLifecycleAndPrimaryChange(t *testing.T) {
 	assert.Equal(t, http.StatusBadRequest, doAuthedJSONReq(t, ts, http.MethodPost, "/api/v1/users/me/email/confirm", user.AccessToken, `{"change_id":"`+uuid.NewString()+`","code":"123456"}`).Code)
 
 	require.NoError(t, ts.Redis.Set(ctx, "primary_email_change:"+beginBody.ChangeID, fmt.Sprintf("%s:%s:%s", user.ID, newPrimary, sha256HexTest("246810")), 10*time.Minute).Err())
-	assert.Equal(t, http.StatusUnauthorized, doAuthedJSONReq(t, ts, http.MethodPost, "/api/v1/users/me/email/confirm", user.AccessToken, `{"change_id":"`+beginBody.ChangeID+`","code":"999999"}`).Code)
+	assert.Equal(t, http.StatusBadRequest, doAuthedJSONReq(t, ts, http.MethodPost, "/api/v1/users/me/email/confirm", user.AccessToken, `{"change_id":"`+beginBody.ChangeID+`","code":"999999"}`).Code)
 
 	confirmW := doAuthedJSONReq(t, ts, http.MethodPost, "/api/v1/users/me/email/confirm", user.AccessToken, `{"change_id":"`+beginBody.ChangeID+`","code":"246810"}`)
 	require.Equal(t, http.StatusOK, confirmW.Code, confirmW.Body.String())

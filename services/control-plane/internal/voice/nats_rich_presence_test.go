@@ -514,6 +514,8 @@ func TestVoiceLifecycle_ComposedServerRichPresenceWireJoinMoveLeave(t *testing.T
 	newClear := waitForVoiceWireType(t, newConn, "rich_presence_clear")
 	require.Equal(t, sender.ID, newClear.Data["user_id"])
 	require.Equal(t, string(presence.CategoryServerVoice), newClear.Data["category"])
+	// The viewer who stays keeps the same connection.
+	synchronizeVoiceWireClient(t, newConn)
 	requireNoVoiceWireType(t, outsiderConn, "rich_presence_update")
 }
 
@@ -861,6 +863,8 @@ func TestVoiceLifecycle_ComposedPrivateRichPresenceWireJoinLeaveEnd(t *testing.T
 	callerClear := waitForVoiceWireType(t, peerConn, "rich_presence_clear")
 	require.Equal(t, caller.ID, callerClear.Data["user_id"])
 	require.Equal(t, string(presence.CategoryPrivateCall), callerClear.Data["category"])
+	// The person still in the call keeps the same connection.
+	synchronizeVoiceWireClient(t, peerConn)
 
 	endedAt := callerLeftAt.Add(time.Microsecond)
 	sub.HandleRoomEmpty(mustJSON(t, map[string]interface{}{
