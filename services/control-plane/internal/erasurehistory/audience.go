@@ -32,13 +32,13 @@ func checkFormats(ctx context.Context, tx *sql.Tx, user uuid.UUID) error {
 }
 
 const channelItems = `INSERT INTO erasure_history_items(operation_id,kind,item_id,context_id,server_id,epoch,authored)
- SELECT $1,'channel',m.id,m.channel_id,c.server_id,m.key_version,m.user_id=$3
+ SELECT $1,'channel',m.id,m.channel_id,c.server_id,m.key_version,m.user_id IS NOT DISTINCT FROM $3
  FROM messages m JOIN channels c ON c.id=m.channel_id
  WHERE m.channel_id=$2 AND (m.user_id=$3 OR EXISTS (
   SELECT FROM message_attachments a JOIN media_files f ON f.id=a.file_id WHERE a.message_id=m.id AND f.uploader_id=$3))
  LIMIT $4`
 const dmItems = `INSERT INTO erasure_history_items(operation_id,kind,item_id,context_id,epoch,authored)
- SELECT $1,'dm',m.id,m.conversation_id,m.key_version,m.user_id=$3
+ SELECT $1,'dm',m.id,m.conversation_id,m.key_version,m.user_id IS NOT DISTINCT FROM $3
  FROM dm_messages m WHERE m.conversation_id=$2 AND (m.user_id=$3 OR EXISTS (
   SELECT FROM dm_message_attachments a JOIN media_files f ON f.id=a.file_id WHERE a.message_id=m.id AND f.uploader_id=$3))
  LIMIT $4`

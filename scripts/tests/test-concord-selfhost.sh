@@ -31,6 +31,7 @@ chmod 0400 "$CONCORD_DB_DIR/secrets/owner-password" "$CONCORD_DB_DIR/secrets/own
 DB_ROLES_ENV_LINES="$(printf '%s=owner-password-in-secret-file\n%s=%s' POSTGRES_PASSWORD \
   POSTGRES_APP_PASSWORD "$(printf 'c%.0s' {1..64})")"
 copy_db_roles_helper() { # $1 = fixture root
+  cp "$ROOT/infrastructure/deploy/selfhost-backup.sh" "$1/infrastructure/deploy/"
   cp "$ROOT/infrastructure/deploy/selfhost-db-roles.sh" "$ROOT/infrastructure/deploy/selfhost-scram-verifier.py" \
     "$1/infrastructure/deploy/"
   # This wrapper suite checks ordering and refusal. The real certificate
@@ -215,6 +216,20 @@ if [[ $rc -ne 0 && ! -s "$STUB/ctl.log" && "$up_err" == *'selfhost-nats-credenti
   pass "up requires provisioned broker identities before rebuild"
 else
   fail "up did not refuse missing credentials before rebuild"
+fi
+
+# A pending recovery must stop up before the guarded rebuild.
+: >"$STUB/ctl.log"
+marker="$SIMPLE_ROOT/.concord-erasure-recovery-quarantine"
+: >"$marker"
+up_err=$( PATH="$STUB:$PATH" SELFHOST_CTL_LOG="$STUB/ctl.log" \
+  CONCORD_CTL_OVERRIDE="$STUB/concord-ctl" bash "$TARGET" up 2>&1 >/dev/null )
+rc=$?
+mv "$marker" "$STUB/observed-quarantine"
+if [[ $rc -ne 0 && ! -s "$STUB/ctl.log" && "$up_err" == *"erasure recovery quarantine is present"* ]]; then
+  pass "up refuses an erasure quarantine before rebuild"
+else
+  fail "up did not honor the erasure quarantine"
 fi
 
 # ── Test 1b (#3561): 'up' refuses a missing security-event log root ────
@@ -1104,6 +1119,8 @@ if [[ "${1:-}" == compose ]]; then
       # which reads the stored login state and sends ALTER ROLE on stdin.
       case " ${args[*]:i} " in
         ' exec -T postgres pg_isready '*) exit 0 ;;
+        ' exec -T postgres psql '*'to_regclass('*'erasure_media_reclaim_states'*) echo 1111; exit 0 ;;
+        ' exec -T postgres psql '*'FROM public.erasure_media_reclaim_states'*) echo legacy; exit 0 ;;
         ' exec -T postgres psql '*' -At ') cat >/dev/null; printf 'false \n'; exit 0 ;;
         ' exec -T postgres psql '*) cat >/dev/null; exit 0 ;;
       esac ;;

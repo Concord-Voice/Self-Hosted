@@ -223,6 +223,14 @@ func runControlPlane() (runErr error) {
 	); err != nil {
 		return fmt.Errorf("run migrations: %w", err)
 	}
+	// Reject a recovered scoped writer even when started without the
+	// deployment wrapper. No production witness or release adapter exists.
+	scopeCtx, cancelScope := context.WithTimeout(context.Background(), migrationsStatusBudget)
+	err = verifyLegacyErasureState(scopeCtx, db)
+	cancelScope()
+	if err != nil {
+		return err
+	}
 	serverIdentity, err := ensureServerIdentity(db, authorityConfig, log.Logger)
 	if err != nil {
 		return fmt.Errorf("prepare the server identity: %w", err)
@@ -1145,6 +1153,22 @@ func startActivityHistoryWorkers(
 		}(worker)
 	}
 	return group.Wait
+}
+
+// verifyLegacyErasureState keeps unverified history closed before workers
+// or listeners start. A production recovery witness is still unavailable.
+func verifyLegacyErasureState(ctx context.Context, db *sql.DB) error {
+	var pending bool
+	if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT FROM erasure_history_mutations)
+        OR EXISTS(SELECT FROM erasure_history_operations WHERE admitted_at IS NOT NULL)
+        OR EXISTS(SELECT FROM erasure_history_item_audience_limits)
+        OR EXISTS(SELECT FROM erasure_media_reclaim_states)`).Scan(&pending); err != nil {
+		return fmt.Errorf("verify erasure recovery state: %w", err)
+	}
+	if pending {
+		return fmt.Errorf("scoped erasure recovery requires independent verification before startup")
+	}
+	return nil
 }
 
 // ensureServerIdentity creates the server's credential identity on the first

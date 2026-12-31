@@ -30,12 +30,16 @@ belongs in it, and write it if the section has none. Do not edit the
 
 ## [Prerelease]
 
-An authenticator app can now be replaced without turning MFA off, also with a backup code if the app is lost. Self-hosted servers now delete a submitted feedback screenshot 45 days after its submission. People who stay in a voice channel or call no longer lose their server connection for a moment when someone else leaves.
+An authenticator app can now be replaced without turning MFA off, also with a backup code if the app is lost. Self-hosted servers now delete a submitted feedback screenshot 45 days after its submission. People who stay in a voice channel or call no longer lose their server connection for a moment when someone else leaves. Restoring a backup is safer around account erasure: a server that holds staged erasure records refuses a backup, restore or rebuild that would lose them, and an interrupted restore can be retried with another verified backup.
 
 ### Added
 
 - **Security:** Added replacement of an authenticator app without turning MFA off, through `POST /api/v1/mfa/totp/rotate/{send-code,begin,finish}`. It takes the password and a passkey or security key, or, on an account that has neither, the password and the current code, a backup code, or an enabled email or phone code. `send-code` needs the password too, and a request repeated after a phone code was approved needs that same code. The old app works until the new one is confirmed. A replacement approved by a backup, email or phone code raises a medium security event. Also added a name and use times for the authenticator app (migration `000290`, `PATCH /api/v1/mfa/totp`), `POST /api/v1/mfa/totp/reveal` (password and current code), one registration for passkeys and security keys (`allow_passkey_login`), and `POST /api/v1/mfa/webauthn/register/fallback`, which continues a passkey registration as a security key once and needs the `challenge` that `register/begin` returned. Desktop 0.7.0 does not send the `send-code` password or this `challenge`, so update the app to use those two steps. Replacing or revealing the authenticator app emails the account. The steps in 0.7.0 for swapping your only factor are no longer needed for an authenticator app.
 - **Phone verification:** Set `PHONE_MFA_US_NUMBERS_ONLY=true` to refuse numbers outside the United States when someone adds a phone, on all phone routes. The Twilio country block covers text and voice only. It is off by default. Turn phone verification off before you change it, as with every phone setting, or the control plane does not start.
+
+### Changed
+
+- **Backup and recovery:** Backup, restore, control-plane rebuild and server start now refuse to run when the database holds staged account-erasure records or, in the self-host wrapper, when a recovery marker is present. An interrupted restore can be retried with the same archive or another verified backup of the same release. The erasure choice itself stays disabled, so a server without staged records is not affected. [#911](https://github.com/Concord-Voice/Self-Hosted/pull/911)
 
 ### Fixed
 
