@@ -124,6 +124,8 @@ before the answer. A failed audit write is logged as a warning and does not
 block the read, as for every other admin action. Server reads are recorded
 only in the audit log; they emit no separate security event. The routes share a limit
 of 30 requests per minute per client address; more get 429 `rate_limited`.
+Audit rows end 45 days after the event. To keep one for an open case, see
+[Hold or release an audit record](#hold-or-release-an-audit-record).
 
 | Route | Agent request |
 | --- | --- |
@@ -772,6 +774,47 @@ is logged to the journal as `action=… outcome=…`, without parameters.
 | `CONCORD_AGENT_SOCKET` | `/run/concord-agent/agent.sock` |
 | `CONCORD_AGENT_GROUP` | `concord-agent` |
 | `CONCORD_AGENT_CONTROL_PLANE_UID` | `10006` |
+
+## Hold or release an audit record
+
+Administrator and moderation audit records end 45 days after the event. If an
+open case needs one for longer, the operator can hold a copy. Hold only the
+records of that case. Each hold needs a basis, a custodian and a review date.
+Only the database owner can read a hold: no app route shows it.
+
+Open a database prompt from the folder that holds your Compose files:
+
+```bash
+docker compose … exec postgres psql -U concord -d concord
+```
+
+Find the record, then hold it. For a moderation record, use `audit_log` and
+`created_at` instead of `admin_audit_log` and `ts`:
+
+```sql
+SELECT id, ts, event_type, result FROM admin_audit_log ORDER BY ts DESC LIMIT 50;
+
+INSERT INTO audit_holds (store, record_id, record, basis, custodian, review_at)
+SELECT 'admin_audit_log', a.id::text, to_jsonb(a), 'CASE', 'CUSTODIAN', now() + interval '30 days'
+FROM admin_audit_log a WHERE a.id = 123;
+```
+
+`INSERT 0 1` confirms the hold. `INSERT 0 0` means that the record does not
+exist, or no longer exists. The ordinary record still ends on day 45, and
+deleting the server or the account does not remove the copy.
+
+List the holds that are due for review. Extend a hold that the case still
+needs, and release each other one:
+
+```sql
+SELECT hold_id, store, basis, custodian, review_at FROM audit_holds WHERE review_at < now();
+UPDATE audit_holds SET review_at = now() + interval '30 days' WHERE hold_id = 'HOLD';
+DELETE FROM audit_holds WHERE hold_id = 'HOLD';
+```
+
+A release deletes the copy at once. A database backup made during the hold
+still contains it until that backup expires. Nothing releases a hold for you,
+and the update cannot be rolled back while a hold exists.
 
 ## Limits
 

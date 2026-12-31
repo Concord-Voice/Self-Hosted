@@ -103,6 +103,9 @@ func newM220Raw(t *testing.T) *m220Env {
 	var dbName string
 	require.NoError(t, tx.QueryRow(`SELECT current_database()`).Scan(&dbName))
 	rt, app := database.RuntimeRoleNames(dbName)
+	// 000296 grants the runtime role a function, which would keep the role.
+	_, err = tx.Exec(migrationReadFile(t, "../../migrations/000296_audit_expiry.down.sql"))
+	require.NoError(t, err)
 	later := migrationReadFile(t, "../../migrations/000230_cp_runtime_reach_hardening.down.sql")
 	return &m220Env{t: t, db: db, tx: tx, upSQL: upSQL, dnSQL: dnSQL, rt: rt, app: app, later: later,
 		adm: "concord_admin_rt_" + rt[len("concord_rt_"):]}

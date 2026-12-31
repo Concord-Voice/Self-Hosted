@@ -16,6 +16,8 @@ func TestMaskIPAddress(t *testing.T) {
 		{"IPv4 localhost", "127.0.0.1", "127.0.0.x"},
 		{"IPv4 private", "10.0.0.1", "10.0.0.x"},
 		{"IPv6 keeps /48 prefix", "2001:db8:1234:5678:abcd:ef00:1234:5678", "2001:db8:1234::x"},
+		{"IPv6 with a short prefix", "2001:db8::1", "2001:db8::x"},
+		{"IPv6 zero group in the prefix", "2001:db8:0:1::5", "2001:db8::x"},
 		{"IPv6 loopback", "::1", "unknown"},
 		{"invalid IP", "not-an-ip", "unknown"},
 		{"empty string", "", "unknown"},

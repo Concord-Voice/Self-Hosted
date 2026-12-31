@@ -12389,7 +12389,7 @@ paths:
       summary: Get a user's avatar image
       operationId: mediaProxyAvatar
       description: 'Public Tier 1 image proxy — streams the avatar from object storage with no-store
-        headers. A permanent account-erasure tombstone returns the ordinary missing
+        headers. An account-erasure tombstone returns the ordinary missing
         response without reading object storage.
 
         Rate limit: 120 requests per minute (IP-based).
@@ -12470,7 +12470,7 @@ paths:
       summary: Get a user's profile banner image
       operationId: mediaProxyBanner
       description: 'Public Tier 1 image proxy — streams the banner from object storage with no-store
-        headers. A permanent account-erasure tombstone returns the ordinary missing
+        headers. An account-erasure tombstone returns the ordinary missing
         response without reading object storage.
 
         Rate limit: 120 requests per minute (IP-based).
@@ -14843,7 +14843,7 @@ paths:
       - BearerAuth: []
       responses:
         '201':
-          description: Pending backup email created
+          description: Pending backup email created. The code works for 10 minutes. An address that is not confirmed is removed after about an hour.
   /mfa/backup-emails/{id}/verify:
     post:
       tags:
@@ -21191,6 +21191,7 @@ paths:
       - Servers
       summary: Get server audit log
       description: 'Get paginated audit log entries for a server, newest first.
+        An entry ends 45 days after its event. A ban entry holds no reason; the ban list has it.
 
         Requires the View Audit Log permission. `page=v1` opts into a sealed cursor
         page (`limit` 1–100) bound to the caller, server and route. Its response adds
@@ -24549,6 +24550,8 @@ paths:
       description: 'List active and past refresh-token rows for the current user. Each SID belongs to an immutable logical login family; revoking one SID terminates that whole family. This list counts refresh rows, not families.
 
         IP addresses are masked for privacy.
+
+        A past session is listed for 30 days after its revocation, at most ten at a time. Its device details are then removed from the server.
 
         Rate limit: 10 requests per minute.
 
@@ -32223,7 +32226,7 @@ components:
         username_changed_at:
           type: string
           format: date-time
-          description: Timestamp used to start the username change cooldown.
+          description: Timestamp used to start the username change cooldown. The server keeps this time and not the earlier username.
         username_change_eligible_at:
           type: string
           format: date-time
@@ -33227,6 +33230,7 @@ components:
           type: string
         ip_address:
           type: string
+          description: Masked for privacy (e.g., 192.168.1.x or 2001:db8:1234::x). Only this network is stored one hour after revocation.
         user_agent:
           type: string
         created_at:
@@ -35726,7 +35730,7 @@ components:
         reason:
           type: string
           maxLength: 512
-          description: Optional audit-log reason for the ban (at most 512 characters; control characters including NUL are rejected with 400)
+          description: Optional reason, kept with the ban and not in the audit log (at most 512 characters; control characters including NUL are rejected with 400)
         purge_messages:
           type: boolean
           default: false

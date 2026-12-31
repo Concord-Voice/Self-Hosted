@@ -1991,17 +1991,13 @@ func (h *Handler) writeBanTx(
 		fence.rotations = rotations
 		fence.deniedByChannel = deniedByChannel
 	}
-	reasonVal := ""
-	if req.reason != nil {
-		reasonVal = *req.reason
-	}
 	receipt, err := h.audit.LogTx(ctx, tx, rbac.AuditLogEntry{
 		ServerID:   req.serverID,
 		ActorID:    &req.actorID,
 		Action:     "member_banned",
 		TargetType: "member",
 		TargetID:   &req.targetUserID,
-		Metadata:   map[string]interface{}{"reason": reasonVal},
+		// The reason stays with the ban and ends with it.
 	})
 	if err != nil {
 		return abandon(err, "write member ban audit")

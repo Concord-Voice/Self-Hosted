@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/securityevent"
 )
@@ -382,6 +383,12 @@ type SignInRecord struct {
 //     no creation row the oldest sign-in bounds the window, and the admins
 //     added before it are the ones a counted first sign-in shows as 0.
 //
+// Audit rows expire after 45 days (#875). An added admin older than that is
+// counted by admin_users.created_at instead, against the time of the viewer's
+// last notice (admin_users.signin_notice_at). A viewer older than that with no
+// floor counts every remaining row: an expired floor is older than each of
+// them, because rows expire in time order.
+//
 // So a notice that was counted but never shown (a client that disconnected,
 // a commit whose outcome the server never learned) is shown again, and the
 // fallbacks can only over-count. A first sign-in (no login_success row yet)
@@ -425,6 +432,10 @@ var maxAdminsAddedNoticeSQL = strconv.Itoa(MaxAdminsAddedNotice)
 // whether PostgreSQL plans the statement generically or for the bound id.
 var signInNoticeQuery = adminsAddedQueryMarker + `
 	WITH floor AS (` + noticeFloorSQL + `
+	), viewer AS (
+	  -- old: this admin's first audit rows, and their floor, may have expired.
+	  SELECT created_at, signin_notice_at, created_at <= now() - interval '45 days' AS old
+	    FROM admin_users WHERE id = $1
 	), legacy AS (
 	  SELECT id, ts
 	    FROM admin_audit_log
@@ -466,17 +477,30 @@ var signInNoticeQuery = adminsAddedQueryMarker + `
 	    CROSS JOIN floor f
 	    LEFT JOIN legacy p ON true
 	    CROSS JOIN origin o
-	   WHERE s.any AND a.created_id IS DISTINCT FROM $1::text
+	    CROSS JOIN viewer v
+	   WHERE (s.any OR v.old) AND a.created_id IS DISTINCT FROM $1::text
 	     AND CASE WHEN f.cursor IS NOT NULL THEN a.id > f.cursor
 	              WHEN p.id IS NOT NULL THEN a.id > p.id OR a.ts > p.ts - interval '10 seconds'
-	              ELSE a.id > o.id END
-	)
-	SELECT LEAST(
-	         (SELECT COUNT(DISTINCT u.id) FROM windowed w JOIN admin_users u ON u.id = w.id)
+	              ELSE v.old OR a.id > o.id END
+	), expired AS (
+	  -- Admins whose creation row may have expired, by their own creation time.
+	  SELECT u.id FROM admin_users u CROSS JOIN viewer v
+	   WHERE u.id <> $1 AND u.created_at <= now() - interval '45 days'
+	     AND u.created_at > COALESCE(v.signin_notice_at - interval '10 seconds', v.created_at)
+	), counted AS (
+	  SELECT LEAST(
+	         (SELECT COUNT(*) FROM (
+	            SELECT u.id FROM windowed w JOIN admin_users u ON u.id = w.id
+	            UNION SELECT id FROM expired) admins)
 	         + (SELECT COUNT(*) FROM windowed WHERE id IS NULL AND anonymous_counts),
-	         ` + maxAdminsAddedNoticeSQL + `)::int,
-	       GREATEST(COALESCE((SELECT MAX(id) FROM added), 0),
-	                COALESCE((SELECT cursor FROM floor), 0))::bigint
+	         ` + maxAdminsAddedNoticeSQL + `)::int AS n
+	)
+	-- A shown count needs a cursor to acknowledge, also when every row it came
+	-- from has expired.
+	SELECT n, GREATEST(COALESCE((SELECT MAX(id) FROM added), 0),
+	                   COALESCE((SELECT cursor FROM floor), 0),
+	                   LEAST(n, 1))::bigint
+	  FROM counted
 `
 
 func signInNoticeFor(ctx context.Context, db auditRowQuerier, adminID string) (SignInNotice, error) {
@@ -529,6 +553,11 @@ func (a *AuditLog) RecordSignIn(ctx context.Context, adminID, actor, sessionID s
 		if err != nil {
 			return fmt.Errorf("%w: %w", errNoticeRead, err)
 		}
+		if read.AdminsAdded == 0 {
+			if err := keepNoticeTime(ctx, tx, adminID, nil); err != nil {
+				return fmt.Errorf("%w: %w", errNoticeRead, err)
+			}
+		}
 		notice = read
 		ev.Detail = map[string]any{
 			detailNoticeSession: binding,
@@ -547,10 +576,26 @@ func (a *AuditLog) RecordSignIn(ctx context.Context, adminID, actor, sessionID s
 	return SignInRecord{NoticeErr: noticeErr}, nil
 }
 
-// noticeShownQuery reads the cursor the sign-in of one session showed ($1 is
-// the admin, $2 the session binding).
+type auditExecer interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
+
+// keepNoticeTime stores when an admin was last shown everything: at, or this
+// transaction's start when at is nil. It outlives the audit rows and never
+// moves back.
+func keepNoticeTime(ctx context.Context, db auditExecer, adminID string, at *time.Time) error {
+	if _, err := db.ExecContext(ctx, `
+		UPDATE admin_users SET signin_notice_at = GREATEST(signin_notice_at, COALESCE($2, now()))
+		 WHERE id = $1`, adminID, at); err != nil {
+		return fmt.Errorf("keep sign-in notice time: %w", err)
+	}
+	return nil
+}
+
+// noticeShownQuery reads the cursor the sign-in of one session showed, and
+// when ($1 is the admin, $2 the session binding).
 const noticeShownQuery = `
-	SELECT detail->>'notice_cursor'
+	SELECT detail->>'notice_cursor', ts
 	  FROM admin_audit_log
 	 WHERE admin_id = $1 AND event_type = 'login_success' AND result = 'success'
 	   AND detail->>'notice_session' = $2
@@ -564,14 +609,15 @@ const noticeShownQuery = `
 // to it), so a client cannot skip creations it was never shown
 // (ErrNoticeCursorInvalid), and at least this admin's current floor
 // (ErrNoticeCursorStale). A cursor equal to the floor is already
-// acknowledged and writes nothing. It needs no lock: every row that adds an
+// acknowledged and writes no audit row, only the time (keepNoticeTime). It needs no lock: every row that adds an
 // admin at or below the cursor had committed when the cursor was counted.
 func (a *AuditLog) AcknowledgeSignInNotice(ctx context.Context, adminID, sessionID string, cursor int64) error {
 	if cursor <= 0 {
 		return ErrNoticeCursorInvalid
 	}
 	var shown sql.NullString
-	err := a.db.QueryRowContext(ctx, noticeShownQuery, adminID, noticeSessionBinding(sessionID)).Scan(&shown)
+	var shownAt time.Time
+	err := a.db.QueryRowContext(ctx, noticeShownQuery, adminID, noticeSessionBinding(sessionID)).Scan(&shown, &shownAt)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		return ErrNoticeCursorInvalid
@@ -594,13 +640,21 @@ func (a *AuditLog) AcknowledgeSignInNotice(ctx context.Context, adminID, session
 			return ErrNoticeCursorStale
 		}
 		if cursor == floor.Int64 {
-			return nil
+			if cursor < shownCursor {
+				return nil
+			}
+			return keepNoticeTime(ctx, a.db, adminID, &shownAt)
 		}
 	}
 	id := adminID
-	return a.Write(ctx, AuditEvent{
+	return a.WriteWith(ctx, AuditEvent{
 		AdminID: &id, EventType: EventSignInNoticeAck, Result: AuditSuccess,
 		Detail: map[string]any{detailNoticeCursor: cursor},
+	}, func(tx *sql.Tx, _ *AuditEvent) error {
+		if cursor < shownCursor {
+			return nil // some of what was shown is still unacknowledged
+		}
+		return keepNoticeTime(ctx, tx, adminID, &shownAt)
 	})
 }
 

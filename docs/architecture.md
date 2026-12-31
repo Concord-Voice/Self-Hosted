@@ -30,7 +30,7 @@ flowchart LR
 | [Media plane](../services/media-plane/src) | Socket.IO handles signaling. A mediasoup router forwards packets from a producer to authorized consumers. The room manager owns transports, producers and consumers. |
 | [PostgreSQL](../services/control-plane/migrations) | Stores accounts, refresh sessions, membership, messages, wrapped keys and media records. Migrations define the schema. |
 | [Redis](../docker-compose.yml) | Holds short-lived state such as WebSocket tickets, presence, login limits and admin sessions. Both application services connect to Redis. |
-| [NATS](../infrastructure/docker/nats) | Carries events between services. JetStream persists durable voice commands. The control plane, media plane and ops agent have separate NKey identities and subject permissions. Each uses mutual TLS with an internal CA. The broker has its own data volume. |
+| [NATS](../infrastructure/docker/nats) | Carries events between services. JetStream persists durable voice commands until the media plane has applied and acknowledged them. The control plane then removes them from the stream and from [PostgreSQL](../services/control-plane/internal/voicecommand/retention.go), except the last one. The control plane, media plane and ops agent have separate NKey identities and subject permissions. Each uses mutual TLS with an internal CA. The broker has its own data volume. |
 | [Object storage](../services/control-plane/internal/media) | Holds attachment ciphertext and server-readable profile images. The control plane checks access and proxies object delivery. |
 | [coturn](../infrastructure/docker/coturn) | Supplies STUN and TURN. TURN relays media when the client's network prevents a direct connection to the media plane. |
 | [Admin Console](../client/admin) | Supplies a separate operator interface. The control plane serves its assets under `/admin/` when the operator enables the console. |
@@ -126,7 +126,7 @@ Clients use AES-256-GCM for messages and RSA-OAEP to wrap channel keys for recip
 
 The client encrypts a message attachment before upload. The control plane stores its object and records its placement. A recipient gets the ciphertext through the control plane and decrypts it locally.
 
-The server can decode profile images such as avatars and banners. It processes them before storage. The same bucket can therefore contain both ciphertext and server-readable images. [Upload and delivery](../services/control-plane/internal/media)
+The server can decode profile images such as avatars and banners. It processes them before storage. The same bucket can therefore contain both ciphertext and server-readable images. A replaced or cleared image is deleted from storage. Its record and the block on its storage key end once the deletion is proven, and a daily scan removes a server or group image that nothing shows any more. [Upload and delivery](../services/control-plane/internal/media)
 
 Feedback screenshots are also server-readable. A pending one expires after 72 hours. On a self-hosted instance a submitted one stops being readable 45 days after its submission, or when its owner withdraws it. The [lifecycle worker](../services/control-plane/internal/feedbackscreenshots/service.go) then deletes the stored object, and after that its media record, so a failed deletion stays counted and is retried every hour. A marker without owner or image stays for another 45 days.
 
@@ -154,7 +154,7 @@ When a voice transport drops unexpectedly, the media plane tears down the partic
 
 The control plane checks the moderator’s rank and permissions in the transaction that commits the action. The base permission reaches members of equal or lower rank. Moderating a higher-ranked member also requires the action’s any-rank grant. A self-move requires ordinary destination access.
 
-Move, Disconnect and Revoke Temporary Access check Move Members at channel scope. Session mute and deafen also use channel permissions. Persistent server mute and deafen require server authority and respect denials in the affected visible channels. The media plane enforces the result on the active room and its transports. Moderation, ownership-transfer, and persistent voice-moderation audit rows (server mute/unmute, server deafen/undeafen, and voice moves) commit atomically inside the mutating database transaction; a failed audit write rolls back the mutation. [Voice moderation](../services/control-plane/internal/voice) · [Media enforcement](../services/media-plane/src/lib/enforcePermissions.ts)
+Move, Disconnect and Revoke Temporary Access check Move Members at channel scope. Session mute and deafen also use channel permissions. Persistent server mute and deafen require server authority and respect denials in the affected visible channels. The media plane enforces the result on the active room and its transports. Moderation, ownership-transfer, and persistent voice-moderation audit rows (server mute/unmute, server deafen/undeafen, and voice moves) commit atomically inside the mutating database transaction; a failed audit write rolls back the mutation. The application can only add audit rows; a database function removes them [45 days after the event](policies/data-retention.md#worked-decision-for-audit-records). [Voice moderation](../services/control-plane/internal/voice) · [Media enforcement](../services/media-plane/src/lib/enforcePermissions.ts)
 
 ## Operator configuration and secrets
 
@@ -191,6 +191,10 @@ Each file has independent daily rotation even when idle, a 19 MiB rotation
 threshold, five root-only archives and a six-day archive age setting.
 The writer rejects any append that would exceed 20 MiB. Phone support adds no
 startup dependency when disabled.
+
+A revoked session loses its machine ID and full address after an hour and everything its owner sees after 30 days. Its token hash and lineage stay for 90 days to detect reuse ([cleanup](../services/control-plane/internal/sessions/retention.go)).
+
+A rename keeps only the time of the change. The same hourly cleanup removes ended address reservations, backup addresses that nobody confirmed and age declarations that a provider has replaced ([cleanup](../services/control-plane/internal/users/retention.go)).
 
 See [Data retention and minimal logging](policies/data-retention.md) for the retention policy, current cleanup behavior and gaps operators need to verify.
 
