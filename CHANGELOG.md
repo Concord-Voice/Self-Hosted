@@ -30,7 +30,7 @@ belongs in it, and write it if the section has none. Do not edit the
 
 ## [Prerelease]
 
-An authenticator app can now be replaced without turning MFA off, also with a backup code if the app is lost.
+An authenticator app can now be replaced without turning MFA off, also with a backup code if the app is lost. Self-hosted servers now delete a submitted feedback screenshot 45 days after its submission. People who stay in a voice channel or call no longer lose their server connection for a moment when someone else leaves.
 
 ### Added
 
@@ -39,8 +39,15 @@ An authenticator app can now be replaced without turning MFA off, also with a ba
 ### Fixed
 
 - **Accounts:** a wrong code when you confirm a new primary email or verify a backup email is now refused with status 400 instead of 401. The apps took the 401 for an ended session, sent the code a second time, and could sign you out after two wrong codes in a row.
+- **Voice:** When someone leaves a voice channel or call, the people who stay keep their connection. Before, the server closed the connection of everyone who could see that person's activity badge, and their apps had to reconnect.
+- **Voice:** A stop that arrived while the voice service was still starting was lost, so Docker killed the service after the grace period. The killed service kept its ownership of voice commands, and every later start failed. The service now completes such a stop cleanly. If an earlier process still holds ownership, the log says so and gives the values for the recovery command, which the self-host quickstart now explains.
+- **Voice:** After a crash of the voice service or a power cut, voice stayed down until an operator released its ownership record by hand. `concord-selfhost up` now removes the crashed container, releases that record and starts voice again.
 - **Attachments:** An uploaded file could lose its content when the database saved it but the reply to the server was lost, or when the app sent the last step of a large upload twice. The server now keeps the content, and the daily cleanup removes it if the file was not saved.
 - **Attachments:** Deleting a server while a member deleted one of their files in it could make one of the two fail. They now wait for each other.
+
+### Security
+
+- **Self-Hosted:** A submitted feedback screenshot now stops being readable 45 days after its submission, and is then deleted. Its owner can withdraw it earlier with `DELETE /api/v1/feedback/screenshots/:id`. Screenshots that are already older stop being readable as soon as the update runs, and cleanup then deletes them permanently, starting with the first pass. Copy any that you want to keep before you update. The hosted service does not change. ([#867](https://github.com/Concord-Voice/Self-Hosted/issues/867))
 
 ## [0.7.2] - 2026-12-30
 

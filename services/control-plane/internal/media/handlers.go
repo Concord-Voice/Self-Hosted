@@ -1213,7 +1213,8 @@ func (h *Handler) feedbackScreenshotBackend(c *gin.Context, storageKey string) (
 // without an Authorization header. Do NOT add JWT/membership assumptions here — see
 // router.go for the registration. A live media row admits staged bytes or
 // selects the remote backend after offload. Erasure or an unavailable backend
-// must not expose bytes. Abandoned pending uploads expire after 72 hours.
+// must not expose bytes. Abandoned pending uploads expire after 72 hours, and a
+// self-hosted instance ends access to a submitted image after 45 days.
 func (h *Handler) ProxyFeedbackScreenshot(c *gin.Context) {
 	c.Header(headerCacheControl, cacheControlNoStore)
 	id := c.Param("id")
@@ -1234,7 +1235,11 @@ func (h *Handler) ProxyFeedbackScreenshot(c *gin.Context) {
 	if !ok {
 		return
 	}
-	data, contentType, remote, allowed, err := feedbackscreenshots.New(h.db).Read(c.Request.Context(), storageKey)
+	screenshots := feedbackscreenshots.New(h.db)
+	if config.IsSelfHostedInstance(h.cfg.InstanceType) {
+		screenshots.SubmittedLimit = feedbackscreenshots.SelfHostedLimit
+	}
+	data, contentType, remote, allowed, err := screenshots.Read(c.Request.Context(), storageKey)
 	if err != nil {
 		h.log.Error("Failed to check screenshot lifecycle", "error", err)
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": errMsgStorageUnavailable})
