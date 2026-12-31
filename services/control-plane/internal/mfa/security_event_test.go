@@ -1030,6 +1030,8 @@ func (c mfaEventConn) QueryContext(_ context.Context, query string, args []drive
 	// stepup.InlineMFAMethods' two-column EXISTS query also contains
 	// "SELECT EXISTS", so it must be matched ahead of the single-column case
 	// below (TOTPDisable's existence probe).
+	case strings.Contains(query, "SELECT EXISTS (SELECT 1 FROM user_mfa_totp WHERE user_id = $1 AND enabled AND confirmed)") && !strings.Contains(query, "user_mfa_webauthn"):
+		return &mfaEventRows{values: []driver.Value{true}}, nil
 	case strings.Contains(query, "AND enabled AND confirmed"):
 		if c.state.failInline {
 			return nil, errors.New("raw-error-fixture: forced inline factor read failure")

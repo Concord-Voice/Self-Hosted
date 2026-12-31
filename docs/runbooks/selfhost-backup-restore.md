@@ -380,6 +380,8 @@ docker start concordvoice-postgres
 
 #### Roll back
 
+These steps are only for going back to a release from before the database roles. v0.6.0 already has the roles: to go back from v0.7.2 to v0.6.0, recover v0.6.0 in a fresh database instead ([Restoring onto a new host](#restoring-onto-a-new-host)).
+
 The rollback discards everything users did on the new release. As the deploy user, in the install directory, on the new release:
 
 1. `./infrastructure/deploy/concord-selfhost down`

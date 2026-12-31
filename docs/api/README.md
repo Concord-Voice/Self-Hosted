@@ -137,7 +137,7 @@ the counts below can count the same operation twice.
 | Tag | Ops | Representative paths | Auth |
 | --- | ---: | --- | --- |
 | Auth | 33 | `/auth/{register,login,refresh,logout,ws-ticket}`, `/auth/credential-{settings,upgrade}`, `/auth/register/*`, `/auth/recovery/*`, `/auth/sso/{provider}/*`, `/auth/mfa/{verify,email/send}`, `/auth/passkey/{begin,finish}`, `/auth/backup-email/remove/*` | Mixed — public (rate-limited), refresh cookie or `X-Refresh-Token`, MFA challenge token, Bearer for `ws-ticket` |
-| MFA | 45 | `/mfa/{status,totp/*,webauthn/*,backup-codes/*,trusted-devices/*,recovery-*,backup-email,backup-emails*,email-target,email-sms/*}` | Bearer |
+| MFA | 51 | `/mfa/{status,totp,totp/*,totp/rotate/*,webauthn/*,backup-codes/*,trusted-devices/*,recovery-*,backup-email,backup-emails*,email-target,email-sms/*}` | Bearer |
 | Users | 28 | `/users/me`, `/users/me/{keys,password,preferences,link-preview-policy,security,saved-gifs,sso-identities,friend-organization,email/*}`, `/users/me/keys/enrollment`, `/users/me/keys/enrollment/challenge`, `/users/me/credential-upgrade/ticket`, `/users/search`, `/users/{user_id}/{profile,public-key,friend-request-eligibility}` | Bearer |
 | Sessions | 4 | `/sessions`, `/sessions/{id}`, `/sessions/{revoke-all,revocation-mode}` | Bearer |
 | Servers | 26 | `/servers`, `/servers/{id}`, `/servers/unread-status`, `/servers/{id}/{roles,roles/{role_id},roles/reorder,permissions,audit-log,entitlements,mute-states,transfer-ownership}`, `/ownership/reverse/{token}` | Bearer |
@@ -161,7 +161,7 @@ the counts below can count the same operation twice.
 | Age Verification | 2 | `/age/claim`, `/age/status` | Bearer + verified email |
 | Attestation | 4 | `/attestation/verify`, `/internal/attestation/publish/{binary,spa}` | Bearer |
 | Redemption | 2 | `/redeem`, `/admin/redemption/codes` | Bearer; the admin path additionally requires an admin token |
-| Feedback | 1 | `/feedback` | Bearer |
+| Feedback | 2 | `/feedback`, `/feedback/screenshots/{id}` (withdrawal, self-hosted only) | Bearer |
 | Reports | 2 | `/reports`, `/reports/screenshots` | Bearer (self-hosted always returns `503 reporting_disabled`) |
 | Platform | 26 | `/client/config`, `/server/capabilities`, `/service/descriptor`, `/authority/relay`, `/entitlements`, `/subscriptions/me`, `/updates/{filename}` | Mixed — `client/config`, `server/capabilities`, `service/descriptor`, `authority/relay` and the update downloads need no bearer token, the billing webhook is signed, the rest Bearer |
 | WebSocket | 1 | `/ws` | Ticket or Bearer |

@@ -335,6 +335,12 @@ expire `VoiceEnforcementLease`, and use `VoiceEnforcementExpiryFence` to
 terminalize/quarantine exact sessions. Same-boot recovery requires completed
 teardown and its original proof; it cannot acquire another boot's held record.
 
+A stop signal before acquisition exits at once, because nothing is held. From
+just before acquisition it waits for the graceful shutdown, which releases. A
+startup that fails after acquisition still exits with ownership held. Keep the
+signal handler first in `main()`, and keep `tini` as the image's PID 1: it covers
+the time before Node installs any handler.
+
 Preserve `voice-enforcement-v1` on shutdown. Retain/await the one in-flight apply,
 confirm native termination and complete exact registry releases, then close all
 captured mediasoup workers and await actual subprocess closure BEFORE CAS
@@ -356,6 +362,11 @@ overall deadline. Missing resources or changed births refuse this command and
 need complete operator generation reconciliation; no automatic proof rebinding
 or empty-stream reset is supported. See the
 transport runbook.
+
+Self-Hosted `up` runs that command itself, and only there: `concord-ctl.sh` first
+removes a crashed media container, then requires that the host has no media
+container in any state, and passes exactly the revision and boot it read. Never
+widen this to a healthy container, to Hosted's blue/green slots or to elapsed time.
 
 The strict shared envelope uses schema `concord.voice-enforcement`, version one,
 canonical generation/command/session/boot UUIDs and decimal-string positive
