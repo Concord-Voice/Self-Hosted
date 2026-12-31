@@ -51,6 +51,7 @@ const (
 	errMsgFailedSendSecondaryMFA     = "Failed to send secondary verification code"
 	errMsgFailedSendVerificationCode = "Failed to send verification code"
 	errMsgInvalidBackupEmailID       = "Invalid backup email ID"
+	errMsgInvalidEmailAddress        = "Invalid email address"
 	codeSecondaryMFAInvalid          = "secondary_mfa_invalid"
 	methodBackupEmail                = "backup_email"
 	errMsgSecondaryChallengeInvalid  = "Secondary challenge is invalid or expired"
@@ -109,6 +110,13 @@ func (h *Handler) requireChangeSession(c *gin.Context) (changeSession, bool) {
 		sessionID: identity.SID.String(),
 		epoch:     middleware.TokenCredentialEpoch(c),
 	}, true
+}
+
+// refuseRecoveryState answers a failed accountrecovery.EnforceChangeAllowedTx.
+func (h *Handler) refuseRecoveryState(c *gin.Context, err error, failMsg string) {
+	if !h.handleRecoveryStateErr(c, err) {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": failMsg})
+	}
 }
 
 // handleRecoveryStateErr writes the canonical 403/409 response for
@@ -242,7 +250,7 @@ func (h *Handler) AddBackupEmail(c *gin.Context) {
 	}
 	normalized := auth.NormalizeEmail(req.Email)
 	if !isValidEmail(normalized) {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid email address"})
+		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgInvalidEmailAddress})
 		return
 	}
 
@@ -273,9 +281,7 @@ func (h *Handler) AddBackupEmail(c *gin.Context) {
 		return
 	}
 	if err := accountrecovery.EnforceChangeAllowedTx(ctx, tx, userID, false); err != nil {
-		if !h.handleRecoveryStateErr(c, err) {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedAddBackupEmail})
-		}
+		h.refuseRecoveryState(c, err, errMsgFailedAddBackupEmail)
 		return
 	}
 	if e, stage := h.verifyMFASettingsStepUpTx(ctx, tx, userID, subj, req.mfaStepUpCredentials, backupEmailStepUp, stepUpCharge{attempt, charged}); e != nil {
@@ -372,36 +378,8 @@ func (h *Handler) VerifyBackupEmail(c *gin.Context) {
 		return
 	}
 
-	if h.redis == nil {
-		c.JSON(http.StatusServiceUnavailable, gin.H{"error": errMsgVerificationUnavailable})
-		return
-	}
-	codeKey := fmt.Sprintf(redisKeyBackupEmailVerifyCode, backupID)
-	stored, err := h.redis.Get(ctx, codeKey).Result()
-	if errors.Is(err, redis.Nil) {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Verification code expired or not found"})
-		return
-	}
-	if err != nil {
-		c.JSON(http.StatusServiceUnavailable, gin.H{"error": errMsgVerificationUnavailable})
-		return
-	}
-
-	parts := strings.SplitN(stored, ":", 3)
-	if len(parts) != 3 || parts[0] != userID {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid verification code"})
-		return
-	}
-	if status, msg := h.chargeOTPAttempt(ctx, codeKey); status != 0 {
-		c.JSON(status, gin.H{"error": msg})
-		return
-	}
-	normalized := parts[1]
-	expectedHash := parts[2]
-	actualHash := hashCodeSHA256(code)
-	if subtle.ConstantTimeCompare([]byte(expectedHash), []byte(actualHash)) != 1 {
-		// Not a 401: the apps read that as an ended session and send the code again.
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Incorrect verification code"})
+	normalized, ok := h.checkBackupEmailCode(c, userID, backupID, code)
+	if !ok {
 		return
 	}
 
@@ -425,9 +403,7 @@ func (h *Handler) VerifyBackupEmail(c *gin.Context) {
 		return
 	}
 	if err := accountrecovery.EnforceChangeAllowedTx(ctx, tx, userID, false); err != nil {
-		if !h.handleRecoveryStateErr(c, err) {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedVerifyBackupEmail})
-		}
+		h.refuseRecoveryState(c, err, errMsgFailedVerifyBackupEmail)
 		return
 	}
 
@@ -460,6 +436,44 @@ func (h *Handler) VerifyBackupEmail(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"message": "Backup email verified", "id": backupID})
 }
 
+// checkBackupEmailCode counts the attempt, then compares the code with the
+// stored one. It returns the pending address.
+func (h *Handler) checkBackupEmailCode(c *gin.Context, userID, backupID, code string) (string, bool) {
+	ctx := c.Request.Context()
+	if h.redis == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": errMsgVerificationUnavailable})
+		return "", false
+	}
+	codeKey := fmt.Sprintf(redisKeyBackupEmailVerifyCode, backupID)
+	stored, err := h.redis.Get(ctx, codeKey).Result()
+	if errors.Is(err, redis.Nil) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Verification code expired or not found"})
+		return "", false
+	}
+	if err != nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": errMsgVerificationUnavailable})
+		return "", false
+	}
+
+	parts := strings.SplitN(stored, ":", 3)
+	if len(parts) != 3 || parts[0] != userID {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid verification code"})
+		return "", false
+	}
+	if status, msg := h.chargeOTPAttempt(ctx, codeKey); status != 0 {
+		c.JSON(status, gin.H{"error": msg})
+		return "", false
+	}
+	expectedHash := parts[2]
+	actualHash := hashCodeSHA256(code)
+	if subtle.ConstantTimeCompare([]byte(expectedHash), []byte(actualHash)) != 1 {
+		// Not a 401: the apps read that as an ended session and send the code again.
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Incorrect verification code"})
+		return "", false
+	}
+	return parts[1], true
+}
+
 // DeleteBackupEmail removes a backup email (step-up gated) and falls back
 // email_mfa_target_id to primary when removed (#108 / #110).
 func (h *Handler) DeleteBackupEmail(c *gin.Context) {
@@ -484,9 +498,7 @@ func (h *Handler) DeleteBackupEmail(c *gin.Context) {
 	defer h.endMFASettingsTx(tx, attempt)
 
 	if err := accountrecovery.EnforceChangeAllowedTx(ctx, tx, userID, true); err != nil {
-		if !h.handleRecoveryStateErr(c, err) {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedRemoveBackupEmail})
-		}
+		h.refuseRecoveryState(c, err, errMsgFailedRemoveBackupEmail)
 		return
 	}
 	if e, stage := h.verifyMFASettingsStepUpTx(ctx, tx, userID, subj, req, backupEmailStepUp, stepUpCharge{attempt, charged}); e != nil {
@@ -619,9 +631,7 @@ func (h *Handler) SetEmailMFATarget(c *gin.Context) {
 	defer h.endMFASettingsTx(tx, attempt)
 
 	if err := accountrecovery.EnforceChangeAllowedTx(ctx, tx, userID, true); err != nil {
-		if !h.handleRecoveryStateErr(c, err) {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedUpdateEmailTarget})
-		}
+		h.refuseRecoveryState(c, err, errMsgFailedUpdateEmailTarget)
 		return
 	}
 	if e, stage := h.verifyMFASettingsStepUpTx(ctx, tx, userID, subj, req.mfaStepUpCredentials, backupEmailStepUp, stepUpCharge{attempt, charged}); e != nil {
@@ -673,12 +683,107 @@ type primaryEmailChangeAuthInput struct {
 	req           primaryEmailChangeReq
 }
 
+// beginPlainEmailChange starts a primary email change (#108) while the recovery
+// window is off: the password and the account's own factor, then a 6-digit code
+// to the new address.
+func (h *Handler) beginPlainEmailChange(c *gin.Context) {
+	userID := c.GetString("user_id")
+	ctx := c.Request.Context()
+
+	var req struct {
+		NewEmail string `json:"new_email" binding:"required"`
+		mfaStepUpCredentials
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgInvalidRequest})
+		return
+	}
+	norm := auth.NormalizeEmail(req.NewEmail)
+	if !isValidEmail(norm) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgInvalidEmailAddress})
+		return
+	}
+
+	tx, subj, attempt, charged, ok := h.openMFASettingsTx(c, userID, req.mfaStepUpCredentials, lockForShare)
+	if !ok {
+		return
+	}
+	defer h.endMFASettingsTx(tx, attempt)
+
+	if e, stage := h.verifyMFASettingsStepUpTx(ctx, tx, userID, subj, req.mfaStepUpCredentials, backupEmailStepUp, stepUpCharge{attempt, charged}); e != nil {
+		h.refuseMFASettingsStepUp(c, e, stage)
+		return
+	}
+	mfaProof, status, msg := preparePlainEmailChangeTx(ctx, tx, userID, norm, subj.MFAEnabled)
+	if status != 0 {
+		c.JSON(status, gin.H{"error": msg})
+		return
+	}
+	if err := tx.Commit(); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedStartEmailChange})
+		return
+	}
+	h.clearTxStepUpAfterCommit(c, userID)
+
+	code, err := accountrecovery.GenerateSixDigitCode()
+	if err != nil || h.redis == nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedStartEmailChange})
+		return
+	}
+	changeID := uuid.NewString()
+	val := fmt.Sprintf("%s:%s:%s%s", userID, norm, hashCodeSHA256(code), mfaProof)
+	if err := h.redis.Set(ctx, redisKeyPrimaryEmailChangePfx+changeID, val, backupEmailVerifyTTL).Err(); err != nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": errMsgFailedStartEmailChange})
+		return
+	}
+	if h.canSendSetupEmail() {
+		if err := h.emailSvc.SendVerificationCode(norm, code); err != nil {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": errMsgFailedSendVerificationCode})
+			return
+		}
+	}
+	c.JSON(http.StatusOK, gin.H{"change_id": changeID, "email": strings.TrimSpace(req.NewEmail)})
+}
+
+// preparePlainEmailChangeTx checks that the account may move to norm, and names
+// the MFA enable that this request proved.
+func preparePlainEmailChangeTx(ctx context.Context, tx *sql.Tx, userID, norm string, mfaEnabled bool) (string, int, string) {
+	if err := auth.CheckAddressAvailableTx(ctx, tx, norm, "", ""); err != nil {
+		if errors.Is(err, auth.ErrEmailAddressTaken) {
+			return "", http.StatusConflict, errMsgEmailAlreadyInUse
+		}
+		return "", http.StatusInternalServerError, errMsgFailedStartEmailChange
+	}
+	proof, err := emailChangeMFAProofTx(ctx, tx, userID, mfaEnabled)
+	if err != nil {
+		return "", http.StatusInternalServerError, errMsgFailedStartEmailChange
+	}
+	return proof, 0, ""
+}
+
+// emailChangeMFAProofTx is the mark that the begin step stores when the caller
+// proved the MFA enable now in force.
+func emailChangeMFAProofTx(ctx context.Context, tx *sql.Tx, userID string, mfaEnabled bool) (string, error) {
+	if !mfaEnabled {
+		return "", nil
+	}
+	stamp, err := mfaEnableStampTx(ctx, tx, userID)
+	if err != nil {
+		return "", err
+	}
+	return ":" + primaryEmailChangeMFAProved + stamp, nil
+}
+
 // ChangePrimaryEmailBegin starts a primary email change (#108 / #936) by
 // verifying the caller's step-up credentials (or single-use SSO re-auth proof
 // for SSO-only accounts), enforcing post_recovery cooldown, running the
 // risky-device secondary-MFA check, reserving the target address for 10m, and
 // emailing a 6-digit verification code to the new address.
 func (h *Handler) ChangePrimaryEmailBegin(c *gin.Context) {
+	if h.acctRecovery == nil {
+		h.beginPlainEmailChange(c)
+		return
+	}
 	userID := c.GetString("user_id")
 	ctx := c.Request.Context()
 	session, ok := h.requireChangeSession(c)
@@ -693,7 +798,7 @@ func (h *Handler) ChangePrimaryEmailBegin(c *gin.Context) {
 	}
 	norm := auth.NormalizeEmail(req.NewEmail)
 	if !isValidEmail(norm) {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid email address"})
+		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgInvalidEmailAddress})
 		return
 	}
 
@@ -709,7 +814,10 @@ func (h *Handler) ChangePrimaryEmailBegin(c *gin.Context) {
 
 	// A provider can return a proof from a sign-in the browser already had, so it
 	// never stands alone where the account has another factor.
-	risky := h.assessEmailChangeRisk(c, userID, session) || req.SSOReauthToken != ""
+	risky := req.SSOReauthToken != ""
+	if !risky {
+		risky = h.assessEmailChangeRisk(c, userID, session)
+	}
 	phoneOK, aborted := h.precheckPhoneSecondaryMFA(c, userID, session.epoch, issueKey, req)
 	if aborted {
 		return
@@ -754,17 +862,11 @@ func (h *Handler) ChangePrimaryEmailBegin(c *gin.Context) {
 		c.JSON(status, gin.H{"error": msg})
 		return
 	}
-	mfaProof := ""
-	if subj.MFAEnabled {
-		stamp, err := mfaEnableStampTx(ctx, tx, userID)
-		if err != nil {
-			h.refundEmailChangeIssueBudget(ctx, issueKey)
-			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedStartEmailChange})
-			return
-		}
-		mfaProof = ":" + primaryEmailChangeMFAProved + stamp
+	mfaProof, err := emailChangeMFAProofTx(ctx, tx, userID, subj.MFAEnabled)
+	if err == nil {
+		err = tx.Commit()
 	}
-	if err := tx.Commit(); err != nil {
+	if err != nil {
 		h.refundEmailChangeIssueBudget(ctx, issueKey)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedStartEmailChange})
 		return
@@ -777,9 +879,6 @@ func (h *Handler) ChangePrimaryEmailBegin(c *gin.Context) {
 }
 
 func (h *Handler) assessEmailChangeRisk(c *gin.Context, userID string, session changeSession) bool {
-	if h.acctRecovery == nil {
-		return false
-	}
 	riskRes, riskErr := accountrecovery.AssessDeviceRisk(c.Request.Context(), h.db, accountrecovery.DeviceSignal{
 		UserID:         userID,
 		RefreshTokenID: session.sessionID,
@@ -864,9 +963,7 @@ func (h *Handler) lockPrimaryEmailChangeTx(c *gin.Context, tx *sql.Tx, userID, n
 	}
 	if err := accountrecovery.EnforceChangeAllowedTx(ctx, tx, userID, true); err != nil {
 		h.refundEmailChangeIssueBudget(ctx, issueKey)
-		if !h.handleRecoveryStateErr(c, err) {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedStartEmailChange})
-		}
+		h.refuseRecoveryState(c, err, errMsgFailedStartEmailChange)
 		return stepup.Subject{}, false
 	}
 	if err := accountrecovery.MarkFactorsTx(ctx, tx); err != nil {
@@ -1015,7 +1112,7 @@ func (h *Handler) handleEmailChangeSecondaryMFATx(c *gin.Context, tx *sql.Tx, in
 		}
 		return true
 	}
-	if !in.risky || h.acctRecovery == nil {
+	if !in.risky {
 		return true
 	}
 	return h.requestEmailChangeSecondaryMFATx(c, tx, in)
@@ -1504,7 +1601,7 @@ func (h *Handler) ChangePrimaryEmailConfirm(c *gin.Context) {
 		}
 	}()
 
-	outcome, status, msg := applyPrimaryEmailChangeTx(ctx, tx, userID, newEmail, middleware.TokenCredentialEpoch(c), mfaProof, fenceOp)
+	outcome, status, msg := h.applyPrimaryEmailChangeTx(ctx, tx, userID, newEmail, middleware.TokenCredentialEpoch(c), mfaProof, fenceOp)
 	if outcome.recoveryStateErr != nil {
 		if !h.handleRecoveryStateErr(c, outcome.recoveryStateErr) {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedUpdateEmail})
@@ -1545,13 +1642,16 @@ func (h *Handler) ChangePrimaryEmailConfirm(c *gin.Context) {
 // announceEmailChangeRecovery records the opened recovery window and tells the
 // addresses the account had before the change.
 func (h *Handler) announceEmailChangeRecovery(c *gin.Context, recipients []string) {
+	if h.acctRecovery == nil {
+		return
+	}
 	h.emitHTTPEvent(c, securityevent.Event{
 		EventType:  securityevent.EventSecurityControl,
 		Outcome:    securityevent.OutcomeSuccess,
 		Severity:   securityevent.SeverityMedium,
 		ReasonCode: securityevent.ReasonRecoveryEligibleOpened,
 	})
-	if h.acctRecovery != nil && len(recipients) > 0 {
+	if len(recipients) > 0 {
 		h.acctRecovery.NotifyRecoveryWindowOpened(c.Request.Context(), accountrecovery.NoticeInput{
 			Recipients: recipients,
 			ChangeKind: "email",
@@ -1680,6 +1780,22 @@ func mfaEnableStampTx(ctx context.Context, tx *sql.Tx, userID string) (string, e
 	return auth.MFAUpgradeBypassValue(enabledAt.Time), nil
 }
 
+// checkEmailChangeMFAProofTx refuses a proof of an MFA enable that is no longer
+// in force.
+func checkEmailChangeMFAProofTx(ctx context.Context, tx *sql.Tx, userID string, mfaEnabled bool, proof string) (int, string) {
+	if !mfaEnabled {
+		return 0, ""
+	}
+	stamp, err := mfaEnableStampTx(ctx, tx, userID)
+	if err != nil {
+		return http.StatusInternalServerError, errMsgFailedUpdateEmail
+	}
+	if proof != stamp {
+		return http.StatusConflict, errMsgRestartEmailChange
+	}
+	return 0, ""
+}
+
 func (h *Handler) beginEmailChangeFence(ctx context.Context, userID string) (*credepoch.Op, int, string) {
 	if h.credFence == nil {
 		return nil, http.StatusServiceUnavailable, errMsgEmailChangeUnavailable
@@ -1696,7 +1812,7 @@ func (h *Handler) beginEmailChangeFence(ctx context.Context, userID string) (*cr
 // judged again here, under the users row lock: a session that never proved a
 // factor of the enable now in force must not move the email, or receive a
 // session newer than mfa_enabled_at.
-func applyPrimaryEmailChangeTx(ctx context.Context, tx *sql.Tx, userID, newEmail, credEpoch, mfaProof string, fenceOp *credepoch.Op) (emailChangeOutcome, int, string) {
+func (h *Handler) applyPrimaryEmailChangeTx(ctx context.Context, tx *sql.Tx, userID, newEmail, credEpoch, mfaProof string, fenceOp *credepoch.Op) (emailChangeOutcome, int, string) {
 	var out emailChangeOutcome
 	if err := auth.AcquireEmailAddressLockTx(ctx, tx, newEmail); err != nil {
 		return out, http.StatusInternalServerError, errMsgFailedUpdateEmail
@@ -1713,14 +1829,8 @@ func applyPrimaryEmailChangeTx(ctx context.Context, tx *sql.Tx, userID, newEmail
 		}
 		return out, http.StatusUnauthorized, stepup.ErrMsgAuthenticationRequired
 	}
-	if subj.MFAEnabled {
-		stamp, err := mfaEnableStampTx(ctx, tx, userID)
-		if err != nil {
-			return out, http.StatusInternalServerError, errMsgFailedUpdateEmail
-		}
-		if mfaProof != stamp {
-			return out, http.StatusConflict, errMsgRestartEmailChange
-		}
+	if status, msg := checkEmailChangeMFAProofTx(ctx, tx, userID, subj.MFAEnabled, mfaProof); status != 0 {
+		return out, status, msg
 	}
 	if err := accountrecovery.EnforceChangeAllowedTx(ctx, tx, userID, true); err != nil {
 		out.recoveryStateErr = err
@@ -1741,13 +1851,7 @@ func applyPrimaryEmailChangeTx(ctx context.Context, tx *sql.Tx, userID, newEmail
 	}
 
 	// The snapshot reads the account as it was before the change.
-	window, err := accountrecovery.OpenRecoveryWindowTx(ctx, tx, accountrecovery.OpenWindowInput{
-		UserID:              userID,
-		TriggerKind:         accountrecovery.TriggerEmailChange,
-		NewPrimaryEmail:     newEmail,
-		NewPrimaryEmailNorm: newEmail,
-	})
-	if err != nil {
+	if out.noticeRecipients, err = h.openEmailChangeWindowTx(ctx, tx, userID, newEmail); err != nil {
 		return out, http.StatusInternalServerError, errMsgFailedUpdateEmail
 	}
 	if err := moveEmailTx(ctx, tx, userID, newEmail); err != nil {
@@ -1757,8 +1861,22 @@ func applyPrimaryEmailChangeTx(ctx context.Context, tx *sql.Tx, userID, newEmail
 	if err != nil {
 		return out, http.StatusInternalServerError, errMsgFailedUpdateEmail
 	}
-	out.noticeRecipients = window.NoticeRecipients
 	return out, 0, ""
+}
+
+// openEmailChangeWindowTx opens the recovery window and returns the addresses to
+// tell. It does nothing while the recovery window is off.
+func (h *Handler) openEmailChangeWindowTx(ctx context.Context, tx *sql.Tx, userID, newEmail string) ([]string, error) {
+	if h.acctRecovery == nil {
+		return nil, nil
+	}
+	window, err := accountrecovery.OpenRecoveryWindowTx(ctx, tx, accountrecovery.OpenWindowInput{
+		UserID:              userID,
+		TriggerKind:         accountrecovery.TriggerEmailChange,
+		NewPrimaryEmail:     newEmail,
+		NewPrimaryEmailNorm: newEmail,
+	})
+	return window.NoticeRecipients, err
 }
 
 // lockEmailChangeUserTx takes the family authority prefix, as ChangePassword

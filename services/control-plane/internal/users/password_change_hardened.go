@@ -137,6 +137,13 @@ func (h *Handler) respondRecoveryStateError(c *gin.Context, err error, route sec
 	return false
 }
 
+// dropRecoveryFields ignores what only the hardened change understands.
+func (req *ChangePasswordRequest) dropRecoveryFields() {
+	req.ForgotPassword, req.E2EEReset, req.AcknowledgeDataLoss = false, false, false
+	req.PublicKey, req.SecondaryChallengeID = "", ""
+	req.SupplementalMFA, req.SecondaryMFA = nil, nil
+}
+
 // validateChangePasswordRequest validates mode-specific fields across all three
 // POST /api/v1/users/me/password modes.
 func validateChangePasswordRequest(req *ChangePasswordRequest) (int, string) {
@@ -302,6 +309,15 @@ func lockCredentialSessionTx(ctx context.Context, tx *sql.Tx, userID uuid.UUID, 
 	return user, nil
 }
 
+// lockPasswordChangeTx locks the account for a password change. Only the
+// hardened change also refuses a session that a credential change overtook.
+func (h *Handler) lockPasswordChangeTx(ctx context.Context, tx *sql.Tx, change passwordChangeExecution) (loginfamily.UserAuthority, error) {
+	if h.accountRecovery == nil {
+		return lockCredentialUserTx(ctx, tx, change.userID)
+	}
+	return lockCredentialSessionTx(ctx, tx, change.userID, change.session.epoch)
+}
+
 // SendForgotPasswordEmailCode sends a 6-digit OTP to the authenticated user's
 // current primary email for the inline forgot-password flow.
 // POST /api/v1/users/me/password/forgot/send-code
@@ -432,6 +448,9 @@ func (h *Handler) parseAndValidateChangePasswordRequest(c *gin.Context, req *Cha
 	if err := c.ShouldBindJSON(req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Current password, new password, and re-wrapped keys are required"})
 		return uuid.Nil, nil, nil, false
+	}
+	if h.accountRecovery == nil {
+		req.dropRecoveryFields()
 	}
 	if status, msg := validateChangePasswordRequest(req); status != 0 {
 		c.JSON(status, gin.H{"error": msg})
@@ -714,12 +733,10 @@ func (h *Handler) handleRiskyDeviceSecondaryMFATx(ctx context.Context, tx *sql.T
 		status, body = h.verifyChallengeCodeTx(ctx, tx, ref, in.credential.Code, errMsgInvalidSecondaryCode)
 		return status, body, nil
 	case "phone":
-		if in.phoneVerified {
-			var err error
-			if verified, err = h.secondaryMFA.ConsumePhoneSecondaryTx(ctx, tx, ref.userID, ref.id, in.session.epoch); err != nil {
-				h.log.Error("Phone secondary approval could not be spent", "error", err)
-				return http.StatusInternalServerError, gin.H{"error": errMsgMFAVerificationFailed}, nil
-			}
+		var err error
+		if verified, err = h.spendPhoneApprovalTx(ctx, tx, ref, in); err != nil {
+			h.log.Error("Phone secondary approval could not be spent", "error", err)
+			return http.StatusInternalServerError, gin.H{"error": errMsgMFAVerificationFailed}, nil
 		}
 	case "totp", "webauthn":
 		used, status, body, cause := h.verifyFactorTx(ctx, tx, ref.userID, stepup.PurposePasswordChangeSecondary, in.credential.Code)
@@ -736,6 +753,15 @@ func (h *Handler) handleRiskyDeviceSecondaryMFATx(ctx context.Context, tx *sql.T
 	}
 	status, body = h.challengeFailure(accountrecovery.ConsumeChallengeTx(ctx, tx, ref.id, ref.userID, ref.action), errMsgInvalidSecondaryChallenge)
 	return status, body, nil
+}
+
+// spendPhoneApprovalTx reports whether a phone code that the provider approved
+// for this challenge was still unused.
+func (h *Handler) spendPhoneApprovalTx(ctx context.Context, tx *sql.Tx, ref challengeRef, in secondaryMFAInput) (bool, error) {
+	if !in.phoneVerified {
+		return false, nil
+	}
+	return h.secondaryMFA.ConsumePhoneSecondaryTx(ctx, tx, ref.userID, ref.id, in.session.epoch)
 }
 
 func hasFactorFamilyConflict(consumed []string, candidate string) bool {

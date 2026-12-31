@@ -19,6 +19,13 @@ const (
 	newDeviceCode       = "246802"
 )
 
+// setupRecoveryTS is setupTS with ACCOUNT_RECOVERY_WINDOW on.
+func setupRecoveryTS(t *testing.T) *testhelpers.TestServer {
+	t.Helper()
+	t.Setenv("TEST_ACCOUNT_RECOVERY_WINDOW", "true")
+	return setupTS(t)
+}
+
 type deviceSession struct{ token, machine string }
 
 func (s deviceSession) post(ts *testhelpers.TestServer, path string, body any) *httptest.ResponseRecorder {
@@ -98,7 +105,7 @@ func requireRefusal(t *testing.T, w *httptest.ResponseRecorder, status int, code
 }
 
 func TestNewDevice_TrustingItselfDoesNotSkipSecondFactor(t *testing.T) {
-	ts := setupTS(t)
+	ts := setupRecoveryTS(t)
 	u, _ := userWithBackupEmail(t, ts, "selftrust")
 	s := newDeviceSession(t, ts, u)
 	w := s.post(ts, "/api/v1/mfa/trusted-devices", map[string]any{"device_name": "x", "password": u.Password})
@@ -109,7 +116,7 @@ func TestNewDevice_TrustingItselfDoesNotSkipSecondFactor(t *testing.T) {
 }
 
 func TestNewDevice_RemovingTheFactorMakesTheChangeWait(t *testing.T) {
-	ts := setupTS(t)
+	ts := setupRecoveryTS(t)
 	u, backupID := userWithBackupEmail(t, ts, "removefactor")
 	s := newDeviceSession(t, ts, u)
 	w := s.do(ts, http.MethodDelete, "/api/v1/mfa/backup-emails/"+backupID, map[string]any{"password": u.Password})
@@ -138,7 +145,7 @@ func TestForgotPassword_RefusesWhatAccountRecoveryRefuses(t *testing.T) {
 		{name: "unknown reserved factor", reserved: "{future_factor}", flags: "{}"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ts := setupTS(t)
+			ts := setupRecoveryTS(t)
 			u := ts.CreateTestUser(t, "forgotpolicy")
 			s := knownDeviceSession(t, ts, u)
 			_, err := ts.DB.Exec(`UPDATE users SET recovery_only_methods = $1, mfa_methods = $2, recovery_hardened = $3 WHERE id = $4`, tc.reserved, tc.flags, tc.hardened, u.ID)
@@ -154,7 +161,7 @@ func TestForgotPassword_RefusesWhatAccountRecoveryRefuses(t *testing.T) {
 }
 
 func TestForgotPassword_KnownDeviceStillOwesTheRecoveryFactor(t *testing.T) {
-	ts := setupTS(t)
+	ts := setupRecoveryTS(t)
 	u := ts.CreateTestUser(t, "forgotowed")
 	enrollTOTP(t, ts, u)
 	_, err := ts.DB.Exec(`UPDATE users SET recovery_only_methods = '{totp}' WHERE id = $1`, u.ID)
@@ -167,7 +174,7 @@ func TestForgotPassword_KnownDeviceStillOwesTheRecoveryFactor(t *testing.T) {
 }
 
 func TestEmailChange_SendLimitFollowsTheMailbox(t *testing.T) {
-	ts := setupTS(t)
+	ts := setupRecoveryTS(t)
 	u := ts.CreateTestUser(t, "sendlimit")
 	s := knownDeviceSession(t, ts, u)
 	send := func(addr string) int {
@@ -192,7 +199,7 @@ func TestNewDevice_RefreshDoesNotMakeItKnown(t *testing.T) {
 		{"no machine id, other address", "", "", "198.51.100.7:4321"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ts := setupTS(t)
+			ts := setupRecoveryTS(t)
 			u, _ := userWithBackupEmail(t, ts, "refreshdevice")
 			h := http.Header{}
 			if tc.ownerMachine != "" {
@@ -222,7 +229,7 @@ func TestNewDevice_RefreshDoesNotMakeItKnown(t *testing.T) {
 }
 
 func TestSecondaryBackupEmailCode_DailyLimit(t *testing.T) {
-	ts := setupTS(t)
+	ts := setupRecoveryTS(t)
 	u, backupID := userWithBackupEmail(t, ts, "dailycodes")
 	s := newDeviceSession(t, ts, u)
 	send := func() *httptest.ResponseRecorder {

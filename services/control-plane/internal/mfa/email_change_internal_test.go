@@ -167,7 +167,7 @@ func TestEmailChangeRefusesAnUnknownUser(t *testing.T) {
 	for _, id := range []string{"not-a-uuid", uuid.NewString()} {
 		tx, err := db.Begin()
 		require.NoError(t, err)
-		_, status, _ := applyPrimaryEmailChangeTx(t.Context(), tx, id, "nobody@example.test", "", "", nil)
+		_, status, _ := (&Handler{}).applyPrimaryEmailChangeTx(t.Context(), tx, id, "nobody@example.test", "", "", nil)
 		require.Equal(t, http.StatusUnauthorized, status, id)
 		require.NoError(t, tx.Rollback())
 	}

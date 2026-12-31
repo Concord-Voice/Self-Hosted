@@ -41,7 +41,7 @@ atomically under the user lock, and simple-mode revocation authorization windows
 are keyed per logical login family and versioned by `session_revoke_auth_gen`.
 
 **Implementation note (2026-12-29, account email and password updates, risky-device secondary MFA, 24-hour recovery window, and SSO re-auth):**
-migrations `000296` (`account_recovery_window`) and `000297`
+migrations `000299` (`account_recovery_window`) and `000300`
 (`validate_phone_mfa_secondary_purpose`) introduce the schema backing
 `internal/accountrecovery`, `account_change_challenges`, `sso_reauth_proofs`,
 and the append-only recovery snapshot tables. Primary email changes
@@ -68,6 +68,12 @@ checks strict `(user_id, provider, provider_user_id)` ownership without ever
 auto-linking by email (preserving Apple `privaterelay` non-auto-link rules).
 Self-service recovery portal execution and claim redemption remain out of scope
 here and are tracked in `#937`.
+All of this runs only with `ACCOUNT_RECOVERY_WINDOW=true`. It ships off, because the
+released apps do not yet handle `secondary_mfa_required` and the recovery page does not
+exist. While it is off, the handlers have no recovery service, both changes need only the
+current password and the account's own factor, and the new routes are not registered. The
+schema and the record of removed factors are there in both modes, so turning it on needs
+no migration.
 
 **Recovery attempt policy (revised 2026-11-18, #344):** email recovery now
 sends a single-use recovery key with 256 random bits. Guessing one is

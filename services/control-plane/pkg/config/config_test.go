@@ -1998,6 +1998,27 @@ func TestOIDCSubjectPrefixShapeMatchesVerifier(t *testing.T) {
 	assert.Equal(t, oidcSubjectPrefixShape.String(), string(m[1]))
 }
 
+// Off unless the operator turns it on, and a typo stops startup.
+func TestAccountRecoveryWindowParsing(t *testing.T) {
+	for v, on := range map[string]bool{"": false, "false": false, "0": false, "true": true, " TRUE ": true, "1": true} {
+		got, err := accountRecoveryWindow(v)
+		require.NoError(t, err, v)
+		assert.Equal(t, on, got, v)
+	}
+	t.Setenv("ENVIRONMENT", "development")
+	t.Setenv("ACCOUNT_RECOVERY_WINDOW", "")
+	cfg, err := Load()
+	require.NoError(t, err)
+	assert.False(t, cfg.AccountRecoveryWindow)
+	t.Setenv("ACCOUNT_RECOVERY_WINDOW", "true")
+	cfg, err = Load()
+	require.NoError(t, err)
+	assert.True(t, cfg.AccountRecoveryWindow)
+	t.Setenv("ACCOUNT_RECOVERY_WINDOW", "yes")
+	_, err = Load()
+	require.ErrorContains(t, err, "ACCOUNT_RECOVERY_WINDOW")
+}
+
 func TestRecoveryLegacyCodeDefaultsOn(t *testing.T) {
 	assert.False(t, Config{}.RecoveryLegacyCodeDisabled, "zero value keeps the legacy code")
 	t.Setenv("ENVIRONMENT", "development")

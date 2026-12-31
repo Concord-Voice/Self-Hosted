@@ -57,14 +57,7 @@ func Rekey(ctx context.Context, db *sql.DB, ring *Keyring, batchSize int, dryRun
 	active := ring.ActiveVersion()
 
 	if dryRun {
-		var err error
-		if res.Scanned, err = countPendingRows(ctx, db, active); err != nil {
-			return res, err
-		}
-		if res.SnapshotPending, err = countSnapshotsOnOldKey(ctx, db, countTOTPSnapshotsSQL, active, false); err != nil {
-			return res, err
-		}
-		return res, nil
+		return rekeyDryRun(ctx, db, active)
 	}
 
 	// Keyset pagination on the native uuid PK. An empty cursor is the first page
@@ -89,6 +82,14 @@ func Rekey(ctx context.Context, db *sql.DB, ring *Keyring, batchSize int, dryRun
 			return res, err
 		}
 	}
+}
+
+func rekeyDryRun(ctx context.Context, db *sql.DB, active int) (res RekeyResult, err error) {
+	if res.Scanned, err = countPendingRows(ctx, db, active); err != nil {
+		return res, err
+	}
+	res.SnapshotPending, err = countSnapshotsOnOldKey(ctx, db, countTOTPSnapshotsSQL, active, false)
+	return res, err
 }
 
 // countPendingRows returns the number of seeds that still require a non-active

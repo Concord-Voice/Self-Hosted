@@ -139,8 +139,9 @@ type Handler struct {
 	authorityEnroller AuthorityEnroller
 
 	// accountRecovery backs the 24-hour recovery window, cooldown checks,
-	// risky-device challenges, and post-commit notices. Nil preserves legacy
-	// behavior in tests that do not wire recovery.
+	// risky-device challenges, and post-commit notices. Nil while
+	// ACCOUNT_RECOVERY_WINDOW is off: a password change then needs only the
+	// current password and the account's own factor.
 	accountRecovery *accountrecovery.Service
 	secondaryMFA    SecondaryMFAChecker
 	emailService    VerificationMailer
@@ -2436,31 +2437,12 @@ func (h *Handler) executePasswordChange(ctx context.Context, change passwordChan
 		}
 	}()
 
-	userAuthority, err := lockCredentialSessionTx(ctx, tx, change.userID, change.session.epoch)
+	userAuthority, err := h.lockPasswordChangeTx(ctx, tx, change)
 	if err != nil {
 		return outcome, err
 	}
-	if h.accountRecovery != nil {
-		if err := accountrecovery.EnforceChangeAllowedTx(ctx, tx, change.userID.String(), true); err != nil {
-			return outcome, err
-		}
-	}
-	if err := accountrecovery.MarkFactorsTx(ctx, tx); err != nil {
+	if outcome.mfaVerified, err = h.authorizePasswordChangeTx(ctx, tx, change); err != nil {
 		return outcome, err
-	}
-	// Keep transactional factor consumption ahead of family capture.
-	primaryMethod, err := h.verifyStepUpWithLockedUser(
-		ctx, tx, change.userID, stepup.PurposePasswordChange, change.currentPassword, change.mfaCode, change.mfaCharged,
-	)
-	if err != nil {
-		return outcome, err
-	}
-	outcome.mfaVerified = primaryMethod != ""
-
-	if change.risky {
-		if err := h.checkRiskyDeviceForPasswordChangeTx(ctx, tx, change, primaryMethod); err != nil {
-			return outcome, err
-		}
 	}
 
 	// Capture families before any domain mutation; the epoch parent owns them.
@@ -2485,16 +2467,8 @@ func (h *Handler) executePasswordChange(ctx context.Context, change passwordChan
 	if err := rotateLinkPreviewPolicy(ctx, tx, change.userID, change.domains, domainVersions); err != nil {
 		return passwordChangeOutcome{}, err
 	}
-	if h.accountRecovery != nil {
-		recoveryRes, err := accountrecovery.OpenRecoveryWindowTx(ctx, tx, accountrecovery.OpenWindowInput{
-			UserID:      change.userID.String(),
-			TriggerKind: accountrecovery.TriggerPasswordChange,
-		})
-		if err != nil {
-			return passwordChangeOutcome{}, fmt.Errorf("open recovery window: %w", err)
-		}
-		outcome.recoveryOpened = true
-		outcome.recoveryRecipients = recoveryRes.NoticeRecipients
+	if err := h.openPasswordChangeWindowTx(ctx, tx, change.userID, &outcome); err != nil {
+		return passwordChangeOutcome{}, err
 	}
 	if err := splitcredential.WriteTx(ctx, tx, change.userID, change.credential); err != nil {
 		return passwordChangeOutcome{}, fmt.Errorf("update password: %w", err)
@@ -2517,6 +2491,46 @@ func (h *Handler) executePasswordChange(ctx context.Context, change passwordChan
 		return passwordChangeOutcome{owners: owners}, errors.Join(errCommitAmbiguous, err)
 	}
 	return outcome, nil
+}
+
+// authorizePasswordChangeTx applies the recovery lock and spends the factors of
+// the change. It reports whether a factor besides the password was used.
+func (h *Handler) authorizePasswordChangeTx(ctx context.Context, tx *sql.Tx, change passwordChangeExecution) (bool, error) {
+	if err := accountrecovery.EnforceChangeAllowedTx(ctx, tx, change.userID.String(), true); err != nil {
+		return false, err
+	}
+	if err := accountrecovery.MarkFactorsTx(ctx, tx); err != nil {
+		return false, err
+	}
+	// Keep transactional factor consumption ahead of family capture.
+	primaryMethod, err := h.verifyStepUpWithLockedUser(
+		ctx, tx, change.userID, stepup.PurposePasswordChange, change.currentPassword, change.mfaCode, change.mfaCharged,
+	)
+	if err != nil {
+		return false, err
+	}
+	if change.risky {
+		err = h.checkRiskyDeviceForPasswordChangeTx(ctx, tx, change, primaryMethod)
+	}
+	return primaryMethod != "", err
+}
+
+// openPasswordChangeWindowTx opens the recovery window before the credentials
+// change. It does nothing while the recovery window is off.
+func (h *Handler) openPasswordChangeWindowTx(ctx context.Context, tx *sql.Tx, userID uuid.UUID, outcome *passwordChangeOutcome) error {
+	if h.accountRecovery == nil {
+		return nil
+	}
+	window, err := accountrecovery.OpenRecoveryWindowTx(ctx, tx, accountrecovery.OpenWindowInput{
+		UserID:      userID.String(),
+		TriggerKind: accountrecovery.TriggerPasswordChange,
+	})
+	if err != nil {
+		return fmt.Errorf("open recovery window: %w", err)
+	}
+	outcome.recoveryOpened = true
+	outcome.recoveryRecipients = window.NoticeRecipients
+	return nil
 }
 
 // respondChangePasswordError maps executePasswordChange failures onto their

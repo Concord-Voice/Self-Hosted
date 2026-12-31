@@ -224,6 +224,7 @@ services:
       SMTP_USERNAME: "${SMTP_USERNAME:-}"
       SMTP_PASSWORD: "${SMTP_PASSWORD:-}"
       SMTP_FROM: "${SMTP_FROM:?SMTP_FROM must be set}"
+      ACCOUNT_RECOVERY_WINDOW: "${ACCOUNT_RECOVERY_WINDOW:-false}"
       RECOVERY_PORTAL_URL: "${RECOVERY_PORTAL_URL:-}"
       WEBAUTHN_RP_ID: "${WEBAUTHN_RP_ID:-${DOMAIN:?DOMAIN must be set}}"
       WEBAUTHN_RP_ORIGINS: "${WEBAUTHN_RP_ORIGINS:-https://${DOMAIN},https://api.${DOMAIN},app://concord,spa-cache://concord,https://spa.${DOMAIN}}"

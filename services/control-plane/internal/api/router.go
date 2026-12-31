@@ -45,6 +45,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/mfa"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/middleware"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/notifications"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/oauth"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/opsmetrics"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/ownership"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/phoneverify"
@@ -868,8 +869,12 @@ type accountRecoveryWiring struct {
 
 // wireAccountRecovery constructs the shared accountrecovery.Service and wires
 // it into the MFA and users handlers. Extracted from NewRouter to keep
-// its cognitive complexity within bounds.
+// its cognitive complexity within bounds. While ACCOUNT_RECOVERY_WINDOW is off
+// the handlers get no service, and account changes work as they did before it.
 func wireAccountRecovery(w accountRecoveryWiring) {
+	if !w.cfg.AccountRecoveryWindow {
+		return
+	}
 	var mailer accountrecovery.RecoveryMailer
 	if w.emailSvc != nil {
 		mailer = w.emailSvc
@@ -885,6 +890,7 @@ func wireAccountRecovery(w accountRecoveryWiring) {
 		w.usersHandler.SetEmailService(w.emailSvc)
 	}
 	w.usersHandler.SetSecurityEvents(w.securityEvents)
+	requireAccountRecoveryWired(w.log, w.mfaHandler, w.usersHandler)
 }
 
 // requireAccountRecoveryWired fatal-exits when the MFA or users handler lacks
@@ -1717,7 +1723,6 @@ func NewRouter(
 		mfaHandler:     mfaHandler,
 		usersHandler:   usersHandler,
 	})
-	requireAccountRecoveryWired(log, mfaHandler, usersHandler)
 
 	// Client attestation (#677, ADR-0010). When REQUIRE_CLIENT_ATTESTATION=false
 	// (self-hosted default), we still wire the surface so the verify endpoint
@@ -2818,16 +2823,7 @@ func NewRouter(
 				)
 			}
 
-			// Authenticated SSO re-authentication routes for sensitive account changes.
-			ssoReauthRoutes := protected.Group("/auth/sso/:provider")
-			ssoReauthRoutes.Use(
-				requireSSODeployment(cfg),
-				middleware.RateLimitByUserFailClosed(redis, 10, 15*time.Minute),
-			)
-			{
-				ssoReauthRoutes.POST("/reauth/begin", oauthHandler.ReauthBegin)
-				ssoReauthRoutes.POST("/reauth/complete", oauthHandler.ReauthComplete)
-			}
+			registerAccountRecoveryRoutes(protected, redis, cfg, oauthHandler, mfaHandler, usersHandler)
 
 			// User routes (GET /users/me is in the pendingOK group above)
 			userRoutes := protected.Group("/users")
@@ -2846,14 +2842,6 @@ func NewRouter(
 				userRoutes.POST("/me/email/confirm",
 					middleware.RateLimitByUser(redis, 10, 1*time.Minute),
 					mfaHandler.ChangePrimaryEmailConfirm,
-				)
-				userRoutes.POST("/me/account-change/secondary-mfa/send",
-					middleware.RateLimitByUserFailClosed(redis, 5, 15*time.Minute),
-					mfaHandler.SendAccountChangeSecondaryMFA,
-				)
-				userRoutes.POST("/me/password/forgot/send-code",
-					middleware.RateLimitByUserFailClosed(redis, 3, 15*time.Minute),
-					usersHandler.SendForgotPasswordEmailCode,
 				)
 
 				// Get E2EE keys (for password change re-wrapping)
@@ -4199,6 +4187,32 @@ func registerPublicTier1MediaRoutes(v1 *gin.RouterGroup, mediaHandler *media.Han
 		v1.GET("/media/emojis/:server_id/:emoji_id", mediaUnavailable)
 		v1.GET("/media/feedback-screenshots/:id", feedbackHandler.RequireEnabled, mediaUnavailable)
 	}
+}
+
+// registerAccountRecoveryRoutes adds the routes that only the hardened account
+// changes use. They answer 404 while ACCOUNT_RECOVERY_WINDOW is off.
+func registerAccountRecoveryRoutes(protected *gin.RouterGroup, redis *redis.Client, cfg *config.Config, oauthHandler *oauth.Handler, mfaHandler *mfa.Handler, usersHandler *users.Handler) {
+	if !cfg.AccountRecoveryWindow {
+		return
+	}
+	// Authenticated SSO re-authentication routes for sensitive account changes.
+	ssoReauthRoutes := protected.Group("/auth/sso/:provider")
+	ssoReauthRoutes.Use(
+		requireSSODeployment(cfg),
+		middleware.RateLimitByUserFailClosed(redis, 10, 15*time.Minute),
+	)
+	ssoReauthRoutes.POST("/reauth/begin", oauthHandler.ReauthBegin)
+	ssoReauthRoutes.POST("/reauth/complete", oauthHandler.ReauthComplete)
+
+	userRoutes := protected.Group("/users")
+	userRoutes.POST("/me/account-change/secondary-mfa/send",
+		middleware.RateLimitByUserFailClosed(redis, 5, 15*time.Minute),
+		mfaHandler.SendAccountChangeSecondaryMFA,
+	)
+	userRoutes.POST("/me/password/forgot/send-code",
+		middleware.RateLimitByUserFailClosed(redis, 3, 15*time.Minute),
+		usersHandler.SendForgotPasswordEmailCode,
+	)
 }
 
 // registerProtectedMediaRoutes registers the authenticated media upload,

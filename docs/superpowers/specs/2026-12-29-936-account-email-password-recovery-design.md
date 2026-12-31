@@ -12,7 +12,7 @@
 ## 1. Scope & Boundary (`#936` vs. `#937`)
 
 ### In Scope for `#936`
-1. Paired PostgreSQL 16 migrations `000296_account_recovery_window.{up,down}.sql` and `000297_validate_phone_mfa_secondary_purpose.{up,down}.sql` creating the shared recovery lifecycle state machine, 24-hour credential/factor snapshot store, durable secondary-MFA / forgot-password challenge store, single-use SSO re-authentication proof store, and widening `phone_mfa_operations_purpose_check` with `'secondary_mfa'`.
+1. Paired PostgreSQL 16 migrations `000299_account_recovery_window.{up,down}.sql` and `000300_validate_phone_mfa_secondary_purpose.{up,down}.sql` creating the shared recovery lifecycle state machine, 24-hour credential/factor snapshot store, durable secondary-MFA / forgot-password challenge store, single-use SSO re-authentication proof store, and widening `phone_mfa_operations_purpose_check` with `'secondary_mfa'`.
 2. New dependency-free domain package `services/control-plane/internal/accountrecovery` (zero circular imports).
 3. Hardened `POST /api/v1/users/me/email/begin` and `POST /api/v1/users/me/email/confirm` (`internal/mfa/backup_emails.go`) — preserving full backwards compatibility with existing callers.
 4. Hardened `POST /api/v1/users/me/password` (`internal/users/handlers.go`) — preserving full backwards compatibility while adding inline `forgot_password` fallback (`e2ee_reset: false` re-wrap vs. `e2ee_reset: true` explicit key reset).
@@ -36,14 +36,14 @@
 
 ---
 
-## 2. Database Schema (Paired Migrations `000296` + `000297`)
+## 2. Database Schema (Paired Migrations `000299` + `000300`)
 
 ### Design Constraints
 - **Zero alterations to `users`:** Avoids `ACCESS EXCLUSIVE` on `users` and preserves migration `000189`'s strict credential-column classification (`TestMigration000189_CredentialColumnsAreAllClassified`).
-- **No `accountguard`-reserved column names:** Neither `000296` nor any Go code outside `internal/accountguard` uses `enrolled_at`, `enrol_class`, or `matures_at`.
-- **Single-transaction migration files:** `golang-migrate` executes each `.sql` file as one implicit transaction. Plain `CREATE INDEX` is used on newly created empty tables; widening `phone_mfa_operations_purpose_check` splits `ADD CONSTRAINT ... NOT VALID` + swap (`000296`) from `VALIDATE CONSTRAINT` (`000297`).
+- **No `accountguard`-reserved column names:** Neither `000299` nor any Go code outside `internal/accountguard` uses `enrolled_at`, `enrol_class`, or `matures_at`.
+- **Single-transaction migration files:** `golang-migrate` executes each `.sql` file as one implicit transaction. Plain `CREATE INDEX` is used on newly created empty tables; widening `phone_mfa_operations_purpose_check` splits `ADD CONSTRAINT ... NOT VALID` + swap (`000299`) from `VALIDATE CONSTRAINT` (`000300`).
 
-### `000296_account_recovery_window.up.sql`
+### `000299_account_recovery_window.up.sql`
 Leading statement: `SET LOCAL lock_timeout = '3s';`
 
 1. **`account_recovery_states`** (1:1 sibling of `users`):
@@ -107,15 +107,15 @@ Leading statement: `SET LOCAL lock_timeout = '3s';`
    - `user_id UUID PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE`, `removed_at TIMESTAMPTZ NOT NULL`
    - Written only by `ENABLE ALWAYS` triggers on `user_mfa_totp`, `user_mfa_webauthn`, `user_mfa_phone_factors` and `user_backup_emails`. The sweeper deletes a row after 72 hours.
 
-7. **`000296_account_recovery_window.down.sql` (fail-closed):**
+7. **`000299_account_recovery_window.down.sql` (fail-closed):**
    - `SET LOCAL lock_timeout = '3s';`
    - `LOCK TABLE ... IN ACCESS EXCLUSIVE MODE` before checking emptiness (guarded with `to_regclass`).
    - Refuses rollback (`RAISE EXCEPTION`) if any active `recovery_eligible`/`in_recovery` row, unexpired `post_recovery` row, or `'secondary_mfa'` phone operation exists.
    - Restores and validates original 5-value `phone_mfa_operations_purpose_check`, then drops the factor-removal triggers and the 5 new tables.
 
-### `000297_validate_phone_mfa_secondary_purpose.{up,down}.sql`
+### `000300_validate_phone_mfa_secondary_purpose.{up,down}.sql`
 - Up: `SET LOCAL lock_timeout = '3s'; ALTER TABLE phone_mfa_operations VALIDATE CONSTRAINT phone_mfa_operations_purpose_check;`
-- Down: deliberate no-op comment (`000296.down.sql` restores and validates the original 5-value constraint so `up -> down -> up` preserves identical `pg_constraint.convalidated` state).
+- Down: deliberate no-op comment (`000299.down.sql` restores and validates the original 5-value constraint so `up -> down -> up` preserves identical `pg_constraint.convalidated` state).
 
 ---
 

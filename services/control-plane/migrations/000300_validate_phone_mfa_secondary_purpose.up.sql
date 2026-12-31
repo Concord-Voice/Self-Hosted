@@ -1,6 +1,6 @@
--- 000297_validate_phone_mfa_secondary_purpose.up.sql
+-- 000300_validate_phone_mfa_secondary_purpose.up.sql
 -- Validate the widened phone_mfa_operations_purpose_check constraint in a
--- separate transaction so 000296 releases its ACCESS EXCLUSIVE lock first.
+-- separate transaction so 000299 releases its ACCESS EXCLUSIVE lock first.
 
 SET LOCAL lock_timeout = '3s';
 

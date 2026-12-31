@@ -169,10 +169,7 @@ func TestBackupEmailsLifecycleAndPrimaryChange(t *testing.T) {
 	assert.Equal(t, http.StatusNotFound, doAuthedJSONReq(t, ts, http.MethodDelete, "/api/v1/mfa/backup-emails/"+uuid.NewString(), user.AccessToken, `{"password":"`+testhelpers.TestAuthPlaintext+`"}`).Code)
 	assert.Equal(t, http.StatusOK, doAuthedJSONReq(t, ts, http.MethodDelete, "/api/v1/mfa/backup-emails/"+addBody.ID, user.AccessToken, `{"password":"`+testhelpers.TestAuthPlaintext+`"}`).Code)
 
-	// Primary email change begin & confirm, once the removals above are old
-	// enough for a device without history.
-	_, err := ts.DB.Exec(`UPDATE account_factor_removals SET removed_at = NOW() - INTERVAL '73 hours' WHERE user_id = $1`, user.ID)
-	require.NoError(t, err)
+	// Primary email change begin & confirm.
 	assert.Equal(t, http.StatusBadRequest, doAuthedJSONReq(t, ts, http.MethodPost, "/api/v1/users/me/email/begin", user.AccessToken, `{"new_email":"bad","password":"`+testhelpers.TestAuthPlaintext+`"}`).Code)
 	assert.Equal(t, http.StatusConflict, doAuthedJSONReq(t, ts, http.MethodPost, "/api/v1/users/me/email/begin", user.AccessToken, `{"new_email":"`+other.Email+`","password":"`+testhelpers.TestAuthPlaintext+`"}`).Code)
 

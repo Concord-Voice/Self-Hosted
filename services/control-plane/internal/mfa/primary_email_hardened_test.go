@@ -147,6 +147,7 @@ func TestPrimaryEmailHardened_IssueBudgetFailClosedAndLimit(t *testing.T) {
 // A user ID alone is not a verified session, so nothing can be bound to it.
 func TestPrimaryEmailHardened_RoutesNeedAVerifiedSession(t *testing.T) {
 	h := newMinimalMFAHandler(nil)
+	h.SetAccountRecovery(accountrecovery.NewService(nil, "", nil))
 	for name, handler := range map[string]gin.HandlerFunc{
 		"send":  h.SendAccountChangeSecondaryMFA,
 		"begin": h.ChangePrimaryEmailBegin,

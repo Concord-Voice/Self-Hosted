@@ -326,6 +326,13 @@ type Config struct {
 	// cannot accept a recovery key.
 	RecoveryLegacyCodeDisabled bool
 
+	// AccountRecoveryWindow turns on the hardened email and password changes
+	// (ACCOUNT_RECOVERY_WINDOW=true): the 24-hour recovery window and its notice,
+	// the second factor on a new device, SSO re-authentication and the signed-in
+	// forgot-password change. Off by default, because clients must understand the
+	// secondary_mfa_required answer first.
+	AccountRecoveryWindow bool
+
 	// RecoveryPortalURL is the static HTTPS URL linked in tokenless account
 	// change recovery notices. Defaults to "https://concordvoice.chat/recovery"
 	// on SaaS instances and "" on self-hosted instances. Empty omits the link
@@ -582,6 +589,21 @@ func recoveryLegacyCodeDisabled(raw string) (bool, error) {
 	return !on, nil
 }
 
+// accountRecoveryWindow reads ACCOUNT_RECOVERY_WINDOW. Unset keeps it off. A
+// value that is not a boolean is an error, so a typo cannot leave the
+// protection off while the operator believes it is on.
+func accountRecoveryWindow(raw string) (bool, error) {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return false, nil
+	}
+	on, err := strconv.ParseBool(v)
+	if err != nil {
+		return false, fmt.Errorf("ACCOUNT_RECOVERY_WINDOW=%q is not true or false", v)
+	}
+	return on, nil
+}
+
 const defaultSaaSRecoveryPortalURL = "https://concordvoice.chat/recovery"
 
 // loadRecoveryPortalURL reads RECOVERY_PORTAL_URL. When unset, SaaS instances
@@ -829,6 +851,9 @@ func Load() (*Config, error) {
 		OIDCBinaryRef:      getEnv("ATTESTATION_OIDC_BINARY_REF", "refs/heads/main"),
 	}
 	if cfg.RecoveryLegacyCodeDisabled, err = recoveryLegacyCodeDisabled(os.Getenv("RECOVERY_LEGACY_CODE")); err != nil {
+		return nil, err
+	}
+	if cfg.AccountRecoveryWindow, err = accountRecoveryWindow(os.Getenv("ACCOUNT_RECOVERY_WINDOW")); err != nil {
 		return nil, err
 	}
 	if cfg.RecoveryPortalURL, err = loadRecoveryPortalURL(os.Getenv("RECOVERY_PORTAL_URL"), instanceType); err != nil {

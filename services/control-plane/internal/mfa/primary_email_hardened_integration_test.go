@@ -81,7 +81,7 @@ func setRecoveryState(t *testing.T, ts *testhelpers.TestServer, userID, state st
 }
 
 func TestPrimaryEmailHardened_MatureDeviceOpensRecoveryWindowAndRotatesSession(t *testing.T) {
-	ts := setupTS(t)
+	ts := setupRecoveryTS(t)
 	user := ts.CreateTestUser(t, "emailmature")
 	makeLoginFamilyEstablished(t, ts, user.ID)
 	ctx := context.Background()
@@ -151,7 +151,7 @@ func TestPrimaryEmailHardened_MatureDeviceOpensRecoveryWindowAndRotatesSession(t
 }
 
 func TestPrimaryEmailHardened_RiskyDeviceSecondaryMFABackupEmailFlow(t *testing.T) {
-	ts := setupTS(t)
+	ts := setupRecoveryTS(t)
 	user := ts.CreateTestUser(t, "emailrisky")
 	makeUserRisky(t, ts, user.ID)
 
@@ -247,7 +247,7 @@ func TestPrimaryEmailHardened_RiskyDeviceSecondaryMFABackupEmailFlow(t *testing.
 }
 
 func TestPrimaryEmailHardened_RiskyDeviceExhaustionFailsOpen(t *testing.T) {
-	ts := setupTS(t)
+	ts := setupRecoveryTS(t)
 	user := ts.CreateTestUser(t, "emailexhaust")
 	makeUserRisky(t, ts, user.ID)
 
@@ -260,7 +260,7 @@ func TestPrimaryEmailHardened_RiskyDeviceExhaustionFailsOpen(t *testing.T) {
 }
 
 func TestPrimaryEmailHardened_PostRecoveryCooldownBlocksMutationsExceptSelfRemove(t *testing.T) {
-	ts := setupTS(t)
+	ts := setupRecoveryTS(t)
 	user := ts.CreateTestUser(t, "emailcool")
 	makeLoginFamilyEstablished(t, ts, user.ID)
 	ctx := context.Background()
@@ -312,7 +312,7 @@ func TestPrimaryEmailHardened_PostRecoveryCooldownBlocksMutationsExceptSelfRemov
 }
 
 func TestPrimaryEmailHardened_InRecoveryBlocksMutations(t *testing.T) {
-	ts := setupTS(t)
+	ts := setupRecoveryTS(t)
 	user := ts.CreateTestUser(t, "emailinrec")
 	makeLoginFamilyEstablished(t, ts, user.ID)
 	bkEmail := "inrec-bk-" + uuid.NewString()[:8] + "@example.test"
@@ -345,7 +345,7 @@ func TestPrimaryEmailHardened_InRecoveryBlocksMutations(t *testing.T) {
 }
 
 func TestPrimaryEmailHardened_SSOReauthProofRequiredAndSingleUse(t *testing.T) {
-	ts := setupTS(t)
+	ts := setupRecoveryTS(t)
 	user := ts.CreateTestUser(t, "emailsso")
 	makeLoginFamilyEstablished(t, ts, user.ID)
 	familyID := getUserLoginFamilyID(t, ts, user.ID)

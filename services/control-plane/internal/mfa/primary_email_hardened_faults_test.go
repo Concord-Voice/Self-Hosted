@@ -70,6 +70,7 @@ func pendingEmailChanges(t *testing.T, ts *testhelpers.TestServer, userID string
 func TestPrimaryEmailHardened_EveryDatabaseFaultFailsClosed(t *testing.T) {
 	testdb.SetupTestDB(t)
 	hook, hooked := stmthook.Open(t)
+	t.Setenv("TEST_ACCOUNT_RECOVERY_WINDOW", "true")
 	ts := testhelpers.SetupTestServerWithRouterDB(t, hooked)
 	user := ts.CreateTestUser(t, "emailfaults")
 	makeUserRisky(t, ts, user.ID)
@@ -156,7 +157,7 @@ func TestPrimaryEmailHardened_EveryDatabaseFaultFailsClosed(t *testing.T) {
 }
 
 func TestPrimaryEmailHardened_BeginRefusesMalformedSecondFactor(t *testing.T) {
-	ts := setupTS(t)
+	ts := setupRecoveryTS(t)
 	user := ts.CreateTestUser(t, "emailbadsecond")
 	makeUserRisky(t, ts, user.ID)
 	backupID := seedMatureBackupEmail(t, ts, user.ID, "badsecond-"+uuid.NewString()[:8]+"@example.test")
@@ -193,6 +194,7 @@ func TestPrimaryEmailHardened_BeginRefusesMalformedSecondFactor(t *testing.T) {
 }
 
 func TestPrimaryEmailHardened_PhoneIsAcceptedAsTheSecondFactor(t *testing.T) {
+	t.Setenv("TEST_ACCOUNT_RECOVERY_WINDOW", "true")
 	ts, provider, user, secret, _ := phoneRecoveryFixture(t, nil)
 	makeUserRisky(t, ts, user.ID)
 	_, err := ts.DB.Exec(`UPDATE users SET recovery_hardened = FALSE WHERE id = $1`, user.ID)
@@ -246,7 +248,7 @@ func TestPrimaryEmailHardened_PhoneIsAcceptedAsTheSecondFactor(t *testing.T) {
 }
 
 func TestRekey_CountsLiveRecoverySnapshotsOnAnOldKey(t *testing.T) {
-	ts := setupTS(t)
+	ts := setupRecoveryTS(t)
 	userID := seedSealedRow(t, ts, v1OnlyRing(t), "rekeysnapshot", "rekey snapshot seed")
 	insert := func(age time.Duration) {
 		_, err := ts.DB.Exec(`INSERT INTO account_recovery_snapshots

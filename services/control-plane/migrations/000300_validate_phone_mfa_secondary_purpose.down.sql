@@ -1,4 +1,4 @@
--- 000297_validate_phone_mfa_secondary_purpose.down.sql
--- Deliberate no-op: 000296_account_recovery_window.down.sql restores and
+-- 000300_validate_phone_mfa_secondary_purpose.down.sql
+-- Deliberate no-op: 000299_account_recovery_window.down.sql restores and
 -- validates the original 5-value phone_mfa_operations_purpose_check constraint
 -- after verifying no secondary_mfa phone operations remain.

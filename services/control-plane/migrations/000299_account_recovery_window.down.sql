@@ -1,4 +1,4 @@
--- 000296_account_recovery_window.down.sql
+-- 000299_account_recovery_window.down.sql
 -- Guarded rollback: refuse downgrade while active recovery window state or
 -- secondary_mfa phone operations remain. Restore and validate the original
 -- 5-value phone_mfa_operations_purpose_check before dropping new tables.

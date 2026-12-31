@@ -1,4 +1,4 @@
--- 000296_account_recovery_window.up.sql
+-- 000299_account_recovery_window.up.sql
 -- Account recovery window state, credential snapshots, secondary-factor
 -- account-change challenges, single-use SSO reauth proofs, and widened
 -- phone MFA operation purpose CHECK for secondary MFA checks.
@@ -303,7 +303,7 @@ ALTER TABLE user_mfa_phone_factors ENABLE ALWAYS TRIGGER account_factor_removed;
 ALTER TABLE user_backup_emails ENABLE ALWAYS TRIGGER account_factor_removed;
 
 -- Widen phone_mfa_operations_purpose_check without scanning under ACCESS EXCLUSIVE;
--- 000297 validates the constraint in a separate transaction.
+-- 000300 validates the constraint in a separate transaction.
 ALTER TABLE phone_mfa_operations
     ADD CONSTRAINT phone_mfa_operations_purpose_check_v2
         CHECK (

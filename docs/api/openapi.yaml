@@ -3218,7 +3218,10 @@ paths:
       tags:
       - Auth
       summary: Initiate fresh SSO re-authentication for a sensitive account action
-      description: 'Starts a fresh, client-bound SSO re-authentication ceremony for an already-authenticated
+      description: 'Only while the server runs with ACCOUNT_RECOVERY_WINDOW=true. Otherwise the route answers 404.
+
+
+        Starts a fresh, client-bound SSO re-authentication ceremony for an already-authenticated
         user whose account has `provider` linked (`google` or `apple`). For Google, the returned
         authorization URL sets `prompt=login` and `max_age=0`. The `X-Concord-SSO-Client-Binding`
         header must match on `/reauth/complete`. Never auto-links by email (preserving Apple
@@ -3341,7 +3344,10 @@ paths:
       tags:
       - Auth
       summary: Complete fresh SSO re-authentication and mint a single-use proof
-      description: 'Atomically consumes the single-use re-auth state record, verifies
+      description: 'Only while the server runs with ACCOUNT_RECOVERY_WINDOW=true. Otherwise the route answers 404.
+
+
+        Atomically consumes the single-use re-auth state record, verifies
         `X-Concord-SSO-Client-Binding`, caller identity, login family, credential epoch,
         OIDC `id_token` signature/claims/nonce, freshness (`iat` within 5 minutes), and
         strict `(user_id, provider, provider_user_id)` ownership (never auto-linking by
@@ -15029,7 +15035,10 @@ paths:
       tags:
       - Users
       summary: Send a secondary verification code for a risky-device account change
-      description: 'Dispatches a secondary verification code (`backup_email` or `phone`)
+      description: 'Only while the server runs with ACCOUNT_RECOVERY_WINDOW=true. Otherwise the route answers 404.
+
+
+        Dispatches a secondary verification code (`backup_email` or `phone`)
         for an active `account_change_challenges` row issued during primary email or
         password change on a risky device. Rate limit: 5 requests per 15 minutes per user, and 10
         backup email codes per day.'
@@ -15129,6 +15138,12 @@ paths:
         and emails a 6-digit verification code to the new address.
 
 
+        This describes a server with ACCOUNT_RECOVERY_WINDOW=true. With it off, the default, the
+        request needs only the password and the account''s own factor. It ignores
+        `sso_reauth_token`, `secondary_challenge_id` and `secondary_mfa`, reserves nothing, and
+        the response has no `expires_at`.
+
+
         A device the account has not used for at least 24 hours needs a second factor when the
         account has one. The first request then answers 403 `secondary_mfa_required` and uses
         up none of the proofs it carried. The client sends the same proofs again together with
@@ -15188,7 +15203,6 @@ paths:
                 required:
                 - change_id
                 - email
-                - expires_at
                 properties:
                   change_id:
                     type: string
@@ -15245,8 +15259,8 @@ paths:
         for the caller. The pair is absent when the server could not issue it, for example because
         the account was disabled or multi-factor authentication was turned on in the meantime. The
         client then signs in again.
-        Before that, the server stores a snapshot of the account and opens a 24-hour recovery
-        window. It then sends a notice without a token to the addresses the account had.
+        While ACCOUNT_RECOVERY_WINDOW is on, the server first stores a snapshot of the account and
+        opens a 24-hour recovery window. It then sends a notice without a token to the addresses the account had.
       security:
       - BearerAuth: []
       requestBody:
@@ -26259,6 +26273,11 @@ paths:
         and risky-device secondary MFA (`secondary_challenge_id` + `secondary_mfa`).
 
 
+        These modes and the second factor exist only while the server runs with
+        ACCOUNT_RECOVERY_WINDOW=true. With it off, the default, their fields are ignored and
+        `current_password` is always required.
+
+
         A device the account has not used for at least 24 hours needs a second factor when the
         account has one. The first request then answers 403 `secondary_mfa_required` and uses
         up none of the proofs it carried. The client sends the same proofs again together with
@@ -26351,7 +26370,10 @@ paths:
       tags:
       - Users
       summary: Send a 6-digit email OTP for the inline forgot-password flow
-      description: 'Creates a `password_forgot_email` challenge bound to the caller,
+      description: 'Only while the server runs with ACCOUNT_RECOVERY_WINDOW=true. Otherwise the route answers 404.
+
+
+        Creates a `password_forgot_email` challenge bound to the caller,
         credential epoch, and login family, then emails a 6-digit verification code to
         the account primary email address (outside the SQL transaction). Budget: 3 sends
         per 15 minutes and 10 per day for each user (fail-closed).'

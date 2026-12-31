@@ -79,7 +79,7 @@ func TestBackupEmailsInternalClosedDBAndHelperErrors(t *testing.T) {
 	assert.Equal(t, http.StatusInternalServerError, status)
 	status, _ = validateMatureBackupTargetTx(context.Background(), tx, userID, uuid.NewString())
 	assert.Equal(t, http.StatusInternalServerError, status)
-	_, status, _ = applyPrimaryEmailChangeTx(context.Background(), tx, userID, "a@b.test", "", "", nil)
+	_, status, _ = (&Handler{}).applyPrimaryEmailChangeTx(context.Background(), tx, userID, "a@b.test", "", "", nil)
 	assert.Equal(t, http.StatusInternalServerError, status)
 
 	mr := miniredis.RunT(t)
@@ -141,8 +141,8 @@ func TestBackupEmailsInternalRedisAndValidationEdges(t *testing.T) {
 	assert.Equal(t, http.StatusAccepted, doInternalReq(rNoRedis, http.MethodPost, "/backup-emails/remove/begin", `bad-json`).Code)
 	assert.Equal(t, http.StatusBadRequest, doInternalReq(rNoRedis, http.MethodPost, "/backup-emails/remove/confirm", `{}`).Code)
 	assert.Equal(t, http.StatusBadRequest, doInternalReq(rNoRedis, http.MethodPut, "/email-target", `bad-json`).Code)
-	// This router never ran AuthRequired, so there is no session to bind to.
-	assert.Equal(t, http.StatusUnauthorized, doInternalReq(rNoRedis, http.MethodPost, "/email/begin", `{"new_email":"fresh-noredis@example.test","password":"`+testInternalPassword+`"}`).Code)
+	assert.Equal(t, http.StatusBadRequest, doInternalReq(rNoRedis, http.MethodPost, "/email/begin", `{}`).Code)
+	assert.Equal(t, http.StatusServiceUnavailable, doInternalReq(rNoRedis, http.MethodPost, "/email/begin", `{"new_email":"fresh-noredis@example.test","password":"`+testInternalPassword+`"}`).Code)
 	assert.Equal(t, http.StatusBadRequest, doInternalReq(rNoRedis, http.MethodPost, "/email/confirm", `{}`).Code)
 
 	// Live miniredis for edge cases & 5-attempt lockout, then stopped miniredis for 503s.
@@ -217,6 +217,7 @@ func TestBackupEmailsInternalRedisAndValidationEdges(t *testing.T) {
 	mr.Close()
 	assert.Equal(t, http.StatusServiceUnavailable, doInternalReq(r, http.MethodPost, "/backup-emails/"+bid+"/verify", `{"code":"123456"}`).Code)
 	assert.Equal(t, http.StatusServiceUnavailable, doInternalReq(r, http.MethodPost, "/email/confirm", `{"change_id":"`+cidOK+`","code":"123456"}`).Code)
+	assert.Equal(t, http.StatusServiceUnavailable, doInternalReq(rSMTPFail, http.MethodPost, "/email/begin", `{"new_email":"redisdown@example.test","password":"`+testInternalPassword+`"}`).Code)
 	assert.Equal(t, http.StatusInternalServerError, doInternalReq(rSMTPFail, http.MethodPost, "/backup-emails", `{"email":"redisdown2@example.test","password":"`+testInternalPassword+`"}`).Code)
 
 	var bodyMap map[string]any
@@ -278,6 +279,8 @@ func TestEmailMFATargetResolutionAndStatus(t *testing.T) {
 	assert.Equal(t, http.StatusBadRequest, doInternalReq(r, http.MethodPost, "/backup-emails/remove/confirm", `{"email":"a@b.test","code":"abc"}`).Code)
 	assert.Equal(t, http.StatusUnauthorized, doInternalReq(r, http.MethodPost, "/backup-emails/remove/confirm", `{"email":"a@b.test","code":"123456"}`).Code)
 	assert.Equal(t, http.StatusBadRequest, doInternalReq(r, http.MethodPut, "/email-target", `{"target_id":"not-a-uuid","password":"`+testInternalPassword+`"}`).Code)
+	assert.Equal(t, http.StatusBadRequest, doInternalReq(r, http.MethodPost, "/email/begin", `{"new_email":"not-an-email","password":"`+testInternalPassword+`"}`).Code)
+	assert.Equal(t, http.StatusServiceUnavailable, doInternalReq(r, http.MethodPost, "/email/begin", `{"new_email":"fresh-smtp@example.test","password":"`+testInternalPassword+`"}`).Code)
 	assert.Equal(t, http.StatusBadRequest, doInternalReq(r, http.MethodPost, "/email/confirm", `{"change_id":"not-a-uuid","code":"123456"}`).Code)
 	assert.Equal(t, http.StatusBadRequest, doInternalReq(r, http.MethodPost, "/email/confirm", `{"change_id":"`+uuid.NewString()+`","code":"abc"}`).Code)
 	assert.Equal(t, http.StatusBadRequest, doInternalReq(r, http.MethodPost, "/email/confirm", `{"change_id":"`+uuid.NewString()+`","code":"123456"}`).Code)

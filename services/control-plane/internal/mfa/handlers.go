@@ -5057,7 +5057,7 @@ func (h *Handler) SetBackupEmail(c *gin.Context) {
 	// Basic email validation (or allow empty to clear). Shape errors are
 	// answered before the budget and the transaction, so they consume nothing.
 	if req.Email != "" && !isValidEmail(req.Email) {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid email address"})
+		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgInvalidEmailAddress})
 		return
 	}
 
