@@ -30,7 +30,7 @@ belongs in it, and write it if the section has none. Do not edit the
 
 ## [Prerelease]
 
-An authenticator app can now be replaced without turning MFA off, also with a backup code if the app is lost.
+An authenticator app can now be replaced without turning MFA off, also with a backup code if the app is lost. Self-hosted servers now delete a submitted feedback screenshot 45 days after its submission.
 
 ### Added
 
@@ -39,6 +39,10 @@ An authenticator app can now be replaced without turning MFA off, also with a ba
 ### Fixed
 
 - **Accounts:** a wrong code when you confirm a new primary email or verify a backup email is now refused with status 400 instead of 401. The apps took the 401 for an ended session, sent the code a second time, and could sign you out after two wrong codes in a row.
+
+### Security
+
+- **Self-Hosted:** A submitted feedback screenshot now stops being readable 45 days after its submission, and is then deleted. Its owner can withdraw it earlier with `DELETE /api/v1/feedback/screenshots/:id`. Screenshots that are already older stop being readable as soon as the update runs, and cleanup then deletes them permanently, starting with the first pass. Copy any that you want to keep before you update. The hosted service does not change. ([#867](https://github.com/Concord-Voice/Self-Hosted/issues/867))
 
 ## [0.7.2] - 2026-12-30
 

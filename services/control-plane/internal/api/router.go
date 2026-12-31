@@ -2460,6 +2460,17 @@ func NewRouter(
 				feedback.GlobalRateLimit(redis),
 				feedbackHandler.Submit,
 			)
+			// Works while feedback is disabled: turning it off must not strand
+			// images that users already sent. The hosted service has no such
+			// route, because its public repository copy would survive. The limit
+			// lets a user withdraw every image that the quota allows in one go,
+			// and bounds how fast upload and withdrawal can be alternated.
+			if config.IsSelfHostedInstance(cfg.InstanceType) {
+				protected.DELETE("/feedback/screenshots/:id",
+					middleware.RateLimitByUser(redis, 128, 1*time.Hour),
+					feedbackHandler.WithdrawScreenshot,
+				)
+			}
 
 			// Content reporting (#933): standalone self-hosted deployments always
 			// mount reportcontract.NewDisabledHandler(), returning 503 before
