@@ -10,11 +10,13 @@ The root workspace keeps the scoped `@microsoft/eslint-formatter-sarif` override
 
 The admin and media workspaces each retain their minimatch override as a version floor. Neither
 needs a baseline row for it, because their consumers now declare minimatch 11.
-Their lockfiles resolve ESLint 10.17.0 and TypeScript-ESLint 8.76.0. Both lockfiles resolve
-`@typescript/native` to 7.0.2. Each lockfile contains four nested
-`@typescript-eslint/typescript-estree` 8.76.0 entries. All eight entries declare the optional peer
-`npm:typescript@>=7.1.0-dev.20261009.1 || >=7.1.0-beta <7.1.0-dev`. The locked compiler version
-falls outside that range. Verify peer compatibility when a supported compiler is available.
+Their lockfiles resolve ESLint 10.17.0. The media lockfile resolves TypeScript-ESLint 8.77.0 and
+`@typescript/native` 7.1.2, with one `@typescript-eslint/typescript-estree` 8.77.0 entry. The admin
+lockfile resolves TypeScript-ESLint 8.76.0 and `@typescript/native` 7.0.2, with four nested
+`@typescript-eslint/typescript-estree` 8.76.0 entries. All five entries declare the optional peer
+`npm:typescript@>=7.1.0-dev.20261009.1 || >=7.1.0-beta <7.1.0-dev`. The media compiler is inside
+that range. The admin compiler is outside it. Verify peer compatibility in the admin workspace
+when it moves to a supported compiler.
 Before retiring either minimatch override, verify that workspace's dependency tree with the
 override-range check, a frozen npm install, and workspace lint.
 
