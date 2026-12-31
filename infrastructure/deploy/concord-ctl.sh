@@ -3055,7 +3055,7 @@ selfhost_clear_crashed_media() {
 selfhost_release_orphaned_voice_owner() {
   [[ "$ACTIVITY_HISTORY_CONTRACT_MODE" == selfhost ]] || return 0
   local ids owner
-  ids="$(docker ps -a --quiet --filter 'label=com.docker.compose.service=media-plane')" || return 1
+  ids="$(docker ps --all --quiet --no-trunc --filter label=com.docker.compose.service=media-plane)" || return 1
   [[ -z "$ids" ]] || return 0
   owner="$(control_plane_cli voice-command-owner inspect </dev/null)" || {
     echo 'voice-enforcement-rollout: cannot read voice command ownership; starting the media-plane without recovery' >&2
@@ -3074,7 +3074,10 @@ voice_enforcement_rollout_deploy() {
   }
   local -a restore_pull=()
   [[ ${STAGE_RESTORE_MODE:-0} -eq 0 ]] || restore_pull=(--pull never)
-  selfhost_clear_crashed_media || return 1
+  selfhost_clear_crashed_media || {
+    echo 'voice-enforcement-rollout: cannot check or remove the old media-plane container; the other services were not changed' >&2
+    return 1
+  }
   # Refuse an unretirable media slot before the control plane is replaced.
   voice_enforcement_rollout_preflight_media || return 1
 
@@ -3112,7 +3115,10 @@ voice_enforcement_rollout_deploy() {
   # created or started. A single compose up for CP+MP has ambiguous ordering
   # and can leave old sockets unregistered during the handoff.
   voice_enforcement_rollout_stop_media || return 1
-  selfhost_release_orphaned_voice_owner || return 1
+  selfhost_release_orphaned_voice_owner || {
+    echo 'voice-enforcement-rollout: cannot release the voice command ownership of the old media-plane; the new one was not started' >&2
+    return 1
+  }
   echo "voice-enforcement-rollout: starting the new media-plane"
   echo "voice-enforcement-rollout: waiting for media-plane liveness"
   (cd "$DEPLOY_DIR" && managed_compose_mutate up -d --no-deps --no-build "${restore_pull[@]}" --wait \
