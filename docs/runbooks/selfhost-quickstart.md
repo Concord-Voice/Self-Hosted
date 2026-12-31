@@ -57,6 +57,8 @@ The authenticated broker requires Python 3, `flock` and OpenSSL with Ed25519 and
 ./infrastructure/deploy/concord-selfhost health
 ```
 
+Backups are off until you [set up the backup key](selfhost-backup-restore.md#set-up-the-backup-key). Do this before people use the server.
+
 From v0.7.2, nobody can register without a one-time invite. Create the first owner's invite on the server, then use the code to register your own account:
 
 ```sh
@@ -245,6 +247,10 @@ Never run `recover` while a media plane still runs. It could keep forwarding cal
 ### Broker authentication
 
 When updating from a release that predates broker authentication, keep the pre-update backup and NATS volume copy. Use the **new release’s** printed root command to provision the credentials, then rerun `up`. The wrapper verifies the set before building. For rollback, use the previous release with its corresponding pre-update backup and volume copy. Rehearse the exact release pair on a disposable host.
+
+### Backup encryption
+
+After you update to a release that encrypts backups, `backup` and the next `update` are refused until you [set up the backup key](selfhost-backup-restore.md#set-up-the-backup-key). It takes two commands and a second machine to hold the private key. From then on, every backup is deleted before it is 30 days old, so take backups regularly.
 
 ### Collection pagination and write limits
 

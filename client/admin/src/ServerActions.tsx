@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { ApiContractError, ApiError } from "./api";
 import {
   APPLIANCES,
+  ARCHIVE_KEY,
   ServerRequestError,
   UPDATE_TAG,
   serverWriteApi,
@@ -61,6 +62,8 @@ const REFUSALS: Record<string, string> = {
     "Tag updates require a Git checkout. Follow the update instructions for your package or archive.",
   update_requires_signers:
     "This installation has no trusted release keys configured. Ask the server operator to obtain them from the release publisher.",
+  update_requires_backup_key:
+    "An update takes an encrypted backup first, and this server has no backup key. Ask the server operator to set up the backup key on the host.",
   update_check_failed:
     "The host agent could not verify whether this installation can update. Check that the agent and CLI come from the matching release, then try again.",
   stepup_unavailable:
@@ -98,6 +101,8 @@ const REFUSALS: Record<string, string> = {
   rate_limited: "Too many requests. Wait a minute, then try again.",
   invalid_tag: "Enter a release tag such as v0.3.1.",
   invalid_archive: "Choose a backup from the list.",
+  invalid_archive_key:
+    "This backup needs its own archive key: 64 characters, 0-9 and a-f.",
   writes_disabled:
     "Host writes are switched off because the agent has no audit log or no trusted authorizer. Ask a host-root operator to check the agent log and import this admin's authorizer.",
   stepup_binding_mismatch:
@@ -136,6 +141,10 @@ const transient = (error: unknown) =>
   error instanceof ApiError &&
   (error.status === 0 || error.status === 429 || error.status === 503);
 
+// As `concord-selfhost restore` prints it. wrapped_key is base64 only, and key_id is hex only.
+const unwrapCommand = (wrapped: string, keyId = "") =>
+  `echo '${wrapped}' | openssl base64 -d -A | openssl pkeyutl -decrypt -inkey concord-backup-${keyId.slice(0, 8)}.pem -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 -pkeyopt rsa_mgf1_md:sha256`;
+
 const formatTime = (iso: string) => new Date(iso).toLocaleString();
 const formatSize = (bytes: number) =>
   bytes >= 1 << 30
@@ -155,6 +164,9 @@ export function ServerActions({
   const [current, setCurrent] = useState<ServerJob | null>(null);
   const [tag, setTag] = useState("");
   const [archive, setArchive] = useState("");
+  // The key belongs to one archive: a refresh that changes the choice drops it.
+  const [typedKey, setTypedKey] = useState({ archive: "", key: "" });
+  const archiveKey = typedKey.archive === archive ? typedKey.key : "";
   const pollRef = useRef<number | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const followRef = useRef<AbortController | null>(null);
@@ -261,12 +273,17 @@ export function ServerActions({
     }
   }, [running, current, follow]);
 
-  const run = async (action: WriteAction, args: ServerActionArguments = {}) => {
+  const run = async (
+    action: WriteAction,
+    args: ServerActionArguments = {},
+    key = "",
+  ) => {
     if (busy) return;
     setBusy(true);
     setError(null);
     try {
       const body: Record<string, unknown> = { ...args };
+      if (key) body.archive_key = key;
       const challenge = await serverWriteApi.stepUp(action, args);
       setStatus("Touch your security key to confirm");
       const credential = await navigator.credentials.get({
@@ -279,6 +296,7 @@ export function ServerActions({
         assertion: encodeAssertion(credential as PublicKeyCredential),
       };
       const job = await serverWriteApi.run(action, body);
+      setTypedKey({ archive: "", key: "" });
       setCurrent(job);
       setStatus(`${ACTION_LABELS[action]} started`);
       follow(job.id);
@@ -322,6 +340,9 @@ export function ServerActions({
 
   const locked = busy || running !== undefined || current?.state === "running";
   const validTag = UPDATE_TAG.test(tag);
+  const chosen = backups.find((backup) => backup.name === archive);
+  const wrapped = chosen?.wrapped_key;
+  const validKey = !wrapped || ARCHIVE_KEY.test(archiveKey);
 
   return (
     <section
@@ -389,7 +410,9 @@ export function ServerActions({
         className="series-controls server-log-controls"
         onSubmit={(event) => {
           event.preventDefault();
-          if (archive) void run("restore", { archive });
+          if (archive && validKey) {
+            void run("restore", { archive }, wrapped ? archiveKey : "");
+          }
         }}
       >
         <label>
@@ -402,24 +425,65 @@ export function ServerActions({
             {backups.length === 0 && <option value="">No backups yet</option>}
             {backups.map((backup) => (
               <option key={backup.name} value={backup.name}>
-                {formatTime(backup.modified)} ({formatSize(backup.size)})
+                {formatTime(backup.modified)} ({formatSize(backup.size)}
+                {backup.expires
+                  ? `, encrypted, deleted by ${formatTime(backup.expires)}`
+                  : ""}
+                )
               </option>
             ))}
           </select>
         </label>
+        {wrapped && (
+          <>
+            <label>
+              <span>Command for the machine with the private backup key</span>
+              <textarea
+                className="server-logs"
+                readOnly
+                rows={4}
+                value={unwrapCommand(wrapped, chosen.key_id)}
+              />
+            </label>
+            <label>
+              <span>Archive key</span>
+              <input
+                aria-describedby="server-restore-help"
+                autoComplete="off"
+                spellCheck={false}
+                type="password"
+                value={archiveKey}
+                onChange={(event) =>
+                  setTypedKey({
+                    archive,
+                    key: event.currentTarget.value.trim(),
+                  })
+                }
+              />
+            </label>
+          </>
+        )}
         <button
           className="server-action"
-          disabled={locked || !archive}
+          disabled={locked || !archive || !validKey}
           type="submit"
         >
           Restore
         </button>
       </form>
+      {wrapped && (
+        <p className="server-help" id="server-restore-help">
+          Run the command, then paste its result. It opens this backup only and
+          is not stored.
+        </p>
+      )}
       {current && (
         <>
           <p className="server-logs-caption">
             {ACTION_LABELS[current.action]}: {current.state}
-            {current.archive ? `, wrote ${current.archive}` : ""}
+            {(current.sealed_archive ?? current.archive)
+              ? `, wrote ${current.sealed_archive ?? current.archive}`
+              : ""}
           </p>
           <textarea
             aria-label={`${ACTION_LABELS[current.action]} output`}

@@ -31,7 +31,8 @@ chmod 0400 "$CONCORD_DB_DIR/secrets/owner-password" "$CONCORD_DB_DIR/secrets/own
 DB_ROLES_ENV_LINES="$(printf '%s=owner-password-in-secret-file\n%s=%s' POSTGRES_PASSWORD \
   POSTGRES_APP_PASSWORD "$(printf 'c%.0s' {1..64})")"
 copy_db_roles_helper() { # $1 = fixture root
-  cp "$ROOT/infrastructure/deploy/selfhost-backup.sh" "$1/infrastructure/deploy/"
+  cp "$ROOT/infrastructure/deploy/selfhost-backup.sh" "$ROOT/infrastructure/deploy/selfhost-backup-archive.py" \
+    "$1/infrastructure/deploy/"
   cp "$ROOT/infrastructure/deploy/selfhost-db-roles.sh" "$ROOT/infrastructure/deploy/selfhost-scram-verifier.py" \
     "$1/infrastructure/deploy/"
   # This wrapper suite checks ordering and refusal. The real certificate
@@ -419,6 +420,15 @@ hj_out="$( source "$TARGET"
 [[ "$hj_out" == '{"schema":1,"checks":[{"name":"authority_delegation","ok":true}],"warnings":["authority_delegation_expiring"],"ok":true}' ]] \
   && pass "health --json lists a warning without failing the object" \
   || fail "health_json with a warning printed: $hj_out"
+# The backup warnings come from the archive tool, through the shell, to the JSON.
+hj_out="$( export CONCORD_BACKUP_KEY_DIR_OVERRIDE="$STUB/no-backup-key"
+  source "$TARGET"
+  selfhost_storage_resolve() { :; }; selfhost_storage_assert_no_running_minio() { :; }
+  guarded_ctl() { :; }; curl() { printf 200; }
+  verb_health --json 2>/dev/null )"
+[[ "$hj_out" == *'"warnings":["backup_key_missing"]'* ]] \
+  && pass "health --json carries the archive tool's warning" \
+  || fail "health --json without a backup key printed: $hj_out"
 
 # ── Test 5: 'logs' passes remaining args to compose logs -f ───────────
 : >"$STUB/docker.log"

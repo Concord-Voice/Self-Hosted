@@ -33,12 +33,12 @@ and the caller polls the job:
 | `stop` | none | `concord-selfhost stop` |
 | `restart` | none | `stop`, then `up`; refused with 409 `security_log_boundary_missing` first if `up` would refuse for that |
 | `backup` | none | `backup --json` (into the install's `backups/`) |
-| `restore` | `{"archive":"concord-backup-<UTC>.tar.gz"}` | `restore <backups>/<archive> --confirm --json` |
+| `restore` | `{"archive":"concord-backup-<UTC>.tar.gz.sealed"}`, plus `archive_key` with the approval | `restore <backups>/<archive> --confirm --json` |
 | `update` | `{"tag":"vX.Y.Z"}` | `update --to <tag> --confirm --json` (signed tags only) |
 
 #### Update eligibility
 
-Before the Host Agent starts authorization, it runs the wrapper's fixed local update check. The check does not use the requested tag. It checks that the installation is the root of a Git checkout and that `release-signers` contains a readable SSH key. Only signature verification at update time can authorize a tag.
+Before the Host Agent starts authorization, it runs the wrapper's fixed local update check. The check does not use the requested tag. It checks that the installation is the root of a Git checkout, that `release-signers` contains a readable SSH key, and that the server has a confirmed backup key. Only signature verification at update time can authorize a tag.
 
 A package or archive installation has no supported Host Agent update. The Host Agent returns 409 `update_requires_checkout`. Use the verified archive procedure in [Self-host archive update and recovery](selfhost-archive-update.md) for that installation.
 
@@ -47,6 +47,8 @@ Check for a missing or unreadable file, a symbolic link, or a file that is not a
 An empty file, comments alone or keys that fail SSH parsing also cause this refusal.
 Obtain verified release keys from the release publisher.
 Do not use the requested tag, remote response or downloaded archive to establish trust.
+
+The agent returns 409 `update_requires_backup_key` if the server has no confirmed backup key, because an update takes an encrypted backup first. [Set up the backup key](selfhost-backup-restore.md#set-up-the-backup-key).
 
 The agent returns 409 `update_check_failed` if the wrapper check fails, times out or returns oversized or unrecognized output.
 Check that the Host Agent and wrapper come from the same release.
@@ -73,6 +75,13 @@ A backup remains available unless an earlier backup or update already used that 
   `update_downgrade_refused`. If it cannot read `VERSION`, it refuses with
   409 `running_version_unknown`. To roll back on purpose, run
   `concord-selfhost` as root on the host (see [Break-glass](#break-glass)).
+- `backup` and `update` fail until root has [set up the backup key](selfhost-backup-restore.md#set-up-the-backup-key).
+- To restore an encrypted (`.sealed`) archive, choose it in the console, run the command that the
+  console shows on the machine that holds the private backup key, and paste the result as the
+  archive key. The key is 64 characters (`0-9`, `a-f`) and opens that one archive. It travels with
+  the approval, and the agent gives it to `restore` on standard input. It is never in an argument,
+  an audit row, an alert, a job or a log. A missing or badly formed key, or a key for an
+  unencrypted archive, gets 400. `restore` refuses a wrong key before it stops anything.
 - The agent admits at most one `backup` or `update` per hour (`update` takes
   a backup first). A second one within the hour gets 429
   `backup_rate_limited`. The time of the last admission is kept in the
@@ -87,12 +96,16 @@ A backup remains available unless an earlier backup or update already used that 
   approval, so these refusals do not use up the admin's key tap.
 - `GET /v1/jobs` lists the last 16 jobs, newest first. `GET /v1/jobs/<id>`
   returns one with `state` (`running`, `succeeded`, `failed`), its start and
-  finish times, the archive a backup wrote, and the last 64 KiB of the CLI's
+  finish times, the archive a backup wrote (`sealed_archive`, or `archive` for
+  an unencrypted one from an older command line), and the last 64 KiB of the CLI's
   output, sanitised like log lines. A failed job ends with a
   `[concord-agent: <action> failed: …]` line saying why. Jobs live in memory,
   so an agent restart forgets them.
-- `GET /v1/backups` lists the archives `restore` accepts, newest first, at
-  most 100: name, size and modification time. A `backups/` that does not
+- `GET /v1/backups` lists archives, newest first, at most 100 of each kind.
+  `backups` holds unencrypted ones (name, size and modification time), which
+  only an older command line can restore. `sealed` holds encrypted ones, with
+  `expires` and `wrapped_key` from the file's header as well. An expired
+  archive, or one with an unreadable header, is left out. A `backups/` that does not
   exist yet is an empty list; one that is not root-only gets 409
   `untrusted_backups`, as restore does.
 - A job is not tied to the request that started it. Stop gets 15 minutes;
@@ -154,8 +167,8 @@ of 30 requests per minute per client address; more get 429 `rate_limited`.
    same root-owned sign counter for each key.
 3. The console sends the action arguments again, with the handle and
    assertion in `stepup`. The control plane checks the administrator, action
-   and arguments against the one-use binding. It forwards only the handle and
-   assertion to the agent. The agent uses the arguments it stored at the start
+   and arguments against the one-use binding. It forwards only the handle, the
+   assertion and, for an encrypted restore, the archive key to the agent. The agent uses the arguments it stored at the start
    of the ceremony. Before execution, it verifies the assertion, saves the
    authenticator counter and records the admission.
 4. Every begin and action attempt writes a `server_write` audit
@@ -172,7 +185,8 @@ of 30 requests per minute per client address; more get 429 `rate_limited`.
    returns 400 `stepup_binding_mismatch`. An invalid request returns 400
    `invalid_request`. An unknown write action returns 404 `unknown_action`.
    Known agent refusals keep their HTTP status and code, including 409
-   `update_requires_checkout`, `update_requires_signers`, `update_check_failed`
+   `update_requires_checkout`, `update_requires_signers`,
+   `update_requires_backup_key`, `update_check_failed`
    and `write_in_progress`. If the agent returns no recognized code at
    authorization begin, the control plane maps 403 to `stepup_failed` and
    429 or 503 to `stepup_unavailable`. Other errors include 503
@@ -816,7 +830,7 @@ is logged to the journal as `action=… outcome=…`, without parameters.
 - **Denial of service.** The request, follow and output limits above bound
   what a socket user can make the agent run.
 - **Environment.** The wrapper runs with a fixed `PATH`, `LANG` and `HOME`,
-  no stdin, and stderr discarded for reads (writes and the setup wizard keep
+  no stdin (except the archive key for an encrypted restore), and stderr discarded for reads (writes and the setup wizard keep
   stderr to show the CLI's progress and messages). A cancelled request kills its whole process
   group.
 - **Setup wizard on the LAN.** Until the server is installed, anyone on the

@@ -2,23 +2,47 @@
 # Self-host backup and restore (#184). Sourced by concord-selfhost after
 # selfhost-storage.sh; relies on its `compose` function and resolved model.
 #
-# Archive: concord-backup-<UTC>.tar.gz (0600) holding
+# Archive: concord-backup-<UTC>.tar.gz.sealed (0600), a .tar.gz encrypted to the
+# operator's public key by selfhost-backup-archive.py (#868), holding
 #   manifest.json   schema, release, storage mode, UTC time, sha256 per part
 #   postgres.dump   pg_dump --format=custom of the concord database
 #   minio.tar       bundled MinIO volume (bundled mode only; BYO S3 is the operator's)
-#   env             the root .env (secrets: the archive is 0600 in a 0700 dir)
+#   env             the root .env
+# There is no unencrypted mode: without a confirmed key, backup refuses. Staging
+# is encrypted with a key that exists only in this shell, so a killed run leaves
+# nothing readable.
 # ponytail: MinIO is copied live (crash-consistent, not quiesced); stop the
 # stack first if a frozen object store matters more than uptime.
 
 readonly BACKUP_PG_SERVICE=postgres
 readonly BACKUP_HELPER_IMAGE=concordvoice-postgres:16-alpine
-readonly BACKUP_MAX_ARCHIVES=24
 readonly BACKUP_RESERVE_BYTES=$((1024 * 1024 * 1024))
+readonly BACKUP_KEY_DIR="${CONCORD_BACKUP_KEY_DIR_OVERRIDE:-/etc/concord-backup}"
+readonly BACKUP_STATE_DIR="${CONCORD_BACKUP_STATE_DIR_OVERRIDE:-/var/lib/concord-backup}"
+readonly BACKUP_UNIT_DIR="${CONCORD_BACKUP_UNIT_DIR_OVERRIDE:-/etc/systemd/system}"
+unset BACKUP_STAGE_KEY  # an exported one would put ours in every child's environment
 readonly ERASURE_RECOVERY_QUARANTINE_NAME='.concord-erasure-recovery-quarantine'
 
 _backup_fail() { printf 'selfhost-backup: %s\n' "$1" >&2; return 1; }
 _backup_is_root() { [[ "$(id -u)" == 0 ]]; }  # seam the tests replace
 _backup_owner_uid() { stat -c %u -- "$1"; }   # seam the tests replace
+
+_backup_cli() { printf '%s/concord-selfhost' "${SCRIPT_DIR:-$PROJECT_ROOT/infrastructure/deploy}"; }
+
+# _backup_tool COMMAND ARGS... — the archive format, its keys and its expiry.
+_backup_tool() {
+  python3 -I -B "$(dirname -- "${BASH_SOURCE[0]}")/selfhost-backup-archive.py" "$BACKUP_STATE_DIR" "$BACKUP_KEY_DIR" "$@"
+}
+
+# The staging key is only ever in this shell and in pipes: never an argument,
+# an exported variable or a file. printf is a builtin.
+_backup_new_stage_key() {
+  BACKUP_STAGE_KEY="$(openssl rand -hex 32)" && [[ "$BACKUP_STAGE_KEY" =~ ^[0-9a-f]{64}$ ]] \
+    || { _backup_fail 'cannot create a staging key'; return 1; }
+}
+_backup_stage_cipher() {
+  openssl enc -aes-256-ctr -pbkdf2 -md sha384 -pass fd:3 "$@" 3< <(printf '%s\n' "$BACKUP_STAGE_KEY")
+}
 
 # The erasure journal has no production witness adapter yet, so a local marker
 # can only close a deployment. Its absence never proves a restore safe, and
@@ -265,24 +289,16 @@ verb_backup() {
 _backup_prepare_dir() {
   if [[ ! -e "$1" ]]; then
     (umask 077; mkdir -p -- "$1") || { _backup_fail 'cannot create the backup directory'; return 1; }
-    return 0
+  fi
+  if _backup_is_root && ! trusted_root_path "$(realpath -- "$1")"; then
+    _backup_fail 'root can back up only to a directory where every parent belongs to root and is closed to others. If another account owns infrastructure/deploy, run this as that account'
+    return 1
   fi
   local owner_mode
   owner_mode="$(stat -c '%u %a' -- "$1" 2>/dev/null)" || owner_mode=''
   [[ -d "$1" && ! -L "$1" && "$owner_mode" =~ ^[0-9]+\ [0-7]00$ && "${owner_mode%% *}" == "$(id -u)" ]] \
     || { _backup_fail 'backup directory must be owned by this user with no group or other access (0700)'; return 1; }
 }
-
-_backup_archive_count() (
-  local entry name count=0
-  shopt -s nullglob
-  for entry in "$1"/*; do
-    name="${entry##*/}"
-    [[ "$name" =~ ^concord-backup-[0-9]{8}T[0-9]{6}Z\.tar\.gz$ && -f "$entry" && ! -L "$entry" ]] \
-      && count=$((count + 1))
-  done
-  printf '%s\n' "$count"
-)
 
 _backup_pg_bytes() {
   compose exec -T "$BACKUP_PG_SERVICE" psql -U concord -d concord -Atc "SELECT pg_database_size('concord')"
@@ -300,12 +316,30 @@ _backup_available_bytes() {
   printf '%s\n' "$report" | awk 'END { print $4 }'
 }
 
-# _backup_admit checks retention and staging headroom before any data copy.
+# _backup_begin DIR — the key, retention and count checks. Prints the capture
+# time. The refusal without a key gives the exact command.
+_backup_begin() {
+  local rc=0 cli
+  _backup_tool begin "$1" || rc=$?
+  case "$rc" in
+    0) return 0 ;;
+    3|4) ;;
+    *) return 1 ;;
+  esac
+  printf -v cli '%q' "$(_backup_cli)"
+  if (( rc == 3 )); then
+    _backup_fail 'backups are encrypted, and this server has no backup key yet. Create one, then follow its instructions:' || true
+    printf '    sudo %s backup-key init --export-dir DIR\n' "$cli" >&2
+  else
+    _backup_fail 'the backup key is not confirmed yet. Move it off this server, then run:' || true
+    printf '    sudo %s backup-key confirm\n' "$cli" >&2
+  fi
+  return 1
+}
+
+# _backup_admit checks staging headroom before any data copy.
 _backup_admit() {
-  local out="$1" pg minio=0 available count
-  count="$(_backup_archive_count "$out")" || { _backup_fail 'cannot count existing backups'; return 1; }
-  [[ "$count" =~ ^[0-9]+$ && "$count" -lt "$BACKUP_MAX_ARCHIVES" ]] \
-    || { _backup_fail 'backup archive limit reached'; return 1; }
+  local out="$1" pg minio=0 available
   pg="$(_backup_pg_bytes)" || { _backup_fail 'cannot determine database size'; return 1; }
   if [[ "$SELFHOST_STORAGE_MODE_RESOLVED" == bundled ]]; then
     minio="$(_backup_minio_bytes)" || { _backup_fail 'cannot determine bundled storage size'; return 1; }
@@ -331,63 +365,173 @@ PY
 }
 
 _backup_run() {
-  local out="$1" stage release
+  local out="$1" release BACKUP_STAGE_KEY=''
   BACKUP_LAST_NAME=''
   selfhost_storage_resolve "$PROJECT_ROOT" || return 1
   release="$(_backup_release)" && [[ -n "$release" ]] || { _backup_fail 'release identity unavailable'; return 1; }
   [[ -f "$PROJECT_ROOT/.env" ]] || { _backup_fail 'no .env: nothing installed to back up'; return 1; }
   _backup_prepare_dir "$out" || return 1
+  # The lock marks the staging as ours: an expiry pass removes staging that no
+  # backup has locked.
+  exec 8<"$out" || return 1
+  flock -w 60 8 || { exec 8<&-; _backup_fail 'another backup is running'; return 1; }
+  local rc=0
+  _backup_locked "$out" "$release" || rc=$?
+  exec 8<&-
+  return "$rc"
+}
+
+_backup_locked() {
+  local out="$1" release="$2" stage captured rc=0
+  captured="$(_backup_begin "$out")" || return 1
   _backup_admit "$out" || return 1
   _erasure_recovery_refuse_quarantine || return 1
   _erasure_recovery_require_legacy || return 1
+  _backup_new_stage_key || return 1
   stage="$(umask 077; mktemp -d "$out/.staging.XXXXXX")" || { _backup_fail 'cannot create staging'; return 1; }
-  local rc=0
-  _backup_body "$out" "$stage" "$release" || rc=$?
+  _backup_body "$out" "$stage" "$release" "$captured" || rc=$?
   rm -rf -- "$stage"
   return "$rc"
 }
 
+# Each part goes through a pipe into its encrypted staging file. The subshells
+# set pipefail, so a failed dump is never a short but valid part.
 _backup_body() {
-  local out="$1" stage="$2" release="$3" name
-  name="concord-backup-$(date -u +%Y%m%dT%H%M%SZ).tar.gz"
+  local out="$1" stage="$2" release="$3" captured="$4" name
 
   echo 'Dumping the database...'
-  compose exec -T "$BACKUP_PG_SERVICE" pg_dump -U concord -d concord --format=custom \
-    >"$stage/postgres.dump" || { _backup_fail 'pg_dump failed'; return 1; }
-  [[ -s "$stage/postgres.dump" ]] || { _backup_fail 'pg_dump produced no data'; return 1; }
+  (
+    set -o pipefail
+    compose exec -T "$BACKUP_PG_SERVICE" pg_dump -U concord -d concord --format=custom \
+      | _backup_stage_cipher -out "$stage/postgres.dump"
+  ) || { _backup_fail 'pg_dump failed'; return 1; }
+  # openssl writes 16 bytes before the first byte of data.
+  [[ "$(stat -c %s -- "$stage/postgres.dump")" -gt 16 ]] || { _backup_fail 'pg_dump produced no data'; return 1; }
 
   if [[ "$SELFHOST_STORAGE_MODE_RESOLVED" == bundled ]]; then
     echo 'Copying bundled MinIO data...'
-    docker run --rm --network none -u 0 -v "$(_backup_minio_volume):/data:ro" \
-      --entrypoint tar "$BACKUP_HELPER_IMAGE" -C /data -cf - . >"$stage/minio.tar" \
-      || { _backup_fail 'MinIO copy failed'; return 1; }
+    (
+      set -o pipefail
+      # No log driver: Docker would keep a readable copy of the stream in the container's log.
+      docker run --rm --log-driver none --network none -u 0 -v "$(_backup_minio_volume):/data:ro" \
+        --entrypoint tar "$BACKUP_HELPER_IMAGE" -C /data -cf - . | _backup_stage_cipher -out "$stage/minio.tar"
+    ) || { _backup_fail 'MinIO copy failed'; return 1; }
   fi
-  cp -- "$PROJECT_ROOT/.env" "$stage/env" || { _backup_fail 'cannot copy .env'; return 1; }
+  # cat, because openssl takes a read error for the end of the file.
+  ( set -o pipefail; cat -- "$PROJECT_ROOT/.env" | _backup_stage_cipher -out "$stage/env" ) || { _backup_fail 'cannot copy .env'; return 1; }
 
-  python3 - "$stage" "$release" "$SELFHOST_STORAGE_MODE_RESOLVED" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" <<'PY' \
-    || { _backup_fail 'cannot write the manifest'; return 1; }
-import hashlib, json, os, sys
-stage, release, mode, created = sys.argv[1:5]
-parts = {}
-for name in ("postgres.dump", "minio.tar", "env"):
-    path = os.path.join(stage, name)
-    if os.path.isfile(path):
-        h = hashlib.sha256()
-        with open(path, "rb") as f:
-            for chunk in iter(lambda: f.read(1 << 20), b""): h.update(chunk)
-        parts[name] = h.hexdigest()
-with open(os.path.join(stage, "manifest.json"), "w") as f:
-    json.dump({"schema": 1, "release": release, "storage_mode": mode, "created": created, "parts": parts}, f)
-PY
+  echo 'Encrypting the archive...'
+  name="$(_backup_tool create "$out" "$stage" "$captured" "$release" "$SELFHOST_STORAGE_MODE_RESOLVED" \
+    3< <(printf '%s\n' "$BACKUP_STAGE_KEY"))" || { _backup_fail 'cannot write the archive'; return 1; }
+  # shellcheck disable=SC2034  # read by verb_backup and selfhost-update.sh
+  BACKUP_LAST_NAME="$name"
+  echo "Backup written and read back: $out/$name"
+  echo 'Reading it back shows that the file is complete. Only a restore shows that the database loads.'
+}
 
-  if ! (umask 077; tar -C "$stage" -czf "$out/.$name.partial" .) \
-      || ! mv -- "$out/.$name.partial" "$out/$name"; then
-    rm -f -- "$out/.$name.partial"
-    _backup_fail 'cannot write the archive'
+# verb_backup_open ARCHIVE — the original .tar.gz, for an older release.
+verb_backup_open() {
+  [[ $# == 1 && -f "$1" ]] || { _backup_fail 'usage: concord-selfhost backup-open ARCHIVE'; return 1; }
+  local name
+  name="$(_backup_tool export "$1")" || return 1
+  echo "Wrote $(dirname -- "$1")/$name. It is NOT encrypted: delete it when you no longer need it."
+}
+
+verb_backup_key() {
+  local action="${1:-}"
+  case "$action" in
+    init) [[ $# == 3 && "$2" == --export-dir && -n "$3" ]] || action='' ;;
+    confirm) [[ $# == 1 ]] || action='' ;;
+    *) action='' ;;
+  esac
+  [[ -n "$action" ]] || { _backup_fail 'usage: concord-selfhost backup-key init --export-dir DIR | confirm'; return 1; }
+  _backup_is_root || {
+    _backup_fail 'backup-key must be run as root (use sudo)'
+    return 1
+  }
+  if [[ "$action" == init ]]; then
+    local file
+    file="$(_backup_tool key-init "$3")" || return 1
+    printf 'Wrote the private key to %s/%s, encrypted with your passphrase.\n' "$3" "$file"
+    printf 'Now move that file to another machine and delete it here. Without it, nobody can open a backup. Then run:\n'
+    printf '    sudo %q backup-key confirm\n' "$(_backup_cli)"
+    return 0
+  fi
+  _backup_key_confirm
+}
+
+# The backup and the timer run as the owner of the deploy directory, so root
+# never runs a script that another account can edit.
+_backup_as_owner() {
+  if [[ "$1" == 0 ]]; then "$(_backup_cli)" backup; else _restore_as_owner backup; fi
+}
+
+_backup_key_confirm() {
+  local uid rc=0 owner=root
+  command -v systemctl >/dev/null || { _backup_fail 'systemd is required: it runs the hourly removal of old backups'; return 1; }
+  uid="$(_backup_owner_uid "${SCRIPT_DIR:-$PROJECT_ROOT/infrastructure/deploy}")" && [[ "$uid" =~ ^[0-9]+$ ]] \
+    || { _backup_fail 'cannot read the owner of the deploy directory'; return 1; }
+  if [[ "$uid" != 0 ]]; then
+    _restore_owner || return 1
+    owner="$RESTORE_OWNER"
+  elif ! trusted_root_path "${SCRIPT_DIR:-$PROJECT_ROOT/infrastructure/deploy}/selfhost-backup-archive.py"; then
+    _backup_fail 'the hourly removal would run as root, but another account can change the install path. Make every directory above it root-owned'
     return 1
   fi
-  BACKUP_LAST_NAME="$name"
-  echo "Backup written: $out/$name"
+  echo 'After this, only the newest seven backups in ./backups stay. Older ones, and any that is 30 days old, are deleted.'
+  _backup_tool key-confirm "$uid" || rc=$?
+  case "$rc" in
+    0) ;;
+    3) _backup_fail 'there is no key to confirm. Run backup-key init first'; return 1 ;;
+    *) return 1 ;;
+  esac
+  echo 'The key is in use. Taking the first encrypted backup...'
+  # The timer removes old archives, so it starts only when a new one exists.
+  _backup_as_owner "$uid" || { _backup_fail "the first backup with this key failed. The hourly removal of old backups is $(systemctl is-enabled --quiet concord-backup-expiry.timer 2>/dev/null && echo 'on, from an earlier confirm' || echo off). Fix the cause and run backup-key confirm again"; return 1; }
+  _backup_install_timer "$owner" || { _backup_fail 'cannot turn on the hourly removal of old backups. Fix the cause and run backup-key confirm again'; return 1; }
+  echo 'Backups are encrypted, and each one is removed within 30 days of its capture.'
+}
+
+_backup_install_timer() {
+  local owner="$1" tool root quoted
+  tool="${SCRIPT_DIR:-$PROJECT_ROOT/infrastructure/deploy}/selfhost-backup-archive.py"
+  for root in "$tool" "$PROJECT_ROOT"; do
+    [[ "$root" =~ ^/[A-Za-z0-9_./@+:,=-]+$ ]] || { _backup_fail 'the install path has a character that a systemd unit cannot hold safely'; return 1; }
+  done
+  quoted="$tool $BACKUP_STATE_DIR $BACKUP_KEY_DIR expire $PROJECT_ROOT"
+  cat >"$BACKUP_UNIT_DIR/concord-backup-expiry.service" <<UNIT || return 1
+[Unit]
+Description=Remove Concord Voice backups that reached their age limit
+
+[Service]
+Type=oneshot
+User=$owner
+UMask=0077
+NoNewPrivileges=yes
+PrivateNetwork=yes
+PrivateDevices=yes
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+RestrictSUIDSGID=yes
+ExecStart=/usr/bin/python3 -I -B $quoted
+UNIT
+  cat >"$BACKUP_UNIT_DIR/concord-backup-expiry.timer" <<'UNIT' || return 1
+[Unit]
+Description=Hourly check for old Concord Voice backups
+
+[Timer]
+OnCalendar=hourly
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+UNIT
+  chmod 0644 "$BACKUP_UNIT_DIR/concord-backup-expiry.service" "$BACKUP_UNIT_DIR/concord-backup-expiry.timer" || return 1
+  systemctl daemon-reload && systemctl enable --now concord-backup-expiry.timer || return 1
+  # The first pass also fails on a warning. The timer is on either way.
+  systemctl start concord-backup-expiry.service \
+    || echo 'The hourly removal is on, but its first pass has warnings. Run concord-selfhost health to see them.' >&2
 }
 
 verb_restore() {
@@ -425,41 +569,8 @@ verb_restore() {
   _restore_run "$archive"
 }
 
-# _restore_verify DIR — every listed part present and matching; nothing unlisted.
-_restore_verify() {
-  python3 - "$1" "$2" "$3" <<'PY'
-import hashlib, json, os, re, sys
-stage, release, mode = sys.argv[1:4]
-def fail(msg):
-    print("selfhost-backup: " + msg, file=sys.stderr); sys.exit(1)
-try:
-    with open(os.path.join(stage, "manifest.json")) as f:
-        m = json.load(f)
-except (OSError, ValueError):
-    fail("manifest missing or unreadable")
-if m.get("schema") != 1: fail("unknown backup schema")
-if m.get("release") != release: fail("backup release does not match this install")
-if m.get("storage_mode") != mode: fail("backup storage mode does not match this install")
-parts = m.get("parts")
-allowed = {"postgres.dump", "env", "minio.tar"}
-if not isinstance(parts, dict) or not {"postgres.dump", "env"} <= set(parts) or not set(parts) <= allowed:
-    fail("manifest parts invalid")
-if (mode == "bundled") != ("minio.tar" in parts): fail("manifest parts do not fit the storage mode")
-present = set(os.listdir(stage)) - {"manifest.json"}
-if present != set(parts): fail("archive contents do not match the manifest")
-for name, want in parts.items():
-    if not isinstance(want, str) or not re.fullmatch(r"[0-9a-f]{64}", want): fail("manifest checksum invalid")
-    path = os.path.join(stage, name)
-    if os.path.islink(path) or not os.path.isfile(path): fail("archive part is not a regular file")
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""): h.update(chunk)
-    if h.hexdigest() != want: fail("checksum mismatch: " + name)
-PY
-}
-
 _restore_run() (
-  local archive="$1" stage release
+  local archive="$1" stage release BACKUP_STAGE_KEY=''
   # The admission probe cannot keep its descriptor after Python exits.
   # Pin the canonical lock again through stop, data restore and proxy setup.
   if (( RESTORE_AGENT )); then
@@ -469,6 +580,7 @@ _restore_run() (
   selfhost_storage_resolve "$PROJECT_ROOT" || return 1
   [[ -f "$archive" ]] || { _backup_fail 'archive not found'; return 1; }
   release="$(_backup_release)" && [[ -n "$release" ]] || { _backup_fail 'release identity unavailable'; return 1; }
+  _backup_new_stage_key || return 1
   stage="$(umask 077; mktemp -d)" || { _backup_fail 'cannot create staging'; return 1; }
   local rc=0
   _restore_body "$archive" "$stage" "$release" || rc=$?
@@ -481,7 +593,8 @@ _restore_run() (
 # when Redis is empty. Every other .env byte must still match exactly.
 _restore_stage_jwt_secret() {
   local archived_env="$1" current_env="$2" staged_env="$3" rc=0
-  [[ -f "$archived_env" && -f "$current_env" && ! -L "$current_env" && -f "$staged_env" ]] || {
+  # The archived copy arrives through a pipe, so that no readable file holds it.
+  [[ -r "$archived_env" && -f "$current_env" && ! -L "$current_env" && -f "$staged_env" ]] || {
     _backup_fail 'restore environment refused'
     return 1
   }
@@ -638,36 +751,18 @@ _restore_purge_redis_authority() {
 
 _restore_body() {
   local archive="$1" stage="$2" release="$3" i staged_env='' digest inherited=false grants revokes
-  # One read of the archive: only a top-level directory and the known parts as
-  # regular files are accepted, and each is written by name, never by path.
-  python3 - "$archive" "$stage" <<'PY' || { _backup_fail 'archive is not a Concord backup'; return 1; }
-import os, sys, tarfile
-archive, stage = sys.argv[1:3]
-allowed = {"manifest.json", "postgres.dump", "env", "minio.tar"}
-try:
-    with tarfile.open(archive, "r:gz") as tar:
-        for m in tar:
-            name = m.name[2:] if m.name.startswith("./") else m.name
-            if m.isdir() and name in ("", "."):
-                continue
-            if not m.isreg() or name not in allowed:
-                sys.exit(1)
-            fd = os.open(os.path.join(stage, name), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-            with os.fdopen(fd, "wb") as out, tar.extractfile(m) as src:
-                while chunk := src.read(1 << 20):
-                    out.write(chunk)
-except (OSError, tarfile.TarError, EOFError):
-    sys.exit(1)
-PY
-  _restore_verify "$stage" "$release" "$SELFHOST_STORAGE_MODE_RESOLVED" || return 1
-  digest="$(sha256sum <"$stage/manifest.json")" || return 1
-  digest="${digest%% *}"
+  # The tool asks for the archive key, checks the whole file and the manifest,
+  # and writes each part by name into the encrypted staging.
+  digest="$(_backup_tool open "$archive" "$stage" "$release" "$SELFHOST_STORAGE_MODE_RESOLVED" \
+    3< <(printf '%s\n' "$BACKUP_STAGE_KEY"))" || return 1
   [[ "$digest" =~ ^[[:xdigit:]]{64}$ ]] || return 1
-  staged_env="$(umask 077; mktemp "$PROJECT_ROOT/.env.restore.XXXXXX")" || {
+  # A killed restore can leave its readable .env copy behind.
+  rm -f -- "$PROJECT_ROOT"/.env.restore.tmp-??????
+  staged_env="$(umask 077; mktemp "$PROJECT_ROOT/.env.restore.tmp-XXXXXX")" || {
     _backup_fail 'cannot stage the restored environment'
     return 1
   }
-  _restore_stage_jwt_secret "$stage/env" "$PROJECT_ROOT/.env" "$staged_env" || {
+  _restore_stage_jwt_secret <(_backup_stage_cipher -d -in "$stage/env") "$PROJECT_ROOT/.env" "$staged_env" || {
     rm -f -- "$staged_env"
     return 1
   }
@@ -699,8 +794,10 @@ PY
     && _restore_psql <<<"$revokes" \
     || { _restore_auth_incomplete 'cannot clear the default grants before the database restore'; return 1; }
   # --single-transaction: a failed restore leaves the database as it was.
-  compose exec -T "$BACKUP_PG_SERVICE" pg_restore -U concord -d concord --clean --if-exists \
-    --no-owner --single-transaction <"$stage/postgres.dump" \
+  ( set -o pipefail
+    _backup_stage_cipher -d -in "$stage/postgres.dump" \
+      | compose exec -T "$BACKUP_PG_SERVICE" pg_restore -U concord -d concord --clean --if-exists \
+        --no-owner --single-transaction ) \
     || { { [[ -n $grants ]] && _restore_psql <<<"$grants"; } || _backup_fail 'cannot set the default grants again; a completed restore sets them'
       _restore_auth_incomplete 'pg_restore failed; the database is unchanged but authorization cleanup did not run'; return 1; }
   _erasure_recovery_require_legacy || return 1
@@ -714,7 +811,9 @@ PY
     echo 'Restoring bundled MinIO data...'
     # Unpack beside the live data and swap only after tar succeeds, so a bad
     # stream leaves the existing objects in place.
-    docker run --rm -i --network none -u 0 -v "$(_backup_minio_volume):/data" \
+    # shellcheck disable=SC2016  # $new expands in the container
+    ( set -o pipefail
+      _backup_stage_cipher -d -in "$stage/minio.tar" | docker run --rm -i --network none -u 0 -v "$(_backup_minio_volume):/data" \
       --entrypoint sh "$BACKUP_HELPER_IMAGE" -c '
         set -e
         new=/data/.concord-restore
@@ -722,8 +821,7 @@ PY
         tar -C "$new" -xf - || { rm -rf "$new"; exit 1; }
         find /data -mindepth 1 -maxdepth 1 ! -name .concord-restore -exec rm -rf {} +
         find "$new" -mindepth 1 -maxdepth 1 -exec mv {} /data/ \;
-        rmdir "$new"' \
-      <"$stage/minio.tar" \
+        rmdir "$new"' ) \
       || { _restore_incomplete 'MinIO restore failed after the database was restored'; return 1; }
   fi
   # Guarded up seeds the services network only for an empty project. An old
@@ -788,3 +886,7 @@ _restore_incomplete() {
   _backup_fail "$1"
   printf 'selfhost-backup: the stack is stopped; the restore is incomplete; DO NOT run concord-selfhost up; fix the failure and re-run restore with the same archive or another verified backup of this release\n' >&2
 }
+
+# _backup_health — warning names for health. It never fails: update and restore
+# end with health, and a warning must not make them report a failure.
+_backup_health() { _backup_tool health 2>/dev/null || echo backup_expiry_failed; }

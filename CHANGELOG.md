@@ -61,6 +61,8 @@ An authenticator app can now be replaced without turning MFA off, also with a ba
 
 ### Security
 
+- **Self-Hosted:** **BREAKING** Backups are now encrypted to a key that you keep off the server, and each one is deleted before it is 30 days old. `backup` and `update` are refused until you run `concord-selfhost backup-key init` and `backup-key confirm` once. The first `confirm` deletes all but the newest seven backups in `./backups`, and any that are 30 days old. (#868)
+- **Self-Hosted:** The Admin Console lists encrypted backups, restores one with its archive key, and shows health warnings such as a missing backup key. Update the Host Agent package too. (#868)
 - **Dependencies:** Updated the CI license checker to glob 15.0.14 and minimatch 11.0.26 to address four new vulnerabilities in glob. The server does not contain them.
 - **Self-Hosted:** A submitted feedback screenshot now stops being readable 45 days after its submission, and is then deleted. Its owner can withdraw it earlier with `DELETE /api/v1/feedback/screenshots/:id`. Screenshots that are already older stop being readable as soon as the update runs, and cleanup then deletes them permanently, starting with the first pass. Copy any that you want to keep before you update. The hosted service does not change. ([#867](https://github.com/Concord-Voice/Self-Hosted/issues/867))
 

@@ -27,6 +27,7 @@ import (
 
 const (
 	jsonFlag       = "--json"
+	sealedSuffix   = ".sealed"
 	maxJobs        = 16
 	maxJobOutput   = 64 << 10 // tail kept per job
 	maxActionBody  = 34 << 10 // 32 KiB assertion plus bounded JSON envelope
@@ -47,7 +48,8 @@ var (
 	errBackupLimited   = errors.New("backup admission rate limited")
 	errWriteInProgress = errors.New("write in progress")
 	updateTagPattern   = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$`) // as selfhost-update.sh
-	archivePattern     = regexp.MustCompile(`^concord-backup-[0-9]{8}T[0-9]{6}Z\.tar\.gz$`)
+	archivePattern     = regexp.MustCompile(`^concord-backup-[0-9]{8}T[0-9]{6}Z\.tar\.gz(\.sealed)?$`)
+	archiveKeyPattern  = regexp.MustCompile(`^[0-9a-f]{64}$`)
 )
 
 // actionRequest is accepted only at authorization begin. The final write
@@ -67,7 +69,11 @@ type Job struct {
 	Finished *time.Time `json:"finished,omitempty"`
 	// Archive is the backup a backup job wrote.
 	Archive string `json:"archive,omitempty"`
-	Output  string `json:"output,omitempty"`
+	// SealedArchive is the encrypted backup a backup job wrote. It has its own
+	// field because a console from an older release rejects a job whose archive
+	// name it does not know.
+	SealedArchive string `json:"sealed_archive,omitempty"`
+	Output        string `json:"output,omitempty"`
 
 	out     tailBuffer
 	adminID string
@@ -75,7 +81,7 @@ type Job struct {
 
 type jobs struct {
 	mu      sync.Mutex
-	run     Runner
+	run     WriteRunner
 	probe   Runner // stdout-only runner for local update eligibility
 	backups string // the install's backups directory
 	marker  string // exists while a write runs
@@ -99,7 +105,7 @@ type jobs struct {
 // is a file that exists only while a write runs, so the package scripts
 // can hold off restarting the agent mid-restore; a marker left by an
 // earlier run is removed.
-func (s *Server) EnableWrites(r Runner, backups, marker string) {
+func (s *Server) EnableWrites(r WriteRunner, backups, marker string) {
 	removeMarker(marker, "") // that run's job died with it
 	s.writes = &jobs{
 		run: r, probe: s.run, backups: backups, marker: marker,
@@ -227,6 +233,8 @@ func (j *jobs) updateEligibility() *refusal {
 		return &refusal{http.StatusConflict, "update_requires_checkout"}
 	case "update_requires_signers":
 		return &refusal{http.StatusConflict, "update_requires_signers"}
+	case "update_requires_backup_key":
+		return &refusal{http.StatusConflict, "update_requires_backup_key"}
 	default:
 		return &refusal{http.StatusConflict, "update_check_failed"}
 	}
@@ -265,7 +273,7 @@ func newJobID() (string, error) {
 // so a job never runs unaudited. If either of those then fails, the job is
 // rolled back and a terminal failed/admission_failed event is written for the
 // same job id, so every admitted record in the stream has a terminal record.
-func (j *jobs) start(action, adminID string, req actionRequest, cmds [][]string, budget time.Duration) (*Job, error) {
+func (j *jobs) start(action, adminID string, req actionRequest, cmds [][]string, budget time.Duration, input string) (*Job, error) {
 	id, err := newJobID()
 	if err != nil {
 		return nil, err
@@ -322,7 +330,7 @@ func (j *jobs) start(action, adminID string, req actionRequest, cmds [][]string,
 	// Snapshot before the goroutine starts: the 202 reports the just-started
 	// job, even if it finishes before the handler encodes the response.
 	snap := j.snapshot(job, false)
-	go j.execute(job, cmds, budget)
+	go j.execute(job, cmds, budget, input)
 	startedEvent := event
 	startedEvent.Outcome, startedEvent.Reason = "started", "job_started"
 	if err := j.audit.Write(startedEvent); err != nil {
@@ -453,12 +461,12 @@ func (j *jobs) writeBackupAdmission(dir string, now time.Time) error {
 
 // execute runs cmds in order, stopping at the first failure. The run is not
 // tied to the request: the console has already been answered.
-func (j *jobs) execute(job *Job, cmds [][]string, budget time.Duration) {
+func (j *jobs) execute(job *Job, cmds [][]string, budget time.Duration, input string) {
 	ctx, cancel := context.WithTimeout(context.Background(), budget)
 	defer cancel()
 	var err error
 	for _, args := range cmds {
-		if err = j.run.Run(ctx, args, &lockedWriter{mu: &j.mu, w: &job.out}); err != nil {
+		if err = j.run.RunInput(ctx, args, input, &lockedWriter{mu: &j.mu, w: &job.out}); err != nil {
 			break
 		}
 	}
@@ -478,7 +486,11 @@ func (j *jobs) execute(job *Job, cmds [][]string, budget time.Duration) {
 		}
 	}
 	if job.Action == "backup" && err == nil {
-		job.Archive = backupArchive(job.out.String())
+		if name := backupArchive(job.out.String()); strings.HasSuffix(name, sealedSuffix) {
+			job.SealedArchive = name
+		} else {
+			job.Archive = name
+		}
 	}
 	removeMarker(j.marker, job.ID)
 	j.running = false
@@ -518,7 +530,7 @@ func backupArchive(out string) string {
 
 // snapshot copies a job for the response; withOutput adds the sanitised tail.
 func (j *jobs) snapshot(job *Job, withOutput bool) Job {
-	c := Job{ID: job.ID, Action: job.Action, State: job.State, Started: job.Started, Archive: job.Archive}
+	c := Job{ID: job.ID, Action: job.Action, State: job.State, Started: job.Started, Archive: job.Archive, SealedArchive: job.SealedArchive}
 	if job.Finished != nil {
 		f := *job.Finished
 		c.Finished = &f
@@ -554,10 +566,14 @@ func (s *Server) handleWrite(w http.ResponseWriter, r *http.Request, action stri
 	var proof struct {
 		Handle    string          `json:"handle"`
 		Assertion json.RawMessage `json:"assertion"`
+		// ArchiveKey opens one encrypted backup. It goes to restore on standard
+		// input and nowhere else: not to the audit, an alert, a log or an argument.
+		ArchiveKey string `json:"archive_key"`
 	}
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxActionBody))
 	dec.DisallowUnknownFields()
-	if err := dec.Decode(&proof); err != nil || dec.Decode(new(any)) != io.EOF || proof.Handle == "" || len(proof.Assertion) == 0 {
+	if err := dec.Decode(&proof); err != nil || dec.Decode(new(any)) != io.EOF || proof.Handle == "" || len(proof.Assertion) == 0 ||
+		(proof.ArchiveKey != "" && !archiveKeyPattern.MatchString(proof.ArchiveKey)) {
 		s.auditDenial(AuditEvent{Action: name, Outcome: "denied", Reason: "assertion_denied"})
 		refuse(w, http.StatusBadRequest, "invalid_body")
 		return
@@ -574,12 +590,15 @@ func (s *Server) handleWrite(w http.ResponseWriter, r *http.Request, action stri
 		return
 	}
 	cmds, budget, no := s.writes.commands(name, req)
+	if no == nil && strings.HasSuffix(req.Archive, sealedSuffix) != (proof.ArchiveKey != "") {
+		no = &refusal{http.StatusBadRequest, "invalid_archive_key"}
+	}
 	if no != nil {
 		// The assertion verified; the request itself no longer holds.
 		s.refuseAdmission(w, name, adminID, no)
 		return
 	}
-	job, err := s.writes.start(name, adminID, req, cmds, budget)
+	job, err := s.writes.start(name, adminID, req, cmds, budget, proof.ArchiveKey)
 	if err == nil && job == nil {
 		err = errWriteInProgress
 	}

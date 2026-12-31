@@ -194,7 +194,7 @@ startup dependency when disabled.
 
 See [Data retention and minimal logging](policies/data-retention.md) for the retention policy, current cleanup behavior and gaps operators need to verify.
 
-A backup holds the database dump, root `.env`, manifest and bundled MinIO data. The archive contains the installation secrets. Store it encrypted off the host. With external object storage, protect the bucket separately.
+A backup holds the database dump, root `.env`, manifest and bundled MinIO data. The archive contains the installation secrets. It is encrypted to an RSA-4096 key whose private half stays off the server, and an hourly timer deletes it before it is 30 days old ([limits](runbooks/selfhost-backup-restore.md#when-backups-are-deleted)). Keep a copy off the host. With external object storage, protect the bucket separately.
 
 Restore checks the release, storage mode, checksums and configuration before it stops the stack. It rotates `JWT_SECRET` and revokes restored sessions. Users must sign in again. [Backup and restore](runbooks/selfhost-backup-restore.md)
 

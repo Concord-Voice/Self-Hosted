@@ -41,7 +41,7 @@ func TestStartRefusesWithoutAnAlertDestination(t *testing.T) {
 	list, err := s.authorizations.authorizers.List()
 	require.NoError(t, err)
 	s.writes.alerts = nil
-	job, err := s.writes.start("stop", list[0].AdminID, actionRequest{}, [][]string{{"stop"}}, shortJobBudget)
+	job, err := s.writes.start("stop", list[0].AdminID, actionRequest{}, [][]string{{"stop"}}, shortJobBudget, "")
 	require.ErrorIs(t, err, ErrAlertNotConfigured)
 	require.Nil(t, job)
 	require.Empty(t, readAuditLines(t, s.audit.path), "nothing is admitted")
