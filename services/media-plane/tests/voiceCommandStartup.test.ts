@@ -1217,6 +1217,8 @@ describe('actual index voice-command runtime boundaries', () => {
       replacement = await application(f.broker.url, f.redis.url, f.cp.url, false, f.broker);
       await vi.waitFor(() => expect(replacement!.result?.code).toBe(1), { timeout: 10_000 });
       expect(replacement.output).not.toContain('Media Plane server started');
+      expect(replacement.output).toContain('voice_command_owner_held');
+      expect(replacement.output).toContain(before.nodeBootId);
       expect(await f.resources.owner()).toEqual(before);
     } finally {
       app?.child.kill('SIGCONT');
@@ -1224,6 +1226,35 @@ describe('actual index voice-command runtime boundaries', () => {
       await f.close();
     }
   }, 22_000);
+
+  it('honors a stop that arrives during startup and leaves ownership released for the next process', async () => {
+    const f = await runtime();
+    let app: Awaited<ReturnType<typeof application>> | undefined;
+    try {
+      app = await f.start();
+      // The first worker line appears well before ownership and HTTP listen.
+      await vi.waitFor(async () => expect(await app!.workers()).toHaveLength(1), {
+        timeout: 10_000,
+        interval: 1,
+      });
+      expect(app.output).not.toContain('Media Plane server started');
+      app.child.kill('SIGTERM');
+      await vi.waitFor(() => expect(app!.result, app!.output).toEqual({ code: 0, signal: null }), {
+        timeout: 12_000,
+      });
+      expect((await f.resources.owner()).phase).toBe('released');
+
+      const next = await application(f.broker.url, f.redis.url, f.cp.url, false, f.broker);
+      try {
+        await next.listening();
+        expect((await f.resources.owner()).phase).toBe('held');
+      } finally {
+        await next.close();
+      }
+    } finally {
+      await f.close();
+    }
+  }, 30_000);
 
   it('releases ownership only after the owned native worker physically exits during graceful shutdown', async () => {
     const f = await runtime();
