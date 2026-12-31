@@ -89,6 +89,7 @@ const (
 	errMsgFailedStartVerification    = "Failed to start verification"
 	errMsgFailedListKeys             = "Failed to list credentials"
 	errMsgFailedDeleteCredential     = "Failed to delete credential"
+	errMsgFailedRegistration         = "Failed to complete registration"
 	errMsgFailedSendCode             = "Failed to send code"
 	errMsgFailedVerify               = "Failed to verify"
 	errMsgInlineVerificationFailed   = "Verification failed. Try again."
@@ -2321,7 +2322,7 @@ func (h *Handler) WebAuthnRegisterFinish(c *gin.Context) {
 
 	key := fmt.Sprintf(redisKeyWebAuthnReg, userID)
 	raw, err := h.redis.Get(ctx, key).Bytes()
-	meta, ok := h.decodeRegistrationMeta(c, raw, err, "Failed to complete registration")
+	meta, ok := h.decodeRegistrationMeta(c, raw, err, errMsgFailedRegistration)
 	if !ok {
 		return
 	}
@@ -2335,7 +2336,7 @@ func (h *Handler) WebAuthnRegisterFinish(c *gin.Context) {
 	taken, err := releaseOwnedScript.Run(ctx, h.redis, []string{key}, raw).Int()
 	if err != nil {
 		h.log.Error("Failed to take the WebAuthn registration session", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to complete registration"})
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedRegistration})
 		return
 	}
 	if taken != 1 {
@@ -2353,7 +2354,7 @@ func (h *Handler) WebAuthnRegisterFinish(c *gin.Context) {
 	user, err := h.buildWebAuthnUser(ctx, userID)
 	if err != nil {
 		h.log.Error("Failed to build the WebAuthn user for registration", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to complete registration"})
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedRegistration})
 		return
 	}
 
