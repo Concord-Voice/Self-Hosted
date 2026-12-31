@@ -30,11 +30,16 @@ belongs in it, and write it if the section has none. Do not edit the
 
 ## [Prerelease]
 
-People who stay in a voice channel or call no longer lose their server connection for a moment when someone else leaves.
+A slower server now has enough time to start and stop the voice server. People who stay in a voice channel or call no longer lose their server connection for a moment when someone else leaves.
 
 ### Fixed
 
+- **Self-Hosted:** On a slower server, `concord-selfhost up` could stop with an error while Docker was still opening the 2,000 voice ports, and `stop` or `update` could fail while Docker was closing them. Starting the voice server now has up to 15 minutes instead of 5, and stopping it has more time too.
 - **Voice:** When someone leaves a voice channel or call, the people who stay keep their connection. Before, the server closed the connection of everyone who could see that person's activity badge, and their apps had to reconnect.
+
+### Security
+
+- **Voice server:** The WebSocket library `ws` is now 8.23.4, which fixes two denial-of-service problems (GHSA-8862-65x6-997w and GHSA-25qv-j4h4-x525).
 
 ## [0.7.1] - 2026-12-30
 

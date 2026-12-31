@@ -2889,7 +2889,7 @@ voice_enforcement_rollout_retire_slot() (
   # Docker removes Self-Hosted media's 2,000 published UDP ports before
   # returning from stop. Allow for that cleanup without changing SIGKILL grace.
   if [[ "$ACTIVITY_HISTORY_CONTRACT_MODE" == selfhost ]]; then
-    capture_timeout=105
+    capture_timeout=300
   fi
   coproc VOICE_BOOT_CAPTURE { python3 "$SCRIPT_DIR/voice-boot-containment.py" hold-container \
     --container-id "$id" --slot "$slot" --compose-project "$project" --timeout-seconds "$capture_timeout" \
