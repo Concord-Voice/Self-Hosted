@@ -39,7 +39,7 @@ An authenticator app can now be replaced without turning MFA off, also with a ba
 ### Fixed
 
 - **Accounts:** a wrong code when you confirm a new primary email or verify a backup email is now refused with status 400 instead of 401. The apps took the 401 for an ended session, sent the code a second time, and could sign you out after two wrong codes in a row.
-- **Attachments:** An uploaded file could lose its content when the database saved it but the reply to the server was lost, or when the app finished the same upload twice. The server now keeps the content, and the daily cleanup removes it if the file was not saved.
+- **Attachments:** An uploaded file could lose its content when the database saved it but the reply to the server was lost, or when the app sent the last step of a large upload twice. The server now keeps the content, and the daily cleanup removes it if the file was not saved.
 - **Attachments:** Deleting a server while a member deleted one of their files in it could make one of the two fail. They now wait for each other.
 
 ## [0.7.2] - 2026-12-30

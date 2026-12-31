@@ -6,14 +6,14 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/lib/pq"
 	"github.com/stretchr/testify/require"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
 )
 
-// attachmentCommitOutcomes are the ways recording an attachment can fail. The
-// object may go only when no row can refer to it.
+// attachmentCommitOutcomes are the ways recording an attachment can fail. kept
+// is for the single-request upload, whose object may go when COMMIT was not
+// tried. A session keeps its object always: a retried commit shares its key.
 var attachmentCommitOutcomes = []struct {
 	name, query string
 	err         error
@@ -22,11 +22,10 @@ var attachmentCommitOutcomes = []struct {
 }{
 	{"commit reply lost", testdb.CommitStatement, testdb.ErrCommitLost, 1, true},
 	{"commit failed", testdb.CommitStatement, errors.New("injected"), 0, true},
-	{"row already recorded", "INSERT INTO media_files", &pq.Error{Code: "23505"}, 0, true},
 	{"insert failed", "INSERT INTO media_files", errors.New("injected"), 0, false},
 }
 
-func TestUploadAttachmentKeepsObjectWhenRowMayExist(t *testing.T) {
+func TestUploadAttachmentKeepsObjectWhenCommitOutcomeIsUnknown(t *testing.T) {
 	for _, tc := range attachmentCommitOutcomes {
 		t.Run(tc.name, func(t *testing.T) {
 			ts := setupMediaTest(t)
@@ -48,7 +47,7 @@ func TestUploadAttachmentKeepsObjectWhenRowMayExist(t *testing.T) {
 	}
 }
 
-func TestUploadSessionKeepsObjectWhenRowMayExist(t *testing.T) {
+func TestUploadSessionKeepsObjectWhenRecordingFails(t *testing.T) {
 	for _, tc := range attachmentCommitOutcomes {
 		t.Run(tc.name, func(t *testing.T) {
 			ss := setupSessionTest(t)
@@ -63,7 +62,7 @@ func TestUploadSessionKeepsObjectWhenRowMayExist(t *testing.T) {
 			var rows int
 			require.NoError(t, ss.db.QueryRow(`SELECT COUNT(*) FROM media_files WHERE uploader_id = $1`, userID).Scan(&rows))
 			require.Equal(t, tc.rows, rows)
-			require.Equal(t, tc.kept, len(ss.store.objects) == 1)
+			require.Len(t, ss.store.objects, 1)
 			slots, err := ss.rdb.SCard(t.Context(), attachUserSessionsKey(userID)).Result()
 			require.NoError(t, err)
 			require.Zero(t, slots, "the upload slot is released either way")

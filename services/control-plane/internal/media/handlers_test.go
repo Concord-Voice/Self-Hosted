@@ -2173,7 +2173,7 @@ func TestDeleteMediaWaitsForServerDeletionWithoutHoldingTheFile(t *testing.T) {
 		select {
 		case <-done:
 		case <-time.After(5 * time.Second):
-			t.Error("file deletion did not finish after the server deletion ended")
+			t.Fatal("file deletion did not finish after the server deletion ended")
 		}
 	}
 	_, err = deletion.Exec(`SELECT 1 FROM channels WHERE server_id = $1 FOR UPDATE`, serverID)
