@@ -339,6 +339,7 @@ See [.github/SECURITY.md](./.github/SECURITY.md) for full policy.
 - ✅ Encrypted password (Argon2id hash)
 - ✅ E2EE public key
 - ✅ Session metadata (IP, user agent, last used)
+- ✅ If you turn on phone verification: your phone number (encrypted), and a consent record with the encrypted number, IP address, app and app version. The record is kept for a limited time after you remove the phone or delete your account
 - ❌ **Not collected:** Biometric data, location, message content (E2EE), call recordings
 
 **Self-Hosted:**
@@ -364,7 +365,7 @@ See [.github/SECURITY.md](./.github/SECURITY.md) for full policy.
 - Recovery circles (temporarily paused: you cannot set one up, change one or recover with one)
 - Trusted devices
 
-MFA is available now. Enable it in your account security settings.
+MFA is available now. Enable it in your account security settings. Once you add an authenticator app or a security key, your account always keeps at least one. To change authenticator apps, add a security key, remove the old app, then set up the new one. If you lose the phone with your only authenticator app, sign in with a backup code and do the same steps, using a backup code each time you are asked for one. Do this before you run out of backup codes.
 
 ---
 

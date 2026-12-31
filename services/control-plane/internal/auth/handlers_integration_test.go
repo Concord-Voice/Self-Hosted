@@ -1588,6 +1588,46 @@ func normalizeEmail(e string) string {
 	return strings.ToLower(strings.TrimSpace(e))
 }
 
+// SSO registration stores the provider's address as given, so password sign-in
+// must find a mixed-case stored address, and prefer the spelling that was typed.
+func TestLogin_MixedCaseStoredEmail(t *testing.T) {
+	ts := setupTS(t)
+	user := ts.CreateTestUser(t, "mixedcase")
+	const stored = "Mixed.Kase@Example.test"
+	_, err := ts.DB.Exec(`UPDATE users SET email = $1 WHERE id = $2`, stored, user.ID)
+	require.NoError(t, err)
+	login := func(field, address, password string) int {
+		return ts.DoRequest("POST", pathLogin, map[string]interface{}{field: address, "password": password}, nil).Code
+	}
+	assert.Equal(t, http.StatusOK, login("email", stored, user.Password))
+	assert.Equal(t, http.StatusOK, login("identifier", stored, user.Password))
+	assert.Equal(t, http.StatusUnauthorized, login("email", stored, user.Password+"x"))
+	// Any spelling finds it, or the credential settings of two would differ.
+	assert.Equal(t, http.StatusOK, login("email", strings.ToLower(stored), user.Password))
+	credential := ts.NewSplitCredential(t, 1)
+	ts.SplitAccount(t, user.ID, credential)
+	for _, spelling := range []string{stored, strings.ToLower(stored), strings.ToUpper(stored), strings.Replace(stored, "K", "\u212a", 1)} {
+		assert.Equal(t, credential.String(), ts.SignInSettings(t, spelling).Descriptor, spelling)
+		assert.Equal(t, http.StatusOK, ts.ProofLogin(t, spelling, "wrong", credential.Auth).Code, spelling)
+	}
+
+	// Another account whose address differs only by case must not take over.
+	twin := ts.CreateTestUser(t, "mixedcasetwin")
+	_, err = ts.DB.Exec(`UPDATE users SET email = $1, password_hash = 'unusable' WHERE id = $2`, strings.ToLower(stored), twin.ID)
+	require.NoError(t, err)
+	assert.Equal(t, credential.String(), ts.SignInSettings(t, stored).Descriptor)
+	assert.NotEqual(t, credential.String(), ts.SignInSettings(t, strings.ToLower(stored)).Descriptor)
+	assert.Equal(t, http.StatusOK, ts.ProofLogin(t, stored, "wrong", credential.Auth).Code)
+}
+
+// A lower-case stored address still accepts any typed spelling.
+func TestLogin_TypedUpperCaseEmailFallsBackToLowerCase(t *testing.T) {
+	ts := setupTS(t)
+	user := ts.CreateTestUser(t, "typedupper")
+	w := ts.DoRequest("POST", pathLogin, map[string]interface{}{"email": strings.ToUpper(user.Email), "password": user.Password}, nil)
+	assert.Equal(t, http.StatusOK, w.Code, w.Body.String())
+}
+
 // --- SSO Short-Circuit Tests (Task 11 / issue #270) ---
 
 // TestLogin_PasswordDisabled_ReturnsAccountUsesSSO verifies that /login on an
@@ -1649,7 +1689,7 @@ func TestLogin_PasswordDisabled_DoesNotIncrementLockout(t *testing.T) {
 	rctx := context.Background()
 
 	// Hammer /login 5 times — past the 5-attempt lockout threshold for password
-	// failures. If the short-circuit accidentally called recordFailedLogin, we'd
+	// failures. If the short-circuit accidentally counted an attempt, we'd
 	// see login_attempts:<email> populated.
 	for i := 0; i < 5; i++ {
 		w := ts.DoRequest("POST", pathLogin, map[string]interface{}{

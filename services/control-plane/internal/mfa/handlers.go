@@ -22,6 +22,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/credepoch"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/devicerecovery"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/email"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/loginfamily"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/middleware"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/securityevent"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/stepup"
@@ -118,10 +119,13 @@ const (
 	msgRecoveryKeyStored             = "Recovery key stored"
 	errMsgFailedDisableEmailSms      = "Failed to disable Email/SMS MFA methods"
 
-	// errMsgInlineFactorRequired is the D1 refusal: removing the last inline
-	// factor while email or SMS is on would leave an account whose login
-	// demands an email/SMS code but whose step-up (policy P1) has no MFA leg.
-	errMsgInlineFactorRequired = "Turn off email and text-message codes before removing your last authenticator app or security key."
+	// errMsgInlineFactorRequired is the D1 refusal: an account that has an
+	// inline factor always keeps one.
+	errMsgInlineFactorRequired = "Your account needs at least one authenticator app or security key. Add another one before you remove this one."
+
+	// errMsgTOTPAlreadyEnabled names the order that works: D1 refuses to disable
+	// TOTP while it is the only inline factor.
+	errMsgTOTPAlreadyEnabled = "TOTP is already enabled. To set it up again, make sure you have a security key, then disable TOTP first."
 
 	// errMsgPairedFactorRequired refuses a change that would leave a paired
 	// account unable to sign in whenever phone delivery is unavailable.
@@ -173,24 +177,31 @@ type PermissionChangeNotifier interface {
 	NotifyPermissionsChanged(ctx context.Context, userID string)
 }
 
+// TokenPairIssuer mints the continuation token pair after a primary email
+// change rotates credential_epoch. Implemented by *auth.Handler.
+type TokenPairIssuer interface {
+	IssueTokenPairWithoutNewMFA(c *gin.Context, userID, expectedEpoch string, mfaSeen sql.NullTime) (accessToken, refreshToken, sessionID string, err error)
+}
+
 // Handler implements MFA API endpoints and the Verifier interface.
 type Handler struct {
-	phone              *PhoneOperations
-	db                 *sql.DB
-	redis              *redis.Client
-	log                *logger.Logger
-	keyring            *Keyring // versioned AES keys for TOTP secret encryption (#2307)
-	jwtSecret          string
-	webauthn           *WebAuthnService
-	loginCompleter     LoginCompleter
-	recoveryCompleter  RecoveryCompleter
-	emailSvc           *email.Service
-	environment        string // "development", "staging", "production"
-	securityEvents     securityevent.Emitter
-	permissions        PermissionInvalidator
-	permNotifier       PermissionChangeNotifier
-	credFence          *credepoch.Fence
-	requireMFAAtSignup bool
+	phone             *PhoneOperations
+	db                *sql.DB
+	redis             *redis.Client
+	log               *logger.Logger
+	keyring           *Keyring // versioned AES keys for TOTP secret encryption (#2307)
+	jwtSecret         string
+	webauthn          *WebAuthnService
+	loginCompleter    LoginCompleter
+	recoveryCompleter RecoveryCompleter
+	emailSvc          *email.Service
+	environment       string // "development", "staging", "production"
+	securityEvents    securityevent.Emitter
+	permissions       PermissionInvalidator
+	permNotifier      PermissionChangeNotifier
+	credFence         *credepoch.Fence
+	tokenPairs        TokenPairIssuer
+	familyCloser      loginfamily.FamilyCloser
 }
 
 // Ensure Handler implements Verifier at compile time.
@@ -255,12 +266,6 @@ func (h *Handler) SetCredFence(fence *credepoch.Fence) {
 	h.credFence = fence
 }
 
-// SetRequireMFAAtSignup configures whether removing the last possession factor
-// clears users.setup_completed_at.
-func (h *Handler) SetRequireMFAAtSignup(required bool) {
-	h.requireMFAAtSignup = required
-}
-
 // SetPermissionInvalidator injects the permission-cache invalidator the factor
 // writes call after they commit. The router wires it at construction, and
 // requirePermissionInvalidatorWired refuses to boot without it: unwired, a
@@ -290,6 +295,18 @@ func (h *Handler) SetPermissionChangeNotifier(n PermissionChangeNotifier) {
 // HasPermissionInvalidator gives.
 func (h *Handler) HasPermissionChangeNotifier() bool {
 	return h.permNotifier != nil
+}
+
+// SetTokenPairIssuer injects the issuer of the continuation pair returned after
+// a primary email change.
+func (h *Handler) SetTokenPairIssuer(issuer TokenPairIssuer) {
+	h.tokenPairs = issuer
+}
+
+// SetFamilyCloser injects the hub that closes the sockets of sessions a primary
+// email change ended.
+func (h *Handler) SetFamilyCloser(closer loginfamily.FamilyCloser) {
+	h.familyCloser = closer
 }
 
 // invalidatePermissionState bumps userID's permission generation after a
@@ -1032,7 +1049,7 @@ func (h *Handler) failMFAFactorWrite(c *gin.Context, logMsg, body string, err er
 		return
 	}
 	if errors.Is(err, errTOTPAlreadyConfirmed) {
-		c.JSON(http.StatusConflict, gin.H{"error": "TOTP is already enabled. Disable it first to re-enroll."})
+		c.JSON(http.StatusConflict, gin.H{"error": errMsgTOTPAlreadyEnabled})
 		return
 	}
 	if errors.Is(err, errActivationInProgress) {
@@ -1073,44 +1090,16 @@ func refuseUnprovedSetupTx(ctx context.Context, tx *sql.Tx, userID string, mfaPr
 	return nil
 }
 
-// emailOrSmsOnTx answers D1's "is email or SMS on?" for a transaction that
-// already holds the users-row lock. A known state answers directly; an unknown
-// one falls back to the row's own listing — the same evidence the degraded
-// flag write carries forward, so the invariant and the flags agree.
-func (h *Handler) emailOrSmsOrPhoneOnTx(ctx context.Context, tx *sql.Tx, userID string, es emailSmsState) (bool, error) {
-	if es.email || es.sms {
-		return true, nil
-	}
-	if h.phone != nil {
-		phoneEnabled, err := h.phone.HasEnabledRecoveryPhoneTx(ctx, tx, userID)
-		if err != nil {
-			return false, fmt.Errorf("read verified phone factor: %w", err)
-		}
-		if phoneEnabled {
-			return true, nil
-		}
-	}
-	if es.known {
-		return false, nil
-	}
-	var listed bool
-	if err := tx.QueryRowContext(ctx,
-		`SELECT mfa_methods && ARRAY['email', 'sms']::text[] FROM users WHERE id = $1`, userID,
-	).Scan(&listed); err != nil {
-		return false, fmt.Errorf("read listed email/SMS factors: %w", err)
-	}
-	return listed, nil
-}
-
 // refuseLastInlineFactorTx enforces D1 after a factor delete, on the same
-// transaction: if no inline factor remains while email or SMS is on, it writes
-// the 409 and returns true (the caller returns; the deferred rollback undoes
-// the delete). An account reaching that state would be asked for an email/SMS
-// code at login while its step-up (policy P1) had no MFA leg at all. A read
-// failure is a 500 with failBody, and also returns true. While email and phone
-// are paired, it also writes a 409 if every remaining inline factor is reserved
-// for recovery.
-func (h *Handler) refuseLastInlineFactorTx(c *gin.Context, tx *sql.Tx, userID string, es emailSmsState, failBody string) bool {
+// transaction: if the account had an inline factor (hadFactor: for TOTP, read
+// under the users-row lock before the delete; always true for a deleted
+// security key) and none remains, it writes the 409 and returns true (the
+// caller returns; the deferred rollback undoes the delete). Otherwise one enrolled factor would satisfy REQUIRE_MFA_AT_SIGNUP and could
+// then be removed. A delete that takes no usable factor away, such as an
+// unconfirmed authenticator setup, passes. A read failure is a 500 with
+// failBody, and also returns true. While email and phone are paired, it also
+// writes a 409 if every remaining inline factor is reserved for recovery.
+func (h *Handler) refuseLastInlineFactorTx(c *gin.Context, tx *sql.Tx, userID string, hadFactor bool, failBody string) bool {
 	ctx := c.Request.Context()
 	remaining, err := stepup.InlineMFAMethods(ctx, tx, userID)
 	if err != nil {
@@ -1130,13 +1119,7 @@ func (h *Handler) refuseLastInlineFactorTx(c *gin.Context, tx *sql.Tx, userID st
 		}
 		return strands
 	}
-	on, err := h.emailOrSmsOrPhoneOnTx(ctx, tx, userID, es)
-	if err != nil {
-		h.log.Error("Failed to read email/SMS MFA state for the last-factor check", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": failBody})
-		return true
-	}
-	if !on {
+	if !hadFactor {
 		return false
 	}
 	c.JSON(http.StatusConflict, gin.H{"error": errMsgInlineFactorRequired, "inline_factor_required": true})
@@ -1394,7 +1377,7 @@ func (h *Handler) TOTPSetup(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to start TOTP setup"})
 		return
 	case existingConfirmed:
-		c.JSON(http.StatusConflict, gin.H{"error": "TOTP is already enabled. Disable it first to re-enroll."})
+		c.JSON(http.StatusConflict, gin.H{"error": errMsgTOTPAlreadyEnabled})
 		return
 	}
 
@@ -1842,7 +1825,7 @@ func (h *Handler) TOTPDisable(c *gin.Context) {
 			h.refuseMFASettingsStepUp(c, e, factorRemovalStage(e, req.Password, req.Code))
 			return
 		}
-		if !h.deleteTOTPTx(c, tx, userID, es) {
+		if !h.deleteTOTPTx(c, tx, userID, subj.MFAEnabled) {
 			return
 		}
 	}
@@ -1872,7 +1855,7 @@ func (h *Handler) TOTPDisable(c *gin.Context) {
 // deleteTOTPTx deletes TOTP on the caller's locked transaction. On refusal or
 // failure it has written the response and returns false; the caller's deferred
 // rollback undoes the delete.
-func (h *Handler) deleteTOTPTx(c *gin.Context, tx *sql.Tx, userID string, es emailSmsState) bool {
+func (h *Handler) deleteTOTPTx(c *gin.Context, tx *sql.Tx, userID string, hadFactor bool) bool {
 	ctx := c.Request.Context()
 
 	if _, err := tx.ExecContext(ctx, `DELETE FROM user_mfa_totp WHERE user_id = $1`, userID); err != nil {
@@ -1880,7 +1863,7 @@ func (h *Handler) deleteTOTPTx(c *gin.Context, tx *sql.Tx, userID string, es ema
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedDisableMFA})
 		return false
 	}
-	return !h.refuseLastInlineFactorTx(c, tx, userID, es, errMsgFailedDisableMFA)
+	return !h.refuseLastInlineFactorTx(c, tx, userID, hadFactor, errMsgFailedDisableMFA)
 }
 
 // RegenerateBackupCodes generates new backup codes. Requires password + TOTP code.
@@ -2299,7 +2282,7 @@ func (h *Handler) WebAuthnDeleteCredential(c *gin.Context) {
 		h.refuseMFASettingsStepUp(c, e, factorRemovalStage(e, req.Password, req.MFACode))
 		return
 	}
-	if !h.deleteWebAuthnTx(c, tx, userID, credentialID, es) {
+	if !h.deleteWebAuthnTx(c, tx, userID, credentialID) {
 		return
 	}
 	if err := h.syncMFAFlagsTx(ctx, tx, userID, es); err != nil {
@@ -2361,7 +2344,7 @@ func (h *Handler) remainingCredentialIDs(ctx context.Context, userID string) ([]
 // locked transaction, after the password leg passed. On refusal or failure it
 // has written the response and returns false; the caller's deferred rollback
 // undoes the delete.
-func (h *Handler) deleteWebAuthnTx(c *gin.Context, tx *sql.Tx, userID, credentialID string, es emailSmsState) bool {
+func (h *Handler) deleteWebAuthnTx(c *gin.Context, tx *sql.Tx, userID, credentialID string) bool {
 	ctx := c.Request.Context()
 
 	// An id that is not a UUID names no credential; without this the
@@ -2388,7 +2371,8 @@ func (h *Handler) deleteWebAuthnTx(c *gin.Context, tx *sql.Tx, userID, credentia
 		c.JSON(http.StatusNotFound, gin.H{"error": errMsgKeyNotFound})
 		return false
 	}
-	return !h.refuseLastInlineFactorTx(c, tx, userID, es, errMsgFailedDeleteCredential)
+	// Every stored key is an inline factor, so this account had one.
+	return !h.refuseLastInlineFactorTx(c, tx, userID, true, errMsgFailedDeleteCredential)
 }
 
 // ── Shared MFA Verify (Unauthenticated — uses challenge token) ──────────────
@@ -3144,7 +3128,7 @@ func normalizePrimaryAuthMethod(method securityevent.AuthMethod) (securityevent.
 	switch method {
 	case "", securityevent.AuthPassword:
 		return securityevent.AuthPassword, nil
-	case securityevent.AuthSSO, securityevent.AuthSession:
+	case securityevent.AuthSSO, securityevent.AuthSession, securityevent.AuthLegacyProof:
 		return method, nil
 	default:
 		return "", errors.New("invalid primary authentication method")
@@ -4248,7 +4232,7 @@ func (h *Handler) EmailSmsVerify(c *gin.Context) {
 //
 // It grants no enrollment upgrade: email and SMS only join an inline factor, so
 // this is never the account's first activation. That rule (D1), which
-// setup checked, is checked again under the users lock: the last inline factor can be removed while the code is pending.
+// setup checked, is checked again under the users lock as a backstop.
 func (h *Handler) activateEmailSmsMethods(ctx context.Context, userID, tokenEpoch string, codes map[string]string) error {
 	owner := uuid.NewString()
 	// One activation at a time. Two overlapping ones each read the other's value

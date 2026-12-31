@@ -90,6 +90,7 @@
         "test_only:*",
         "login_attempts:*",
         "login_lockout:*",
+        "login_nonce:*",
         "login_lockout_count:*",
         "recovery_code:*",
         "recovery_token_used:*",

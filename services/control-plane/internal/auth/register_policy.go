@@ -2,20 +2,21 @@ package auth
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
 	"errors"
 	"fmt"
 	"net/http"
-	"net/mail"
 	"strings"
 	"time"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/keystatus"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/loginfamily"
-	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/models"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/serviceinvites"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/splitcredential"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/config"
 	"github.com/gin-gonic/gin"
+	"github.com/gin-gonic/gin/binding"
 	"github.com/google/uuid"
 	"github.com/lib/pq"
 )
@@ -36,9 +37,10 @@ func (h *Handler) SetRegistrationPolicy(emailPolicy, agePolicy string) {
 }
 
 // dummyLoginPasswordHash is a precomputed valid Argon2id hash used to equalize
-// response timing when a login identifier does not match any account.
+// response timing when a login identifier does not match any account. Its
+// password is random, so no guess can match it.
 var dummyLoginPasswordHash = func() string {
-	h, err := HashPassword("concord-dummy-timing-equalization-only")
+	h, err := HashPassword(rand.Text())
 	if err != nil {
 		panic("auth: failed to compute dummy login password hash: " + err.Error())
 	}
@@ -85,29 +87,39 @@ func (h *Handler) validateRegistrationPolicy(req *RegisterRequest) (email, code 
 	if err := ValidateUsername(req.Username); err != nil {
 		return "", "invalid_username", err
 	}
-	if err := ValidatePasswordStrength(req.Password); err != nil {
+	if err := CheckNewPassword(req.CredentialDescriptor, req.Password); err != nil {
 		return "", "weak_password", err
 	}
 	return email, "", nil
 }
 
+// registrationEmail keeps the rule the request binding applied before the
+// address became optional: a routable domain, no address literal.
+type registrationEmail struct {
+	Addr string `binding:"required,email"`
+}
+
 func isValidRegistrationEmail(addr string) bool {
-	if addr == "" || len(addr) > 254 {
-		return false
-	}
-	parsed, err := mail.ParseAddress(addr)
-	return err == nil && strings.EqualFold(parsed.Address, addr) && strings.Contains(addr, "@")
+	return len(addr) <= 254 && binding.Validator.ValidateStruct(&registrationEmail{Addr: addr}) == nil
 }
 
 // unknownLoginLockoutKey hashes an unresolved login identifier so Redis keys
 // never store raw usernames or email addresses for unknown accounts.
 func unknownLoginLockoutKey(identifier string) string {
-	sum := sha256Hex(strings.ToLower(strings.TrimSpace(identifier)))
+	sum := sha256Hex(normalizeLoginName(identifier))
 	return "unknown:" + sum
 }
 
 func sha256Hex(s string) string {
 	return HashRefreshToken(s)
+}
+
+// typedLoginIdentifier is the submitted identifier in the spelling that was typed.
+func typedLoginIdentifier(req *LoginRequest) string {
+	if ident := strings.TrimSpace(req.Identifier); ident != "" {
+		return ident
+	}
+	return strings.TrimSpace(req.Email)
 }
 
 func (h *Handler) resolveLoginIdentifier(req *LoginRequest) (identifier string, isEmail bool, errCode string, err error) {
@@ -116,10 +128,7 @@ func (h *Handler) resolveLoginIdentifier(req *LoginRequest) (identifier string, 
 	if rawIdent != "" && rawEmail != "" && !strings.EqualFold(rawIdent, rawEmail) {
 		return "", false, "invalid_request", errors.New("identifier and email must match when both are provided")
 	}
-	chosen := rawIdent
-	if chosen == "" {
-		chosen = rawEmail
-	}
+	chosen := typedLoginIdentifier(req)
 	if chosen == "" {
 		return "", false, "invalid_request", errors.New("identifier or email is required")
 	}
@@ -136,31 +145,6 @@ func (h *Handler) resolveLoginIdentifier(req *LoginRequest) (identifier string, 
 		return "", false, "invalid_request", errors.New("valid email is required")
 	}
 	return lower, strings.Contains(lower, "@"), "", nil
-}
-
-func (h *Handler) lookupUserForLoginByIdentifier(identifier string, isEmail bool) (models.User, string, sql.NullTime, error) {
-	if isEmail {
-		return h.lookupUserForLogin(identifier)
-	}
-	var user models.User
-	var email sql.NullString
-	var credEpoch sql.NullString
-	var mfaEnabledAt sql.NullTime
-	err := h.db.QueryRow(
-		`SELECT id, email, username, password_hash, display_name, bio, avatar_url, COALESCE(links, '[]'::jsonb),
-		        email_verified, age_verified, created_at, updated_at, password_login_disabled, disabled, credential_epoch,
-		        mfa_enabled_at
-		 FROM users WHERE LOWER(username) = LOWER($1)`,
-		identifier,
-	).Scan(
-		&user.ID, &email, &user.Username, &user.PasswordHash,
-		&user.DisplayName, &user.Bio, &user.AvatarURL, &user.Links,
-		&user.EmailVerified, &user.AgeVerified,
-		&user.CreatedAt, &user.UpdatedAt, &user.PasswordLoginDisabled, &user.Disabled, &credEpoch,
-		&mfaEnabledAt,
-	)
-	user.Email = email.String
-	return user, credEpoch.String, mfaEnabledAt, err
 }
 
 type directAccountInsert struct {
@@ -191,10 +175,13 @@ func (h *Handler) insertDirectAccountTx(ctx context.Context, tx *sql.Tx, in dire
 		ageAckAt = in.now
 	}
 
+	credential := splitcredential.New(in.req.CredentialDescriptor)
 	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO users (id, email, username, password_hash, email_verified, age_verified, age_acknowledged_at, setup_completed_at, terms_accepted_at, privacy_accepted_at)
-		 VALUES ($1, NULL, $2, $3, FALSE, $4, $5, $6, $7, $8)`,
+		`INSERT INTO users (id, email, username, password_hash, email_verified, age_verified, age_acknowledged_at, setup_completed_at, terms_accepted_at, privacy_accepted_at,
+		                    credential_protocol, credential_descriptor, credential_generation)
+		 VALUES ($1, NULL, $2, $3, FALSE, $4, $5, $6, $7, $8, $9, NULLIF($10, ''), $11)`,
 		in.userID, in.username, in.passwordHash, ageVerified, ageAckAt, setupCompletedAt, termsAt, privacyAt,
+		credential.Protocol, in.req.CredentialDescriptor, credential.Generation,
 	); err != nil {
 		return err
 	}

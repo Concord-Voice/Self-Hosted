@@ -142,11 +142,13 @@ jobs:
               - 'docs/design/trusted-recovery-v2-vectors.json'
               - 'packages/protocol/src/renderer/stores/voice/audioQualityTiers.ts'
               - 'scripts/test-tools/nats-server.sh'
+              - 'infrastructure/docker/coturn/**'
               - 'infrastructure/docker/nats/**'
               - 'infrastructure/deploy/selfhost-nats-credentials.sh'
               - 'infrastructure/deploy/selfhost-nats-keys.py'
               - 'infrastructure/deploy/tests/test-selfhost-nats-credentials.sh'
               - 'docker-compose*.yml'
+              - 'infrastructure/deploy/selfhost-authority.sh'
             media-plane:
               - '.github/ci/docker-engine-packages.lock'
               - 'scripts/ci/install-docker-engine.sh'

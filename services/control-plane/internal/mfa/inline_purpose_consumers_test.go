@@ -219,6 +219,7 @@ func TestInlinePurpose_EveryOtherConsumerPurpose(t *testing.T) {
 	}{
 		{stepup.PurposePasswordChange, "VerifyCodeTx (users.ChangePassword via verifyStepUpWithLockedUser)", poolTx},
 		{stepup.PurposeE2EEKeyReset, "VerifyCodeTx (users.ReplaceMyKeys via verifyStepUpWithLockedUser)", poolTx},
+		{stepup.PurposeCredentialUpgrade, "VerifyCodeTx (users.CredentialUpgradeTicket via verifyMFAWithLockedUser)", poolTx},
 		{stepup.PurposePurgeFenceDisable, "stepup.VerifyMFAFactorTx (users.gatePurgeFenceDisable)", factorTx},
 		{stepup.PurposeSessionRevoke, "VerifyCode (sessions.authenticateForRevoke)", pool},
 		{stepup.PurposeSessionsRevokeAll, "VerifyCode (sessions.authenticateForRevoke)", pool},
@@ -286,7 +287,7 @@ func TestInlinePurpose_EveryOtherConsumerPurpose(t *testing.T) {
 // route passing another route's purpose: that is pinned at the handler, as in
 // internal/users/key_reset_inline_purpose_test.go.
 func TestInlinePurpose_TablesCoverTheClosedSet(t *testing.T) {
-	require.Len(t, stepup.Purposes(), 17+48)
+	require.Len(t, stepup.Purposes(), 17+49)
 }
 
 // TestInlinePurpose_ProductionVerifierCallerCensus makes a new verifier caller
@@ -325,9 +326,9 @@ func TestInlinePurpose_ProductionVerifierCallerCensus(t *testing.T) {
 		"invites/vanity.go:putVanityInviteTx:Require":                                 {owners: []string{"PutVanityInvite"}},
 		"invites/vanity.go:deleteVanityInviteTx:Require":                              {owners: []string{"DeleteVanityInvite"}},
 		"directory/manage.go:runManageGateTx:Require":                                 {owners: []string{"UpsertServerDirectory", "DeleteServerDirectory", "RotateDirectoryInvite"}},
-		"dm/expiration.go:verifyDMExpirationStepUpTx:VerifyOwnRuleTx":                    {owners: []string{"UpdateExpiration"}},
-		"dm/group_handlers.go:verifyDMGroupDeleteStepUpTx:VerifyOwnRuleTx":              {owners: []string{"DeleteGroup"}},
-		"dm/message_delete_softlock.go:confirmDMOwnRuleTx:VerifyOwnRuleTx":              {owners: []string{"confirmDMMessageDelete", "updateDMMessageUnderSoftLock"}},
+		"dm/expiration.go:verifyDMExpirationStepUpTx:VerifyOwnRuleTx":                 {owners: []string{"UpdateExpiration"}},
+		"dm/group_handlers.go:verifyDMGroupDeleteStepUpTx:VerifyOwnRuleTx":            {owners: []string{"DeleteGroup"}},
+		"dm/message_delete_softlock.go:confirmDMOwnRuleTx:VerifyOwnRuleTx":            {owners: []string{"confirmDMMessageDelete", "updateDMMessageUnderSoftLock"}},
 		"dm/purge.go:verifyPurgeStepUpWithMFA:VerifyMFAFactor":                        {owners: []string{"verifyPurgeStepUpWithMFA"}},
 		"dm/visibility.go:verifyClearStepUp:VerifyOwnRuleTx":                          {owners: []string{"ClearConversation"}},
 		"emojis/mutations.go:createEmojiTx:Require":                                   {owners: []string{"CreateEmoji"}},

@@ -18,6 +18,7 @@ import (
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/activepresence"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dm"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dmlimits"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/media"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/presence"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/presencehistory"
@@ -264,7 +265,7 @@ func TestDeleteAccountCandidateGrowthBeyondBoundFailsClosed(t *testing.T) {
 	db, cleanup := testdb.SetupTestDB(t)
 	t.Cleanup(cleanup)
 	creator := testdb.CreateUser(t, db)
-	for i := 0; i < 16; i++ {
+	for range maxErasurePrivateCallSubjects {
 		survivor := testdb.CreateUser(t, db)
 		seedCreatorConversation(t, db, creator, survivor, true)
 	}
@@ -285,7 +286,7 @@ func TestDeleteAccountCandidateGrowthBeyondBoundFailsClosed(t *testing.T) {
 	assert.Equal(t, 1, countUsers(t, db, creator), "overflow drift must not erase creator")
 	var conversationCount int
 	require.NoError(t, db.QueryRow(`SELECT count(*) FROM dm_conversations WHERE created_by = $1`, creator).Scan(&conversationCount))
-	assert.Equal(t, 16, conversationCount, "overflow drift must not cascade conversations")
+	assert.Equal(t, maxErasurePrivateCallSubjects, conversationCount, "overflow drift must not cascade conversations")
 }
 
 func TestDeleteAccountKeepsAudienceFenceOpenThroughPlanCompletion(t *testing.T) {
@@ -306,17 +307,41 @@ func TestDeleteAccountKeepsAudienceFenceOpenThroughPlanCompletion(t *testing.T) 
 	assert.Zero(t, hub.PresenceAuthzOpenForTest(), "audience revocation must close after erasure")
 }
 
-func TestDeleteAccountRejectsSeventeenSurvivorSubjects(t *testing.T) {
+// Erasing the creator of a full group whose other members are all in its call
+// names one subject per other member, and people in other calls add to them.
+func TestDeleteAccountErasesCreatorOfFullGroupCall(t *testing.T) {
 	db, cleanup := testdb.SetupTestDB(t)
 	t.Cleanup(cleanup)
 	creator := testdb.CreateUser(t, db)
-	for i := 0; i < 17; i++ {
+	conv := seedCreatorConversation(t, db, creator, testdb.CreateUser(t, db), true)
+	for range dmlimits.MaxGroupParticipants - 2 {
+		member := testdb.CreateUser(t, db)
+		_, err := db.Exec(`INSERT INTO dm_participants (conversation_id, user_id) VALUES ($1, $2)`, conv, member)
+		require.NoError(t, err)
+		_, err = db.Exec(`INSERT INTO dm_voice_participants (conversation_id, user_id) VALUES ($1, $2)`, conv, member)
+		require.NoError(t, err)
+	}
+	// More people in the creator's other calls, up to the bound.
+	for range maxErasurePrivateCallSubjects - (dmlimits.MaxGroupParticipants - 1) {
+		seedCreatorConversation(t, db, creator, testdb.CreateUser(t, db), true)
+	}
+	service, _ := newAccountServiceWithRail(t, db)
+	require.NoError(t, service.DeleteAccountForTest(testdb.ActorContext(context.Background(), t, db, creator.String()), creator.String()))
+	assert.Zero(t, countUsers(t, db, creator))
+	assert.Zero(t, countConversation(t, db, conv))
+}
+
+func TestDeleteAccountRejectsSurvivorSubjectsOverBound(t *testing.T) {
+	db, cleanup := testdb.SetupTestDB(t)
+	t.Cleanup(cleanup)
+	creator := testdb.CreateUser(t, db)
+	for range maxErasurePrivateCallSubjects + 1 {
 		survivor := testdb.CreateUser(t, db)
 		seedCreatorConversation(t, db, creator, survivor, true)
 	}
 	service, _ := newAccountServiceWithRail(t, db)
 	err := service.DeleteAccountForTest(testdb.ActorContext(context.Background(), t, db, creator.String()), creator.String())
-	assert.Error(t, err, "seventeen survivors must exceed the bounded fan-out")
+	assert.Error(t, err, "one survivor over the bound must be refused")
 	assert.Equal(t, 1, countUsers(t, db, creator), "bound rejection must not mutate creator")
 }
 
