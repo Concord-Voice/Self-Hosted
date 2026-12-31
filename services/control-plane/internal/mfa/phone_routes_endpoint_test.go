@@ -125,6 +125,8 @@ type recordingPhoneProvider struct {
 	starts []phoneverify.StartRequest
 	checks []phoneverify.CheckRequest
 	refuse *phoneverify.Rejection
+	// onCheck runs while the provider judges a code.
+	onCheck func()
 }
 
 func (p *recordingPhoneProvider) Start(_ context.Context, req phoneverify.StartRequest) (phoneverify.Verification, error) {
@@ -141,6 +143,9 @@ func (p *recordingPhoneProvider) Check(_ context.Context, req phoneverify.CheckR
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.checks = append(p.checks, req)
+	if p.onCheck != nil {
+		p.onCheck()
+	}
 	return phoneverify.CheckResult{Status: phoneverify.StatusApproved}, nil
 }
 

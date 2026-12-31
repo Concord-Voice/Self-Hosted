@@ -29,7 +29,6 @@ import (
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/age"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/credepoch"
-	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dmvisibility"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/entitlements"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/feedbackscreenshots"
 	invitecodes "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/invites"
@@ -114,8 +113,9 @@ const profileTier1SlotKeyQuery = `
 		WHERE storage_key = media_files.storage_key
 	  )`
 
-//nolint:gosec // G202: HiddenRangeFilterForViewerExpr has hardcoded alias and placeholder; values remain parameterized.
-var dmAttachmentDownloadAccessQuery = `
+// Keep this query literal. TestDMAttachmentAccessQueryMatchesHiddenRangeFilter
+// checks its hidden-range predicate against the shared dmvisibility fragment.
+const dmAttachmentDownloadAccessQuery = `
 	SELECT EXISTS (
 		SELECT 1
 		FROM dm_participants dp
@@ -127,7 +127,12 @@ var dmAttachmentDownloadAccessQuery = `
 				INNER JOIN dm_messages dm ON dm.id = dma.message_id
 				WHERE dma.file_id = $1 AND dm.conversation_id = $3
 				  AND erasure_history_can_read('dm', dm.id, $2)
-				` + dmvisibility.HiddenRangeFilterForViewerExpr("dm", "$2") + `
+				  AND NOT EXISTS (
+				    SELECT 1 FROM dm_message_hidden_ranges hr
+				    WHERE hr.user_id = $2 AND hr.conversation_id = dm.conversation_id
+				      AND dm.created_at >= hr.hidden_from AND dm.created_at < hr.hidden_to
+				      AND dm.pinned_at IS NULL
+				      AND (hr.includes_own OR dm.user_id IS DISTINCT FROM $2))
 			) OR (
 				$2 = $4
 				AND NOT EXISTS (SELECT 1 FROM dm_message_attachments WHERE file_id = $1)
@@ -523,21 +528,12 @@ func (h *Handler) UploadAttachment(c *gin.Context) {
 		channelID: channelID, conversationID: conversationID,
 		storageBackend: backendID,
 	}); err != nil {
-		// #2201 review: the metadata write can fail precisely BECAUSE the request
-		// context was canceled (client disconnect). Deleting the just-uploaded
-		// object with that same canceled context would also fail and strand an
-		// orphaned blob the reaper can't find (no media_files row). Detach the
-		// cleanup delete so it runs regardless.
-		cleanupCtx, cancelCleanup := context.WithTimeout(context.WithoutCancel(c.Request.Context()), 10*time.Second)
-		if delErr := store.DeleteObject(cleanupCtx, storageKey); delErr != nil {
-			h.log.Error("Failed to delete orphaned attachment object", "error", delErr, "storage_key", storageKey)
-		}
-		cancelCleanup()
+		h.deleteUnrecordedAttachment(c, store, storageKey, err)
 		if errors.Is(err, credepoch.ErrEpochMismatch) || errors.Is(err, credepoch.ErrBlocked) {
 			c.JSON(http.StatusUnauthorized, gin.H{"error": "Authentication required"})
 			return
 		}
-		h.log.Error("Failed to record attachment metadata", "error", err, "user_id", userID)
+		h.log.Error("Failed to record attachment metadata", "error", err, "user_id", userID, "file_id", fileID)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to record file metadata"})
 		return
 	}
@@ -551,6 +547,21 @@ func (h *Handler) UploadAttachment(c *gin.Context) {
 		"file_type":   fileType,
 		"file_size":   header.Size,
 	})
+}
+
+// deleteUnrecordedAttachment deletes a just-uploaded object after its metadata
+// write failed. The delete is detached because that write can fail precisely
+// BECAUSE the request context was canceled (#2201). An object whose row
+// may be live stays; OrphanReaper reclaims it after 24 hours if there is none.
+func (h *Handler) deleteUnrecordedAttachment(c *gin.Context, store ObjectStore, storageKey string, cause error) {
+	if errors.Is(cause, errAttachmentCommit) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(c.Request.Context()), 10*time.Second)
+	defer cancel()
+	if err := store.DeleteObject(ctx, storageKey); err != nil {
+		h.log.Error("Failed to delete orphaned attachment object", "error", err, "storage_key", storageKey)
+	}
 }
 
 const (
@@ -580,7 +591,11 @@ func (h *Handler) DownloadAttachment(c *gin.Context) {
 	}
 
 	// Fetch file metadata and verify access
-	var storageKey, mimeType, uploaderID string
+	var storageKey, mimeType string
+	// A detached survivor has no uploader identity. Keep the NULL through the
+	// authorization read: coercing it to an empty string would make it too easy
+	// for a later caller to mistake absent attribution for an owned file.
+	var uploaderID sql.NullString
 	var uploaderDeparted bool
 	var e2eeFormat *string
 	var fileSize int64
@@ -593,7 +608,7 @@ func (h *Handler) DownloadAttachment(c *gin.Context) {
 	// closed — it is the value every pre-cutover object carries forever.
 	var storageBackend *string
 
-	query := `SELECT storage_key, mime_type, file_size, channel_id, conversation_id, key_version, storage_backend, COALESCE(uploader_id::text,''), e2ee_format,
+	query := `SELECT storage_key, mime_type, file_size, channel_id, conversation_id, key_version, storage_backend, uploader_id::text, e2ee_format,
 	                 erasure_history_departed('file', media_files.id)
 	          FROM media_files
 	          WHERE id = $1 AND deleted_at IS NULL AND media_tier = 2
@@ -615,7 +630,15 @@ func (h *Handler) DownloadAttachment(c *gin.Context) {
 		return
 	}
 
-	if !h.userCanDownloadAttachment(c, userID, uploaderID, fileID, channelID, conversationID) {
+	// An identity-bound attachment cannot be authenticated after its uploader
+	// has been detached. The supported detached form is legacy ciphertext with
+	// a visible, authorized enclosing link; fail closed for every other shape.
+	if !uploaderID.Valid && e2eeFormat != nil {
+		writeAttachmentNotFound(c)
+		return
+	}
+
+	if !h.userCanDownloadAttachment(c, userID, uploaderID.String, fileID, channelID, conversationID) {
 		return
 	}
 
@@ -665,13 +688,7 @@ func (h *Handler) DownloadAttachment(c *gin.Context) {
 	// check. The DB's tier-2 XOR constraint supplies exactly one scope, but the
 	// reader must authenticate agreement with its enclosing message before using
 	// any of these values as AAD.
-	if !uploaderDeparted || e2eeFormat != nil {
-		c.Header(middleware.FileUploaderIDHeader, uploaderID)
-	}
-	if uploaderDeparted {
-		// Legacy rows require no verification identity after departure.
-		c.Header(middleware.FileUploaderDisplayHeader, "Deleted account")
-	}
+	writeUploaderHeaders(c, uploaderID, uploaderDeparted, e2eeFormat != nil)
 	if channelID != nil {
 		c.Header(middleware.FileScopeHeader, "channel")
 		c.Header(middleware.FileScopeIDHeader, *channelID)
@@ -692,6 +709,18 @@ func (h *Handler) DownloadAttachment(c *gin.Context) {
 
 	if _, err := io.Copy(c.Writer, obj); err != nil {
 		h.log.Warn("Failed to stream attachment to client", "error", err)
+	}
+}
+
+// writeUploaderHeaders names the uploader only when the file still has one and
+// the client may need the identity. A departed uploader gets a fixed label.
+func writeUploaderHeaders(c *gin.Context, uploaderID sql.NullString, uploaderDeparted, identityBound bool) {
+	if uploaderID.Valid && (!uploaderDeparted || identityBound) {
+		c.Header(middleware.FileUploaderIDHeader, uploaderID.String)
+	}
+	if uploaderDeparted {
+		// Legacy rows require no verification identity after departure.
+		c.Header(middleware.FileUploaderDisplayHeader, "Deleted account")
 	}
 }
 
@@ -728,7 +757,9 @@ func (h *Handler) userCanDownloadAttachment(c *gin.Context, userID, uploaderID, 
 		return true
 	case conversationID != nil:
 		var hasAccess bool
-		if err := h.db.QueryRow(dmAttachmentDownloadAccessQuery, fileID, userID, *conversationID, uploaderID).Scan(&hasAccess); err != nil {
+		// SQL NULL disables the orphan-upload exception for detached files.
+		uploader := sql.NullString{String: uploaderID, Valid: uploaderID != ""}
+		if err := h.db.QueryRowContext(c.Request.Context(), dmAttachmentDownloadAccessQuery, fileID, userID, *conversationID, uploader).Scan(&hasAccess); err != nil {
 			h.log.Error("Failed to verify DM attachment access", "error", err)
 			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedVerifyAccess})
 			return false
@@ -1207,7 +1238,8 @@ func (h *Handler) feedbackScreenshotBackend(c *gin.Context, storageKey string) (
 // without an Authorization header. Do NOT add JWT/membership assumptions here — see
 // router.go for the registration. A live media row admits staged bytes or
 // selects the remote backend after offload. Erasure or an unavailable backend
-// must not expose bytes. Abandoned pending uploads expire after 72 hours.
+// must not expose bytes. Abandoned pending uploads expire after 72 hours, and a
+// self-hosted instance ends access to a submitted image after 45 days.
 func (h *Handler) ProxyFeedbackScreenshot(c *gin.Context) {
 	c.Header(headerCacheControl, cacheControlNoStore)
 	id := c.Param("id")
@@ -1228,7 +1260,11 @@ func (h *Handler) ProxyFeedbackScreenshot(c *gin.Context) {
 	if !ok {
 		return
 	}
-	data, contentType, remote, allowed, err := feedbackscreenshots.New(h.db).Read(c.Request.Context(), storageKey)
+	screenshots := feedbackscreenshots.New(h.db)
+	if config.IsSelfHostedInstance(h.cfg.InstanceType) {
+		screenshots.SubmittedLimit = feedbackscreenshots.SelfHostedLimit
+	}
+	data, contentType, remote, allowed, err := screenshots.Read(c.Request.Context(), storageKey)
 	if err != nil {
 		h.log.Error("Failed to check screenshot lifecycle", "error", err)
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": errMsgStorageUnavailable})
@@ -1268,15 +1304,19 @@ func (h *Handler) ProxyFeedbackScreenshot(c *gin.Context) {
 	}
 }
 
-// lockMediaConversation takes a key-share lock on the DM conversation a file
-// belongs to, in the order DM retirement uses. A channel file has none to lock.
-// sql.ErrNoRows means the conversation is gone.
-func lockMediaConversation(ctx context.Context, tx *sql.Tx, conversationID sql.NullString) error {
-	if !conversationID.Valid {
-		return nil
-	}
+// lockMediaParent takes a key-share lock on the DM conversation or channel a
+// file belongs to, before its media row. DM retirement, channel deletion and
+// server deletion lock the parent first and reach the media rows later.
+// sql.ErrNoRows means the parent is gone.
+func lockMediaParent(ctx context.Context, tx *sql.Tx, channelID, conversationID sql.NullString) error {
 	var locked int
-	return tx.QueryRowContext(ctx, `SELECT 1 FROM dm_conversations WHERE id = $1 FOR KEY SHARE`, conversationID.String).Scan(&locked)
+	if conversationID.Valid {
+		return tx.QueryRowContext(ctx, `SELECT 1 FROM dm_conversations WHERE id = $1 FOR KEY SHARE`, conversationID.String).Scan(&locked)
+	}
+	if channelID.Valid {
+		return tx.QueryRowContext(ctx, `SELECT 1 FROM channels WHERE id = $1 FOR KEY SHARE`, channelID.String).Scan(&locked)
+	}
+	return nil
 }
 
 // lockMediaMembership key-share locks the uploader's membership of the file's
@@ -1312,20 +1352,19 @@ func (h *Handler) lockMediaDeletionUploader(c *gin.Context, tx *sql.Tx, userID s
 	return true
 }
 
-func (h *Handler) locateMediaForDeletion(c *gin.Context, tx *sql.Tx, fileID, userID string) (sql.NullString, bool) {
-	var conversationID sql.NullString
-	err := tx.QueryRowContext(c.Request.Context(), `SELECT conversation_id FROM media_files
-		WHERE id = $1 AND uploader_id = $2 AND media_tier = 2 AND deleted_at IS NULL`, fileID, userID).Scan(&conversationID)
+func (h *Handler) locateMediaForDeletion(c *gin.Context, tx *sql.Tx, fileID, userID string) (channelID, conversationID sql.NullString, ok bool) {
+	err := tx.QueryRowContext(c.Request.Context(), `SELECT channel_id, conversation_id FROM media_files
+		WHERE id = $1 AND uploader_id = $2 AND media_tier = 2 AND deleted_at IS NULL`, fileID, userID).Scan(&channelID, &conversationID)
 	if errors.Is(err, sql.ErrNoRows) {
 		c.JSON(http.StatusNotFound, gin.H{"error": errMsgFileNotFound})
-		return sql.NullString{}, false
+		return sql.NullString{}, sql.NullString{}, false
 	}
 	if err != nil {
 		h.log.Error("Failed to locate file for deletion", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedDeleteFile})
-		return sql.NullString{}, false
+		return sql.NullString{}, sql.NullString{}, false
 	}
-	return conversationID, true
+	return channelID, conversationID, true
 }
 
 type mediaDeletionTarget struct {
@@ -1397,19 +1436,20 @@ func (h *Handler) DeleteMedia(c *gin.Context) {
 	if !h.lockMediaDeletionUploader(c, tx, userID) {
 		return
 	}
-	// DM retirement locks the conversation before cascading to participants and
-	// media. Read its ID without taking the media row lock, then share that order.
-	expectedConversationID, ok := h.locateMediaForDeletion(c, tx, fileID, userID)
+	// DM retirement and channel deletion lock the parent before cascading to
+	// members and media. Read its ID without taking the media row lock, then
+	// share that order.
+	channelID, expectedConversationID, ok := h.locateMediaForDeletion(c, tx, fileID, userID)
 	if !ok {
 		return
 	}
-	err = lockMediaConversation(c.Request.Context(), tx, expectedConversationID)
+	err = lockMediaParent(c.Request.Context(), tx, channelID, expectedConversationID)
 	if errors.Is(err, sql.ErrNoRows) {
 		c.JSON(http.StatusNotFound, gin.H{"error": errMsgFileNotFound})
 		return
 	}
 	if err != nil {
-		h.log.Error("Failed to lock media conversation", "error", err)
+		h.log.Error("Failed to lock media parent", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedDeleteFile})
 		return
 	}
@@ -2449,6 +2489,10 @@ type attachmentParams struct {
 	storageBackend string
 }
 
+// errAttachmentCommit marks a metadata commit that returned an error. The
+// database may still have committed the row, so its object must not be deleted.
+var errAttachmentCommit = errors.New("attachment commit outcome unknown")
+
 func createAttachmentRecord(h *Handler, c *gin.Context, p attachmentParams) error {
 	var chID, convID interface{}
 	if p.channelID != "" {
@@ -2488,7 +2532,10 @@ func createAttachmentRecord(h *Handler, c *gin.Context, p attachmentParams) erro
 		p.mimeType, p.fileSize, p.storageKey, p.keyVersion, chID, convID, backend); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("%w: %w", errAttachmentCommit, err)
+	}
+	return nil
 }
 
 // proxyTier1Media fetches a Tier 1 media object from MinIO and streams it to

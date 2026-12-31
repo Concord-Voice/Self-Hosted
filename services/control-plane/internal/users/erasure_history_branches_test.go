@@ -88,7 +88,7 @@ func TestHistoryAdvanceHistoryRetiresPersonalContextBeforeContentHandoff(t *test
 	require.NoError(t, err)
 	_, err = db.Exec(`INSERT INTO dm_channel_keys(conversation_id,user_id,wrapped_key,key_version) VALUES($1,$2,'private-key',1)`, conversationID, subject)
 	require.NoError(t, err)
-	service := workerAdapterService(db)
+	service := workerAdapterService(t, db)
 	ctx, review, lease := reviewedWorkerAdapterOperation(t, db, subject, service)
 	account, resolver := workerAdapterAccount(t, db)
 

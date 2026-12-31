@@ -17,10 +17,13 @@ fail() { echo "FAIL: $1"; fails=$((fails + 1)); }
 fixture() {
   ROOT="$WORK/root-$RANDOM$RANDOM"
   mkdir -p "$ROOT/infrastructure/deploy"
-  printf 'POSTGRES_PASSWORD=x\nJWT_SECRET=archive-jwt-secret\n' >"$ROOT/.env"
+  printf 'POSTGRES_PASSWORD=x\nJWT_SECRET=archive-jwt-secret\n' >"$ROOT/.env" # pragma: allowlist secret
   printf 'v9.9.9\n' >"$ROOT/VERSION"
   : >"$WORK/calls"
   STUB_MODE="$1"
+  # The wrapper consults the directory owner. Test the ordinary checkout
+  # contract even when this suite happens to run as root in a Linux container.
+  STUB_OWNER_UID="$(getent passwd | awk -F: '$3 != 0 { print $3; exit }')"
 }
 
 # run_fn FUNC ARGS... — run in a subshell with stubs, return its rc.
@@ -32,6 +35,7 @@ run_fn() {
     if [[ "${RUN_ERREXIT:-0}" == 1 ]]; then set -euo pipefail; fi
     PROJECT_ROOT="$ROOT"
     dependency_containers=0
+    erasure_scope="${STUB_ERASURE_SCOPE_BEFORE:-${STUB_ERASURE_SCOPE:-legacy}}"
     # shellcheck source=../selfhost-backup.sh
     source "$DEPLOY/selfhost-backup.sh"
     # The suite runs unprivileged; STUB_ROOT=0 exercises the non-root refusal.
@@ -40,6 +44,16 @@ run_fn() {
     if [[ -n "${STUB_OWNER_UID+x}" ]]; then
       _backup_owner_uid() { [[ "$STUB_OWNER_UID" != fail ]] && printf '%s\n' "$STUB_OWNER_UID"; }
     fi
+    # Package installs obtain their startup identity from the root-owned helper.
+    # Keep that helper's filesystem contract outside this ordinary unit suite.
+    python3() {
+      if [[ "${1:-}" == -I && "${3:-}" == *selfhost-restore-user.py ]]; then
+        [[ -n "${STUB_CONFIGURED_OWNER:-}" ]] || return 1
+        printf '%s\n' "$STUB_CONFIGURED_OWNER"
+        return 0
+      fi
+      command python3 "$@"
+    }
     # Record the user switch, then run the verb in-process like main.
     # A git call runs git itself (as the suite's user); a verb runs main.
     runuser() {
@@ -58,8 +72,18 @@ run_fn() {
       printf 'compose %s\n' "$*" >>"$WORK/calls"
       case "$*" in
         'exec -T postgres pg_dump '*) printf 'PGDUMP-DATA' ;;
+        *'to_regclass('*erasure_media_reclaim_states*) printf '%s\n' "${STUB_ERASURE_RELATION-1111}" ;;
+        *'FROM public.erasure_history_operations'*)
+          if [[ "$erasure_scope" == reclaim ]]; then
+            if [[ "$*" == *'FROM public.erasure_media_reclaim_states'* ]]; then echo scoped; else echo legacy; fi
+          else
+            printf '%s\n' "$erasure_scope"
+          fi ;;
         *' psql '*pg_database_size*) printf '%s\n' "${STUB_PG_BYTES:-1}" ;;
-        'exec -T postgres pg_restore '*) cat >"$WORK/restored.dump" ;;
+        'exec -T postgres pg_restore '*)
+          erasure_scope="${STUB_ERASURE_SCOPE_AFTER:-$erasure_scope}"
+          cat >"$WORK/restored.dump"
+          ;;
         'exec -T postgres psql '*) return "${STUB_REFRESH_REVOKE_RC:-0}" ;;
         'up -d redis') dependency_containers=1; return "${STUB_REDIS_START_RC:-0}" ;;
         'down')
@@ -139,14 +163,14 @@ else
 fi
 
 # The final up and health run as the deploy directory's owner, never as root.
-# A root-owned, unreadable or nameless owner is refused before any call.
+# A root-owned directory must name its deployment user through the root-only
+# provisioning helper. Invalid owner metadata is refused before any call.
 owner_refusal_case() { # LABEL STUB_OWNER_UID
   : >"$WORK/calls"
   STUB_OWNER_UID="$2" run_fn verb_restore "$WORK/x.tar.gz" --confirm >/dev/null 2>"$WORK/err"; rc=$?
   if [[ $rc -eq 1 && ! -s "$WORK/calls" ]] \
-    && grep -Fxq "selfhost-backup: restore starts the stack as the owner of $ROOT/infrastructure/deploy, and that owner is root or unknown" "$WORK/err" \
-    && grep -Fq 'owned by the user who runs concord-selfhost up' "$WORK/err"; then
-    pass "restore refuses $1 before any call and says how to fix it"
+    && grep -Fxq 'selfhost-backup: restore needs a named deployment user. Run concord-selfhost configure-restore-user USER for a root-owned installation' "$WORK/err"; then
+    pass "restore refuses $1 before any call and gives the root-owned installation remedy"
   else
     fail "restore with $1 rc=$rc err=$(cat "$WORK/err") calls=$(cat "$WORK/calls")"
   fi
@@ -154,6 +178,130 @@ owner_refusal_case() { # LABEL STUB_OWNER_UID
 owner_refusal_case 'a root-owned deploy directory' 0
 owner_refusal_case 'an unreadable deploy directory owner' fail
 owner_refusal_case 'a deploy directory owner without a passwd entry' 4242424
+
+# ── erasure recovery gate ------------------------------------------------
+# The permanent quarantine is one-way. A database with scoped mutations
+# must fail capture and leave it behind; no local receipt can make that state
+# safe to reopen.
+fixture bundled
+: >"$WORK/calls"
+err="$(STUB_ERASURE_SCOPE=reclaim run_fn verb_backup --out "$WORK/scoped-backup" 2>&1 >/dev/null)"; rc=$?
+if [[ $rc -ne 0 && -f "$ROOT/.concord-erasure-recovery-quarantine" ]] \
+  && ! grep -q 'pg_dump' "$WORK/calls" \
+  && [[ "$err" == *'scoped erasure history is unsupported'* ]]; then
+  pass "reclaim-only history blocks capture before the database dump and persists quarantine"
+else
+  fail "scoped capture gate rc=$rc err=$err calls=$(cat "$WORK/calls")"
+fi
+
+fixture bundled
+: >"$ROOT/.concord-erasure-recovery-quarantine"
+: >"$WORK/calls"
+err="$(run_fn verb_backup --out "$WORK/quarantined-backup" 2>&1 >/dev/null)"; rc=$?
+if [[ $rc -ne 0 && "$err" == *'quarantine is present'* ]] \
+  && ! grep -q 'pg_dump' "$WORK/calls"; then
+  pass "a retained recovery quarantine blocks capture before staging without treating absence as proof"
+else
+  fail "quarantined capture rc=$rc err=$err calls=$(cat "$WORK/calls")"
+fi
+
+fixture bundled
+: >"$WORK/calls"
+err="$(STUB_ERASURE_SCOPE=reclaim run_fn _erasure_recovery_require_legacy 2>&1 >/dev/null)"; rc=$?
+if [[ $rc -ne 0 && -f "$ROOT/.concord-erasure-recovery-quarantine" ]] \
+  && ! grep -q '^compose up ' "$WORK/calls" \
+  && [[ "$err" == *'deployment remains closed'* ]]; then
+  pass "reclaim-only state blocks opening without starting new containers"
+else
+  fail "startup recovery gate rc=$rc err=$err calls=$(cat "$WORK/calls")"
+fi
+
+for prefix in 1000 1100 1110 1111; do
+  fixture bundled
+  STUB_ERASURE_RELATION="$prefix" STUB_ERASURE_SCOPE=scoped run_fn _erasure_recovery_require_legacy >/dev/null 2>&1; rc=$?
+  if [[ $rc -ne 0 && -f "$ROOT/.concord-erasure-recovery-quarantine" ]] &&
+      grep -q 'admitted_at IS NOT NULL' "$WORK/calls"; then
+    pass "schema prefix $prefix checks admission even before journal support"
+  else
+    fail "admission skipped for schema prefix $prefix"
+  fi
+done
+fixture bundled
+for prefix in '' 0010 1101; do
+  STUB_ERASURE_RELATION="$prefix" run_fn _erasure_recovery_require_legacy >/dev/null 2>&1; rc=$?
+  if [[ $rc -ne 0 ]]; then pass "unknown schema [$prefix] fails closed"; else fail "accepted [$prefix]"; fi
+done
+STUB_ERASURE_RELATION=0000 run_fn _erasure_recovery_require_legacy >/dev/null 2>&1; rc=$?
+if [[ $rc -eq 0 ]]; then pass "pre-273 has no scoped tables"; else fail "pre-273 refused"; fi
+
+# Exercise the public `up` consumer as well as the helper: a closed gate must
+# run after existing prerequisites and before guarded_ctl can start services.
+: >"$WORK/calls"
+(
+  source "$DEPLOY/concord-selfhost"
+  require_security_log_boundary() { printf 'security\n' >>"$WORK/calls"; }
+  require_db_roles_secrets() { printf 'roles\n' >>"$WORK/calls"; }
+  require_erasure_recovery_gate() { printf 'erasure\n' >>"$WORK/calls"; return 1; }
+  guarded_ctl() { printf 'guarded %s\n' "$*" >>"$WORK/calls"; }
+  main up
+) >/dev/null 2>&1; rc=$?
+if [[ $rc -ne 0 && "$(cat "$WORK/calls")" == $'security\nroles\nerasure' ]]; then
+  pass "up consumes the recovery gate after existing prerequisites and before service startup"
+else
+  fail "up recovery gate ordering rc=$rc calls=$(cat "$WORK/calls")"
+fi
+
+# Without /etc/concord-voice the helper names the missing setup, not an errno.
+unset_out="$(python3 -I -B - "$DEPLOY/selfhost-restore-user.py" "$WORK/no-such-dir/restore-user" 2>&1 <<'PY'
+import importlib.util, pathlib, sys
+spec = importlib.util.spec_from_file_location("restore_user", sys.argv[1])
+helper = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(helper)
+helper.CONFIG = pathlib.Path(sys.argv[2])
+helper.os.geteuid = lambda: 0
+helper.check_tree = lambda root: root
+try:
+    helper.main(pathlib.Path("/unused"))
+except (OSError, ValueError) as exc:
+    print(exc)
+PY
+)"
+if [[ "$unset_out" == 'configure the restore user before restoring' ]]; then
+  pass "an unset restore user is reported without a raw missing-folder error"
+else
+  fail "unset restore user printed: $unset_out"
+fi
+
+# A root-owned package install takes its account only from the provisioned helper.
+# The helper's own fixed-path and ownership checks have a separate root-container proof.
+fixture bundled
+configured_owner="$(getent passwd | awk -F: '$3 != 0 {print $1 ":" $6; exit}')"
+configured_out="$(STUB_OWNER_UID=0 STUB_CONFIGURED_OWNER="$configured_owner" run_fn _restore_owner 2>"$WORK/configured.err")"; rc=$?
+if [[ $rc -eq 0 && -z "$configured_out" && ! -s "$WORK/configured.err" ]]; then
+  pass "a root-owned installation accepts the provisioned deployment user"
+else
+  fail "configured root owner rc=$rc out=$configured_out err=$(cat "$WORK/configured.err")"
+fi
+
+# `up` refuses to start without each of these, so restore checks them while the
+# stack still runs.
+for missing in security_log_boundary db_roles_secrets nats_credentials; do
+  if (
+    PROJECT_ROOT="$ROOT" SCRIPT_DIR="$DEPLOY"
+    require_security_log_boundary() { :; }
+    require_db_roles_secrets() { :; }
+    require_nats_credentials() { :; }
+    # shellcheck source=../selfhost-backup.sh
+    source "$DEPLOY/selfhost-backup.sh"
+    _restore_preflight || exit 1
+    eval "require_$missing() { return 1; }"
+    ! _restore_preflight
+  ) >/dev/null 2>&1; then
+    pass "root-owned restore preflight requires $missing"
+  else
+    fail "root-owned restore preflight ignored $missing"
+  fi
+done
 
 # ── backup admission refuses before staging or copies ─────────────────
 fixture bundled
@@ -249,7 +397,7 @@ if [[ $rc -eq 0 && "$order_ok" == true ]]; then
 else
   fail "restore rc=$rc calls=$(cat "$WORK/calls")"
 fi
-IFS=: read -r owner_name _ _ _ _ owner_home _ < <(getent passwd "$(id -u)")
+IFS=: read -r owner_name _ _ _ _ owner_home _ < <(getent passwd "$STUB_OWNER_UID")
 owner_cmd="-u $owner_name -- env HOME=$owner_home $ROOT/infrastructure/deploy/concord-selfhost"
 if [[ $rc -eq 0 && "$(grep -c '^runuser ' "$WORK/calls")" == 2 ]] \
   && [[ "$(grep -A1 -xF "runuser $owner_cmd up" "$WORK/calls" | tail -1)" == 'main up' ]] \
@@ -287,6 +435,37 @@ else
   fail "teardown failure rc=$rc out=$cleanup_output err=$(cat "$WORK/down-failure.err") calls=$(cat "$WORK/calls")"
 fi
 
+# A pending marker blocks ordinary startup, but another verified archive can
+# take over, so one bad archive never locks the server.
+marker="$ROOT/.concord-erasure-recovery-quarantine"
+err="$(run_fn _erasure_recovery_refuse_quarantine 2>&1)"; rc=$?
+if [[ $rc -ne 0 && "$err" == *'interrupted restore is pending'* ]]; then
+  pass "interrupted legacy restore blocks normal startup"
+else
+  fail "interrupted legacy restore allowed startup rc=$rc err=$err"
+fi
+printf 'pending-restore %064d\n' 0 >"$marker"
+: >"$WORK/calls"
+run_fn verb_restore "$archive" --confirm >/dev/null 2>&1; rc=$?
+if [[ $rc -eq 0 && ! -e "$marker" ]] && grep -qx 'main up' "$WORK/calls"; then
+  pass "another verified archive takes over an interrupted restore"
+else
+  fail "another archive could not take over rc=$rc calls=$(cat "$WORK/calls")"
+fi
+for bad in 'pending-restore 00' "pending-restore $(printf '%064d' 0) extra" 'Erasure recovery requires independently sealed verification before startup.'; do
+  printf '%s\n' "$bad" >"$marker"
+  if run_fn _erasure_recovery_quarantine "$(printf '%064d' 1)" >/dev/null 2>&1 \
+      || [[ "$(cat "$marker")" != "$bad" ]]; then
+    fail "an archive replaced a marker that is not a pending restore: $bad"
+  else
+    pass "an archive cannot replace a marker that is not a pending restore"
+  fi
+done
+rm -f -- "$marker"
+# The same archive also retries its own interrupted restore.
+STUB_DOWN_RC=1 run_fn verb_restore "$archive" --confirm >/dev/null 2>&1 || true
+restored_jwt="$(awk -F= '$1 == "JWT_SECRET" { print $2 }' "$ROOT/.env")"
+
 : >"$WORK/calls"
 retry_output="$(run_fn verb_restore "$archive" --confirm 2>&1)"; rc=$?
 retry_jwt="$(awk -F= '$1 == "JWT_SECRET" { print $2 }' "$ROOT/.env")"
@@ -297,13 +476,52 @@ else
   fail "restore retry did not rotate JWT_SECRET safely rc=$rc"
 fi
 
+# A scoped current database is refused before pg_restore can replace it. The
+# quarantine intentionally survives; this test-only removal isolates following
+# legacy cases and is not a recovery release mechanism.
+: >"$WORK/calls"
+err="$(STUB_ERASURE_SCOPE_BEFORE=scoped run_fn verb_restore "$archive" --confirm 2>&1 >/dev/null)"; rc=$?
+if [[ $rc -ne 0 && -f "$ROOT/.concord-erasure-recovery-quarantine" ]] \
+  && ! grep -q '^compose exec -T postgres pg_restore ' "$WORK/calls" \
+  && ! grep -q '^main up$' "$WORK/calls" \
+  && [[ "$err" == *'deployment remains closed'* ]]; then
+  pass "current scoped history blocks restore before replacing the database"
+else
+  fail "current scoped restore gate rc=$rc err=$err calls=$(cat "$WORK/calls")"
+fi
+
+: >"$WORK/calls"
+if run_fn verb_restore "$archive" --confirm >/dev/null 2>&1 || grep -q '^compose stop$' "$WORK/calls"; then
+  fail "a matching archive bypassed scoped quarantine"
+else
+  pass "even a matching retry cannot clear scoped quarantine"
+fi
+rm -f -- "$ROOT/.concord-erasure-recovery-quarantine"
+
+# The restore creates quarantine before stopping the old state, verifies both
+# sides of the swap, and never reaches owner startup when the incoming dump has
+# scoped history. Remove the test fixture's quarantine afterwards; production
+# requires independently sealed recovery evidence, which this wrapper cannot
+# supply.
+: >"$WORK/calls"
+err="$(STUB_ERASURE_SCOPE_AFTER=scoped run_fn verb_restore "$archive" --confirm 2>&1 >/dev/null)"; rc=$?
+if [[ $rc -ne 0 && -f "$ROOT/.concord-erasure-recovery-quarantine" ]] \
+  && grep -q '^compose exec -T postgres pg_restore ' "$WORK/calls" \
+  && ! grep -q '^main up$' "$WORK/calls" \
+  && [[ "$err" == *'deployment remains closed'* ]]; then
+  pass "incoming scoped history leaves restore quarantined before guarded startup"
+else
+  fail "scoped restore gate rc=$rc err=$err calls=$(cat "$WORK/calls")"
+fi
+rm -f -- "$ROOT/.concord-erasure-recovery-quarantine"
+
 # A database restore can resurrect a refresh token that was revoked after the
 # backup. Revoke every restored active token before either application plane
 # restarts, and keep the stack stopped if that write fails.
 : >"$WORK/calls"
 run_fn verb_restore "$archive" --confirm >/dev/null 2>&1; rc=$?
 restore_line="$(grep -n '^compose exec -T postgres pg_restore ' "$WORK/calls" | cut -d: -f1)"
-revoke_line="$(grep -n '^compose exec -T postgres psql ' "$WORK/calls" | cut -d: -f1)"
+revoke_line="$(grep -n -F "UPDATE refresh_tokens SET revoked_at = now() - interval '1 hour' WHERE revoked_at IS NULL" "$WORK/calls" | cut -d: -f1)"
 start_line="$(grep -n '^main up$' "$WORK/calls" | cut -d: -f1)"
 if [[ $rc -eq 0 && -n "$revoke_line" && "$restore_line" -lt "$revoke_line" && "$revoke_line" -lt "$start_line" ]] \
   && grep -Fq "UPDATE refresh_tokens SET revoked_at = now() - interval '1 hour' WHERE revoked_at IS NULL" "$WORK/calls"; then
@@ -320,9 +538,10 @@ else
   fail "refresh-token revocation failure rc=$rc err=$err calls=$(cat "$WORK/calls")"
 fi
 
+
 : >"$WORK/calls"
 run_fn verb_restore "$archive" --confirm >/dev/null 2>&1; rc=$?
-revoke_calls="$(grep -c '^compose exec -T postgres psql ' "$WORK/calls")"
+revoke_calls="$(grep -c -F "UPDATE refresh_tokens SET revoked_at = now() - interval '1 hour' WHERE revoked_at IS NULL" "$WORK/calls")"
 start_calls="$(grep -c '^main up$' "$WORK/calls")"
 if [[ $rc -eq 0 && "$revoke_calls" -eq 1 && "$start_calls" -eq 1 ]]; then
   pass "restore retry revokes refresh tokens and starts the stack"
@@ -340,7 +559,7 @@ redis_prefixes=(
 )
 : >"$WORK/calls"
 run_fn verb_restore "$archive" --confirm >/dev/null 2>&1; rc=$?
-postgres_revoke_line="$(grep -n '^compose exec -T postgres psql ' "$WORK/calls" | cut -d: -f1)"
+postgres_revoke_line="$(grep -n -F "UPDATE refresh_tokens SET revoked_at = now() - interval '1 hour' WHERE revoked_at IS NULL" "$WORK/calls" | cut -d: -f1)"
 redis_start_line="$(grep -n '^compose up -d redis$' "$WORK/calls" | cut -d: -f1)"
 redis_ping_line="$(grep -Ein 'redis-cli.* ping' "$WORK/calls" | head -1 | cut -d: -f1)"
 redis_eval_lines="$(grep -Ein 'redis-cli.* eval' "$WORK/calls" | cut -d: -f1)"
@@ -400,6 +619,26 @@ else
   fail "stop failure rc=$rc err=$err calls=$(cat "$WORK/calls")"
 fi
 
+if [[ ! -e "$marker" ]] && run_fn _erasure_recovery_refuse_quarantine >/dev/null 2>&1; then
+  pass "a stop failure clears the marker it created, so the old data can start"
+else
+  fail "a stop failure left the server locked"
+fi
+printf 'pending-restore %064d\n' 0 >"$marker"
+err="$(STUB_COMPOSE_RC=1 run_fn verb_restore "$archive" --confirm 2>&1 >/dev/null)"; rc=$?
+if [[ $rc -ne 0 && "$err" == *'still pending'* ]] && ! run_fn _erasure_recovery_refuse_quarantine >/dev/null 2>&1; then
+  pass "a stop failure keeps an inherited pending marker"
+else
+  fail "a stop failure released an earlier interrupted restore rc=$rc err=$err"
+fi
+run_fn verb_restore "$archive" --confirm >/dev/null 2>&1; rc=$?
+if [[ $rc == 0 && ! -e "$marker" ]]; then
+  pass "restore succeeds after a stop failure"
+else
+  fail "stop failure retry rc=$rc"
+fi
+
+
 # ── restore refusals: nothing is stopped ──────────────────────────────
 refuse_case() { # LABEL ARCHIVE
   : >"$WORK/calls"
@@ -436,7 +675,7 @@ refuse_case "a different release" "$archive"
 printf 'v9.9.9\n' >"$ROOT/VERSION"
 printf 'POSTGRES_PASSWORD=other\n' >"$ROOT/.env"
 refuse_case "a different .env" "$archive"
-printf 'POSTGRES_PASSWORD=x\nJWT_SECRET=archive-jwt-secret\n' >"$ROOT/.env"
+printf 'POSTGRES_PASSWORD=x\nJWT_SECRET=archive-jwt-secret\n' >"$ROOT/.env" # pragma: allowlist secret
 cp -r "$WORK/x1" "$WORK/x-jwt-missing"; printf 'POSTGRES_PASSWORD=x\n' >"$WORK/x-jwt-missing/env"
 refresh_env_checksum "$WORK/x-jwt-missing"; repack "$WORK/x-jwt-missing" "$WORK/jwt-missing.tar.gz"
 refuse_case "an archive missing JWT_SECRET" "$WORK/jwt-missing.tar.gz"
@@ -449,7 +688,7 @@ printf 'POSTGRES_PASSWORD=x\nJWT_SECRET=archive-jwt-secret\nexport JWT_SECRET=ar
 refuse_case "an install with a second, exported JWT_SECRET" "$archive"
 printf 'POSTGRES_PASSWORD=x\n  JWT_SECRET=archive-jwt-secret\n' >"$ROOT/.env"
 refuse_case "an install with only an indented JWT_SECRET" "$archive"
-printf 'POSTGRES_PASSWORD=x\nJWT_SECRET=archive-jwt-secret\n' >"$ROOT/.env"
+printf 'POSTGRES_PASSWORD=x\nJWT_SECRET=archive-jwt-secret\n' >"$ROOT/.env" # pragma: allowlist secret
 STUB_MODE=byo-s3 refuse_case "a storage-mode mismatch" "$archive"
 printf 'not a tarball' >"$WORK/junk.tar.gz"
 refuse_case "a non-archive" "$WORK/junk.tar.gz"
@@ -510,14 +749,14 @@ if [[ -n "$commit" && "$got" == "$commit" ]] && grep -qxF "runuser -u deployer -
 else
   fail "root release: got=$got want=$commit calls=$(cat "$WORK/calls")"
 fi
-# A root backup has no RESTORE_OWNER yet: _backup_git resolves the owner itself.
+# A root-owned package tree has no owner-derived account. Git runs directly,
+# and restore separately requires the configured deployment identity.
 : >"$WORK/calls"
-me="$(id -un)"
-got="$(STUB_OWNER_UID="$(id -u)" run_fn _backup_release 2>/dev/null)"
-if [[ -n "$commit" && "$got" == "$commit" ]] && grep -qxF "runuser -u $me -- git -C $ROOT rev-parse HEAD" "$WORK/calls"; then
-  pass "as root without a resolved owner, the commit is read as the deploy directory's owner"
+got="$(STUB_OWNER_UID=0 run_fn _backup_release 2>/dev/null)"
+if [[ -n "$commit" && "$got" == "$commit" && ! -s "$WORK/calls" ]]; then
+  pass "a root-owned package checkout does not infer an account for git"
 else
-  fail "root release, owner looked up: got=$got want=$commit calls=$(cat "$WORK/calls")"
+  fail "root-owned release got=$got want=$commit calls=$(cat "$WORK/calls")"
 fi
 
 # ── an unreadable checkout refuses instead of falling back to VERSION ─
@@ -614,7 +853,7 @@ stage_case() { # ARCHIVED-ENV CURRENT-ENV — rc of the staging step; staged fil
   : >"$WORK/staged"
   run_fn _restore_stage_jwt_secret "$WORK/archived.env" "$ROOT/.env" "$WORK/staged" 2>/dev/null
 }
-PG=POSTGRES_PASSWORD; AP=POSTGRES_APP_PASSWORD; MK=owner-password-in-secret-file
+PG=POSTGRES_PASSWORD; AP=POSTGRES_APP_PASSWORD; MK='owner-password-in-secret-file'
 pre="DOMAIN=t.test\n$PG=$OWNER\nJWT_SECRET=old\n"
 stage_case "$pre" "DOMAIN=t.test\n$PG=$MK\nJWT_SECRET=new\n$AP=$APPV\n"; rc=$?
 [[ $rc -ne 0 ]] && pass "a pre-upgrade archive is refused on an upgraded .env" \
@@ -683,6 +922,113 @@ elif [[ $rc -eq 2 && "${CI:-}" != true ]]; then
   echo "SKIP: root ownership proof (no root, passwordless sudo or Docker self image)"
 else
   fail "root ownership proof rc=$rc out=$proof_out"
+fi
+
+# The startup-user helper intentionally uses fixed /etc and /var/lib paths. Run
+# this proof only in a fresh, network-isolated Linux container. It never runs
+# on the host or in the normal hook suite without the explicit opt-in below.
+restore_user_root_proof() {
+  local image=concord-selfhost-hook:ubuntu24-v2
+  local proof="$WORK/restore-user-root-proof.sh"
+  cat >"$proof" <<'PROOF'
+#!/usr/bin/env bash
+set -euo pipefail
+source_deploy="$1"
+fixture=/fixture
+user=restore-test
+uid=2001
+gid=2001
+mkdir -p "$fixture/infrastructure"
+cp -a "$source_deploy" "$fixture/infrastructure/deploy"
+chmod 0755 "$fixture" "$fixture/infrastructure" "$fixture/infrastructure/deploy"
+chown -R root:root "$fixture"
+useradd -m -u "$uid" -U "$user"
+# The helper sanitizes PATH with /usr/bin before /usr/local/bin. Replace the
+# container-only Docker client so its access probe has no host socket.
+mv /usr/bin/docker /usr/bin/docker.real
+cat >/usr/bin/docker <<'DOCKER'
+#!/bin/sh
+case "$1${2:+ $2}" in
+  info|'compose version') exit 0 ;;
+esac
+exit 1
+DOCKER
+chmod 0755 /usr/bin/docker
+helper="$fixture/infrastructure/deploy/selfhost-restore-user.py"
+# Refuse an untrusted executable tree before it creates configuration or state.
+chmod 0775 "$fixture/infrastructure/deploy"
+if python3 -I -B "$helper" "$fixture" "$user" >/tmp/untrusted.out 2>/tmp/untrusted.err; then
+  echo UNTRUSTED-TREE-ACCEPTED; exit 1
+fi
+[[ ! -e /etc/concord-voice/restore-user && ! -e /var/lib/concord/deploy-transaction.lock ]]
+chmod 0755 "$fixture/infrastructure/deploy"
+# A legacy fallback lock is root-owned and survives adoption on the same inode.
+: >"$fixture/infrastructure/deploy/.deploy-transaction.lock"
+chmod 0600 "$fixture/infrastructure/deploy/.deploy-transaction.lock"
+fallback_inode="$(stat -c %i "$fixture/infrastructure/deploy/.deploy-transaction.lock")"
+out="$(python3 -I -B "$helper" "$fixture" "$user")"
+[[ "$out" == "$user:/home/$user" ]]
+[[ "$(stat -c '%u:%g:%a' /var/lib/concord/deploy-transaction.lock)" == "$uid:$gid:600" ]]
+[[ "$(stat -c '%u:%g:%a' /var/lib/concord/voice-restart-associations)" == "$uid:$gid:700" ]]
+[[ "$(stat -c '%u:%a' /etc/concord-voice/restore-user)" == '0:600' ]]
+[[ "$(stat -c %i "$fixture/infrastructure/deploy/.deploy-transaction.lock")" == "$fallback_inode" ]]
+# Validation reads the rooted record and never needs a caller-selected user.
+[[ "$(python3 -I -B "$helper" "$fixture")" == "$user:/home/$user" ]]
+# A busy canonical lock refuses before the application can start.
+flock /var/lib/concord/deploy-transaction.lock sleep 3 &
+lock_pid=$!
+sleep 0.1
+if python3 -I -B "$helper" "$fixture" >/tmp/busy.out 2>/tmp/busy.err; then
+  echo BUSY-LOCK-ACCEPTED; kill "$lock_pid"; exit 1
+fi
+wait "$lock_pid"
+# Run the actual root staging and user switch with inert installation data.
+PROJECT_ROOT="$fixture"
+SCRIPT_DIR="$fixture/infrastructure/deploy"
+source "$SCRIPT_DIR/selfhost-backup.sh"
+source "$SCRIPT_DIR/selfhost-proxy.sh"
+"$SCRIPT_DIR/concord-selfhost" configure-restore-user "$user"
+_restore_owner
+[[ "$RESTORE_AGENT" == 1 && "$RESTORE_OWNER" == "$user" ]]
+umask 077
+printf '%s\n' JWT_SECRET=fixture TRUSTED_PROXY_CIDRS=127.0.0.1/32 ACTIVITY_HISTORY_CLUSTER_ENABLED=false >"$fixture/current"
+cp "$fixture/current" "$fixture/archive"
+touch "$fixture/staged"
+_restore_stage_jwt_secret "$fixture/archive" "$fixture/current" "$fixture/staged"
+[[ "$(stat -c '%u:%g:%a' "$fixture/staged")" == "$uid:$gid:600" ]]
+[[ "$(stat -c '%u:%a' "$fixture/current")" == '0:600' ]]
+sed -i 's/ENABLED=false/ENABLED=true/' "$fixture/current"
+if _restore_stage_jwt_secret "$fixture/current" "$fixture/current" "$fixture/staged"; then
+  echo ACTIVE-HISTORY-ACCEPTED; exit 1
+fi
+cat >"$SCRIPT_DIR/concord-selfhost" <<'CLI'
+#!/usr/bin/env bash
+set -eu
+test "$(id -u)" = 2001
+test -r /fixture/staged
+test ! -w /fixture/infrastructure/deploy
+flock -n /var/lib/concord/deploy-transaction.lock true
+echo "$1"
+CLI
+[[ "$(_restore_as_owner up)" == up && "$(_restore_as_owner health)" == health ]]
+_restore_owner
+echo RESTORE-USER-ROOT-PROOF-OK
+PROOF
+  chmod 0700 "$proof"
+  docker run --rm --network none --security-opt no-new-privileges --pids-limit 128 --user 0:0 \
+    --mount "type=bind,source=$DEPLOY,target=$DEPLOY,readonly" \
+    --mount "type=bind,source=$WORK,target=$WORK,readonly" \
+    --entrypoint bash "$image" "$proof" "$DEPLOY"
+}
+if [[ "${SELFHOST_RESTORE_USER_ROOT_PROOF:-}" == 1 ]]; then
+  proof_out="$(restore_user_root_proof 2>&1)"; rc=$?
+  if [[ $rc -eq 0 && "$proof_out" == *RESTORE-USER-ROOT-PROOF-OK* ]]; then
+    pass "root-container provisioning validates a trusted deployment user, lock adoption and busy-lock refusal"
+  else
+    fail "restore-user root-container proof rc=$rc out=$proof_out"
+  fi
+else
+  echo "SKIP: restore-user root-container proof (set SELFHOST_RESTORE_USER_ROOT_PROOF=1)"
 fi
 
 echo

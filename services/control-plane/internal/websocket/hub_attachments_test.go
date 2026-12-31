@@ -528,6 +528,25 @@ func TestBuildMessageBroadcastWithReply(t *testing.T) {
 	assert.NotContains(t, summary, "e2ee_format", "a legacy reply target carries no format")
 }
 
+// An author whose erasure was admitted, but whose post is not detached yet,
+// must not be named to the channel.
+func TestBuildMessageBroadcastReplyHidesDepartedAuthor(t *testing.T) {
+	setup := setupMessageTest(t)
+	target := seedChannelMessage(t, setup).String()
+	require.NotNil(t, setup.hub.fetchRepliedToSummary(target))
+	_, err := setup.db.Exec(`INSERT INTO erasure_history_tracking(id) VALUES(true)`)
+	require.NoError(t, err)
+	op := uuid.New()
+	_, err = setup.db.Exec(`INSERT INTO erasure_history_operations(operation_id,subject_id,family_id,binding,nonce,action,review_revision,scope_revision,capability_version,disclosure_version,manifest,receipt_digest,state,created_at,expires_at,receipt_expires_at)
+ VALUES($1,$2,gen_random_uuid(),$3,gen_random_uuid(),'keep_eligible','r','s','2','d','{}'::jsonb,$3,'ready',now(),now()+interval '1 hour',now()+interval '1 hour')`, op, setup.user1, make([]byte, 32))
+	require.NoError(t, err)
+	_, err = setup.db.Exec(`INSERT INTO erasure_history_items(operation_id,kind,item_id,context_id,authored) VALUES($1,'channel',$2,$3,true)`, op, target, setup.convID)
+	require.NoError(t, err)
+	_, err = setup.db.Exec(`UPDATE erasure_history_operations SET state='erasure_in_progress',admitted_at=now() WHERE operation_id=$1`, op)
+	require.NoError(t, err)
+	assert.Nil(t, setup.hub.fetchRepliedToSummary(target))
+}
+
 func TestBuildMessageBroadcastReplyCarriesStoredFormat(t *testing.T) {
 	setup := setupMessageTest(t)
 	chID := uuid.MustParse(setup.convID)

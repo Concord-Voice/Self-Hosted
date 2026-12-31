@@ -92,7 +92,7 @@ func newAuthorizationFixture(t *testing.T) (*AuthorizationStore, *fakeAgentWebAu
 	}
 	now := time.Now()
 	store := NewAuthorizationStore(authorizers, verifier, func() time.Time { return now })
-	store.jobs = &jobs{backups: root, boundary: root, version: writeVersionFile(t, "0.1.0")}
+	store.jobs = &jobs{probe: &fakeRunner{}, backups: root, boundary: root, version: writeVersionFile(t, "0.1.0")}
 	return store, verifier, adminID, authorizers, &now
 }
 
@@ -374,7 +374,7 @@ func TestAuthorizationRealVerifierRejectsRepeatedOrLowerCounters(t *testing.T) {
 	verifier, err := mfa.NewWebAuthnService("admin.example.test", "Concord Voice", []string{"https://admin.example.test"})
 	require.NoError(t, err)
 	store := NewAuthorizationStore(authorizers, verifier, time.Now)
-	store.jobs = &jobs{backups: root, boundary: root, version: writeVersionFile(t, "0.1.0")}
+	store.jobs = &jobs{probe: &fakeRunner{}, backups: root, boundary: root, version: writeVersionFile(t, "0.1.0")}
 
 	authorize := func(signCount uint32) error {
 		handle, options, beginErr := store.Begin(adminID, "update", actionRequest{Tag: "v1.2.3"})

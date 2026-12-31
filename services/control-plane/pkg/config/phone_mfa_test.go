@@ -52,6 +52,16 @@ func TestLoadPhoneMFAConfig_EnabledReadsValidatedPublicContract(t *testing.T) {
 	assert.Equal(t, PhoneMFARouteText, cfg.PublicRoutes()[0])
 }
 
+func TestLoadPhoneMFAConfig_USNumbersOnlyIsOffUnlessTrue(t *testing.T) {
+	for value, want := range map[string]bool{"": false, "false": false, "true": true} {
+		values := phoneMFAEnvironment()
+		values["PHONE_MFA_US_NUMBERS_ONLY"] = value
+		cfg, err := LoadPhoneMFAConfig(phoneMFALookup(values))
+		require.NoError(t, err)
+		assert.Equal(t, want, cfg.USNumbersOnly, "value %q", value)
+	}
+}
+
 func TestLoadPhoneMFAConfig_EnabledRejectsMissingRequiredValues(t *testing.T) {
 	for _, key := range []string{
 		"TWILIO_VERIFY_API_KEY_SID", "TWILIO_VERIFY_API_KEY_SECRET",
@@ -81,6 +91,7 @@ func TestLoadPhoneMFAConfig_RejectsInvalidBoundaryValues(t *testing.T) {
 		{"terms fragment", "PHONE_MFA_TERMS_URL", "https://operator.example.test/terms#part", "PHONE_MFA_TERMS_URL"},
 		{"duplicate route", "PHONE_MFA_ROUTES", "text,text", "PHONE_MFA_ROUTES"},
 		{"unknown route", "PHONE_MFA_ROUTES", "voice", "PHONE_MFA_ROUTES"},
+		{"invalid US-only switch", "PHONE_MFA_US_NUMBERS_ONLY", "yes", "PHONE_MFA_US_NUMBERS_ONLY"},
 		{"invalid retention", "PHONE_MFA_CONSENT_RETENTION_DAYS", "0", "PHONE_MFA_CONSENT_RETENTION_DAYS"},
 	}
 	for _, tt := range tests {

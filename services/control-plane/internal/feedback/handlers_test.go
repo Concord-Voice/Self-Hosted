@@ -66,6 +66,44 @@ type fakeScreenshotPinner struct {
 	onConfirmCtx     func(context.Context)
 	onReleaseCtx     func(context.Context)
 	releaseErr       error
+	withdrawErr      error
+	withdrawn        []string
+}
+
+func (f *fakeScreenshotPinner) Withdraw(_ context.Context, userID, objectID string) error {
+	f.withdrawn = append(f.withdrawn, userID+"/"+objectID)
+	return f.withdrawErr
+}
+
+func TestWithdrawScreenshotStatuses(t *testing.T) {
+	var logs bytes.Buffer
+	for _, cell := range []struct {
+		name    string
+		handler *Handler
+		pinner  ScreenshotPinner
+		status  int
+	}{
+		{"withdrawn", NewDisabledHandler(), &fakeScreenshotPinner{}, http.StatusNoContent},
+		{"not the caller's", NewDisabledHandler(), &fakeScreenshotPinner{withdrawErr: feedbackscreenshots.ErrInvalid}, http.StatusNotFound},
+		{"storage failure", NewHandler(logger.NewWithWriter(&logs), nil, nil, ""), &fakeScreenshotPinner{withdrawErr: errors.New("down")}, http.StatusServiceUnavailable},
+		{"storage failure while disabled", NewDisabledHandler(), &fakeScreenshotPinner{withdrawErr: errors.New("down")}, http.StatusServiceUnavailable},
+		{"no storage", NewDisabledHandler(), nil, http.StatusServiceUnavailable},
+	} {
+		t.Run(cell.name, func(t *testing.T) {
+			if cell.pinner != nil {
+				cell.handler.SetScreenshotPinner(cell.pinner)
+			}
+			engine := gin.New()
+			engine.DELETE("/:id", func(c *gin.Context) { c.Set("user_id", "caller") }, cell.handler.WithdrawScreenshot)
+			w := httptest.NewRecorder()
+			engine.ServeHTTP(w, httptest.NewRequest(http.MethodDelete, "/image", http.NoBody))
+			require.Equal(t, cell.status, w.Code)
+			if fake, ok := cell.pinner.(*fakeScreenshotPinner); ok {
+				require.Equal(t, []string{"caller/image"}, fake.withdrawn)
+			}
+		})
+	}
+	require.Contains(t, logs.String(), "feedback screenshot withdrawal failed")
 }
 
 func (f *fakeScreenshotPinner) Pin(ctx context.Context, userID string, paths []string) (string, error) {

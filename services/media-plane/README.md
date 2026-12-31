@@ -514,6 +514,8 @@ For larger deployments:
 Startup requires the first NATS connection, every core/request enforcement
 subscription and the durable voice consumer before the HTTP listener opens.
 Initial failure exits for the orchestrator to restart once dependencies recover.
+The exception is `voice_command_owner_held`: a restart cannot clear it, see
+[Recover voice after a forced stop](../../docs/runbooks/selfhost-quickstart.md#recover-voice-after-a-forced-stop).
 
 Use `/readyz` for admission readiness: HTTP 200
 `{"ready":true,"voiceEnforcementProtocol":3}` or HTTP 503 `{"ready":false}`.
