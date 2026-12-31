@@ -495,6 +495,9 @@ if [[ $rc -ne 0 && "$err" == *'interrupted restore is pending'* ]]; then
 else
   fail "interrupted legacy restore allowed startup rc=$rc err=$err"
 fi
+[[ "$(stat -c %a "$marker")" == 644 ]] \
+  && pass "the deploy user can read the marker that a root restore leaves" \
+  || fail "restore marker mode is $(stat -c %a "$marker")"
 printf 'pending-restore %064d\n' 0 >"$marker"
 : >"$WORK/calls"
 run_fn verb_restore "$archive" --confirm >/dev/null 2>&1; rc=$?
