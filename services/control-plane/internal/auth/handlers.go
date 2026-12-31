@@ -439,6 +439,17 @@ var ErrContinuationEpochAdvanced = errors.New("continuation epoch advanced")
 // ErrContinuationEpochAdvanced; the access token and refresh row are minted under
 // the locked epoch so the pair cannot outlive the rotation it belongs to.
 func (h *Handler) IssueTokenPair(c *gin.Context, userID, expectedEpoch string) (accessToken, refreshToken, sessionID string, err error) {
+	return h.issueTokenPair(c, userID, expectedEpoch, nil)
+}
+
+// IssueTokenPairWithoutNewMFA is IssueTokenPair for a flow that judged MFA when
+// users.mfa_enabled_at read mfaSeen. It returns ErrMFARequired if MFA was turned
+// on after that, because the session would be newer than the stamp.
+func (h *Handler) IssueTokenPairWithoutNewMFA(c *gin.Context, userID, expectedEpoch string, mfaSeen sql.NullTime) (accessToken, refreshToken, sessionID string, err error) {
+	return h.issueTokenPair(c, userID, expectedEpoch, h.noMFAEnabledSince(userID, mfaSeen))
+}
+
+func (h *Handler) issueTokenPair(c *gin.Context, userID, expectedEpoch string, proof LoginProofValidator) (accessToken, refreshToken, sessionID string, err error) {
 	ctx := c.Request.Context()
 	tier := h.entCache.GetTier(ctx, userID)
 	tx, err := h.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
@@ -451,15 +462,23 @@ func (h *Handler) IssueTokenPair(c *gin.Context, userID, expectedEpoch string) (
 		return "", "", "", err
 	}
 
-	var emailVerified bool
+	var emailVerified, disabled bool
 	var email, epoch sql.NullString
 	if err = tx.QueryRowContext(ctx,
-		`SELECT email_verified, email, credential_epoch FROM users WHERE id = $1`, userID,
-	).Scan(&emailVerified, &email, &epoch); err != nil {
+		`SELECT email_verified, email, credential_epoch, disabled FROM users WHERE id = $1`, userID,
+	).Scan(&emailVerified, &email, &epoch, &disabled); err != nil {
 		return "", "", "", fmt.Errorf("lookup: %w", err)
+	}
+	if disabled {
+		return "", "", "", ErrAccountDisabled
 	}
 	if credepoch.MatchEpoch(epoch, expectedEpoch) != nil {
 		return "", "", "", ErrContinuationEpochAdvanced
+	}
+	if proof != nil {
+		if err = proof(ctx, tx); err != nil {
+			return "", "", "", err
+		}
 	}
 
 	sessionID = uuid.New().String()
@@ -615,6 +634,11 @@ type RegisterRequest struct {
 	KeyDerivationSalt string `json:"key_derivation_salt" binding:"required"` // base64 encoded
 	KeyDerivationAlg  string `json:"key_derivation_alg"`                     // splitcredential.LegacyAlg, also when omitted
 	ServiceInviteCode string `json:"service_invite_code"`                    // required on self-hosted instances (#115)
+
+	// With a descriptor, Password is the auth text for it. PendingAuth is the
+	// auth text for the descriptor of the pending sign-up that this one repeats.
+	CredentialDescriptor string `json:"credential_descriptor"`
+	PendingAuth          string `json:"pending_auth"`
 }
 
 const (
@@ -647,9 +671,23 @@ func bindRegisterRequest(c *gin.Context, req *RegisterRequest) error {
 type LoginRequest struct {
 	Identifier   string `json:"identifier"`
 	Email        string `json:"email"`
-	Password     string `json:"password" binding:"required"` // #nosec G117 -- False positive: request field, not stored secret
-	RememberMe   *bool  `json:"remember_me"`                 // nil defaults to true for backward compat
-	PasskeyToken string `json:"passkey_token"`               // #nosec G101 -- short-lived single-use passkey assertion proof
+	Password     string `json:"password"`      // #nosec G117 -- False positive: request field, not stored secret
+	RememberMe   *bool  `json:"remember_me"`   // nil defaults to true for backward compat
+	PasskeyToken string `json:"passkey_token"` // #nosec G101 -- short-lived single-use passkey assertion proof
+
+	// An app that never sends the password sends these three in its place, for
+	// every account. The nonce comes from CredentialSettings.
+	Auth        string `json:"auth"`
+	LegacyProof string `json:"legacy_proof"`
+	Nonce       string `json:"nonce"`
+}
+
+// hasProofs reports whether the request carries the proofs in place of the
+// password. ok is false when it carries neither form, or parts of both.
+func (r *LoginRequest) hasProofs() (proofs, ok bool) {
+	some := r.Auth != "" || r.LegacyProof != "" || r.Nonce != ""
+	complete := r.Auth != "" && r.LegacyProof != "" && r.Nonce != ""
+	return complete, some == complete && complete != (r.Password != "")
 }
 
 func decodeE2EEKeys(publicKeyB64, wrappedKeyB64, saltB64 string) (publicKey, wrappedKey, salt []byte, err error) {
@@ -823,6 +861,18 @@ func (h *Handler) Register(c *gin.Context) {
 		return
 	}
 
+	takeoverProof := req.Password
+	if req.CredentialDescriptor != "" {
+		takeoverProof = req.PendingAuth
+	}
+	if err := splitcredential.CheckNew(c.Request.Context(), h.db, req.CredentialDescriptor, req.KeyDerivationAlg, salt); err != nil {
+		if !WriteCredentialError(c, err) {
+			h.log.Error("Failed to check a new credential", "error", err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedCreateAccount})
+		}
+		return
+	}
+
 	normalizedUsername := NormalizeUsername(req.Username)
 	if normalizedEmail == "" {
 		h.registerDirectNoEmail(c, &req, normalizedUsername, publicKey, wrappedKey, salt)
@@ -865,8 +915,9 @@ func (h *Handler) Register(c *gin.Context) {
 			TermsAccepted:     req.TermsAccepted,
 			PrivacyAccepted:   req.PrivacyAccepted,
 			ServiceInviteCode: req.ServiceInviteCode,
+			Descriptor:        req.CredentialDescriptor,
 		},
-		req.Password,
+		takeoverProof,
 	)
 	if err != nil {
 		refundIssuance()
@@ -1921,33 +1972,69 @@ func (h *Handler) clearLoginAttempts(ctx context.Context, email string) error {
 	return ClearLoginAttempts(ctx, h.redis, email)
 }
 
-// Login handles user authentication
+// loginCandidate is an account as the sign-in read it before any check.
+type loginCandidate struct {
+	user    models.User
+	epoch   string
+	mfaSeen sql.NullTime
+	// split selects the verifier: a split account's hash covers auth.
+	split bool
+}
+
+// lockoutKey is the bucket that counts guesses: the account's own, however it
+// was named, or that of the name when no account has it.
+func (l *loginCandidate) lockoutKey(identifier string) string {
+	if l.user.ID == "" {
+		return unknownLoginLockoutKey(identifier)
+	}
+	return CanonicalUserLockoutKey(l.user.ID)
+}
+
 // lookupUserForLogin reads the login candidate plus the credential epoch the
 // password is about to be verified under. The epoch is returned SEPARATELY rather
 // than on models.User: that struct has a PublicUser() client-facing serializer, and
 // a revocation tag must not sit one careless edit away from the wire (#2418).
 // mfa_enabled_at is returned beside it, read before the login decides whether
 // MFA is owed, so the mint can tell that MFA was turned on in between.
-func (h *Handler) lookupUserForLogin(email string) (models.User, string, sql.NullTime, error) {
-	var user models.User
+//
+// $1 is the normalized name. SSO registration stores the provider's address as
+// given, so an address is matched in any case: with a narrower match, two
+// spellings would get different credential settings and show that the account
+// exists. Of accounts whose addresses differ only by case, the typed spelling
+// wins, then the lower-case one. CredentialSettings finds the account with the
+// same subquery: change both together.
+//
+// The name is folded here and not in SQL. The made-up settings use this form, and
+// under some database locales LOWER folds other letters than Go does.
+//
+// ponytail: an address reads the whole users table, also for the credential
+// settings, which need no sign-in and cost no Argon2id computation. Both routes
+// allow 10 requests per address in 15 minutes. Add a non-unique index on
+// LOWER(email) when the table grows.
+func (h *Handler) lookupUserForLogin(ctx context.Context, typed string, isEmail bool) (loginCandidate, error) {
+	var login loginCandidate
+	user := &login.user
 	var rawEmail sql.NullString
 	var credEpoch sql.NullString
-	var mfaEnabledAt sql.NullTime
-	err := h.db.QueryRow(
+	err := h.db.QueryRowContext(ctx,
 		`SELECT id, email, username, password_hash, display_name, bio, avatar_url, COALESCE(links, '[]'::jsonb),
 		        email_verified, age_verified, created_at, updated_at, password_login_disabled, disabled, credential_epoch,
-		        mfa_enabled_at
-		 FROM users WHERE email = $1`,
-		email,
+		        mfa_enabled_at, credential_protocol = $4
+		 FROM users u
+		 WHERE u.id = (SELECT m.id FROM users m
+			WHERE ($3 AND LOWER(m.email) = $1) OR (NOT $3 AND LOWER(m.username) = $1)
+			ORDER BY m.email = $2 DESC, m.email = $1 DESC, m.id LIMIT 1)`,
+		normalizeLoginName(typed), typed, isEmail, splitcredential.Protocol,
 	).Scan(
 		&user.ID, &rawEmail, &user.Username, &user.PasswordHash,
 		&user.DisplayName, &user.Bio, &user.AvatarURL, &user.Links,
 		&user.EmailVerified, &user.AgeVerified,
 		&user.CreatedAt, &user.UpdatedAt, &user.PasswordLoginDisabled, &user.Disabled, &credEpoch,
-		&mfaEnabledAt,
+		&login.mfaSeen, &login.split,
 	)
 	user.Email = rawEmail.String
-	return user, credEpoch.String, mfaEnabledAt, err
+	login.epoch = credEpoch.String
+	return login, err
 }
 
 // mfaEnabledSince reports whether MFA was turned on after the caller read seen.
@@ -1989,9 +2076,10 @@ func (h *Handler) readCredentialEpoch(ctx context.Context, userID string) (strin
 	return epoch.String, nil
 }
 
-func (h *Handler) verifyCredentials(ctx context.Context, c *gin.Context, email, password, passwordHash string) bool {
-	// Count the guess before checking it, so concurrent guesses cannot all slip
-	// past the lockout check at the top of Login.
+// reserveLoginOrRefuse counts a guess before it is checked, so concurrent
+// guesses cannot all slip past the lockout check. It returns false once it has
+// answered the request.
+func (h *Handler) reserveLoginOrRefuse(ctx context.Context, c *gin.Context, email string) bool {
 	allowed, err := h.reserveLoginAttempt(ctx, email)
 	if err != nil {
 		h.emitHTTPEvent(c, securityevent.Event{EventType: securityevent.EventDependency, Outcome: securityevent.OutcomeDegraded, Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonDependencyUnavailable, RouteTemplate: securityevent.RouteAuthLogin})
@@ -2005,6 +2093,13 @@ func (h *Handler) verifyCredentials(ctx context.Context, c *gin.Context, email, 
 		c.JSON(http.StatusUnauthorized, gin.H{"error": errMsgInvalidCredentials})
 		return false
 	}
+	return true
+}
+
+func (h *Handler) verifyCredentials(ctx context.Context, c *gin.Context, email, password, passwordHash string) bool {
+	if !h.reserveLoginOrRefuse(ctx, c, email) {
+		return false
+	}
 	valid, err := VerifyPassword(password, passwordHash)
 	if err != nil {
 		h.emitHTTPEvent(c, securityevent.Event{EventType: securityevent.EventDependency, Outcome: securityevent.OutcomeDegraded, Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonDependencyUnavailable, RouteTemplate: securityevent.RouteAuthLogin})
@@ -2012,14 +2107,7 @@ func (h *Handler) verifyCredentials(ctx context.Context, c *gin.Context, email, 
 		return false
 	}
 	if !valid {
-		if err := h.recordCheckedFailure(ctx, email); err != nil {
-			h.emitHTTPEvent(c, securityevent.Event{EventType: securityevent.EventDependency, Outcome: securityevent.OutcomeDegraded, Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonDependencyUnavailable, RouteTemplate: securityevent.RouteAuthLogin})
-		}
-		if !middleware.RecordAuthFailure(c, h.redis, middleware.DefaultAuthBanConfig()) {
-			return false
-		}
-		h.emitHTTPEvent(c, loginInvalidCredentialsEvent())
-		c.JSON(http.StatusUnauthorized, gin.H{"error": errMsgInvalidCredentials})
+		h.refuseCheckedLogin(ctx, c, email)
 		return false
 	}
 	return true
@@ -2165,7 +2253,14 @@ func (h *Handler) handlePasswordLoginDisabled(ctx context.Context, c *gin.Contex
 // Login authenticates a user and issues access and refresh tokens.
 func (h *Handler) Login(c *gin.Context) {
 	var req LoginRequest
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, MaxSignInBodyBytes)
 	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgInvalidRequestBody})
+		return
+	}
+
+	proofs, ok := req.hasProofs()
+	if !ok {
 		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgInvalidRequestBody})
 		return
 	}
@@ -2174,11 +2269,7 @@ func (h *Handler) Login(c *gin.Context) {
 
 	identifier, isEmail, errCode, err := h.resolveLoginIdentifier(&req)
 	if err != nil {
-		resp := gin.H{"error": err.Error()}
-		if errCode != "" {
-			resp["code"] = errCode
-		}
-		c.JSON(http.StatusBadRequest, resp)
+		h.refuseLoginName(c, errCode, err)
 		return
 	}
 
@@ -2186,46 +2277,51 @@ func (h *Handler) Login(c *gin.Context) {
 		h.handleMissingLoginDB(ctx, c, identifier)
 		return
 	}
-
-	// SSO registration stores the provider's address as given, so the spelling
-	// that was typed is looked up first: it must win over another account whose
-	// address differs only by case. The lower-cased spelling is the fallback.
-	lookup := identifier
-	if isEmail {
-		lookup = typedLoginIdentifier(&req)
-	}
-	user, loginEpoch, mfaSeen, err := h.lookupUserForLoginByIdentifier(lookup, isEmail)
-	if errors.Is(err, sql.ErrNoRows) && lookup != identifier {
-		user, loginEpoch, mfaSeen, err = h.lookupUserForLogin(identifier)
-	}
-	if err == sql.ErrNoRows {
-		h.handleUnknownLoginIdentifier(ctx, c, identifier, req.Password)
+	if proofs {
+		h.loginWithProofs(c, &req, identifier, isEmail)
 		return
 	}
-	if err != nil {
+
+	login, err := h.lookupUserForLogin(ctx, typedLoginIdentifier(&req), isEmail)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		h.emitHTTPEvent(c, securityevent.Event{EventType: securityevent.EventDependency, Outcome: securityevent.OutcomeDegraded, Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonDependencyUnavailable, RouteTemplate: securityevent.RouteAuthLogin})
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgLoginFailed})
 		return
 	}
-
-	lockoutKey := CanonicalUserLockoutKey(user.ID)
+	lockoutKey := login.lockoutKey(identifier)
 	if h.checkLoginLockout(ctx, lockoutKey) {
 		h.emitHTTPEvent(c, accountLockedEvent())
 		c.JSON(http.StatusUnauthorized, gin.H{"error": errMsgInvalidCredentials})
+		return
+	}
+	if err != nil {
+		// The same steps in the same order as for a known account, so neither
+		// the time nor a burst of guesses tells them apart.
+		if h.reserveLoginOrRefuse(ctx, c, lockoutKey) {
+			spendPasswordCheck(req.Password)
+			h.refuseCheckedLogin(ctx, c, lockoutKey)
+		}
 		return
 	}
 
 	// Effective SSO-only account: surface an error so the renderer can swap the
 	// password form for the SSO button. Does NOT engage the lockout counter —
 	// lockout is for password-credential-bruteforce, not user-error.
-	if EffectivePasswordLoginDisabled(h.instanceType, user.PasswordLoginDisabled) {
-		h.handlePasswordLoginDisabled(ctx, c, user.ID)
+	if EffectivePasswordLoginDisabled(h.instanceType, login.user.PasswordLoginDisabled) {
+		h.handlePasswordLoginDisabled(ctx, c, login.user.ID)
 		return
 	}
 
-	if !h.verifyCredentials(ctx, c, lockoutKey, req.Password, user.PasswordHash) {
+	if !h.verifyCredentials(ctx, c, lockoutKey, req.Password, login.user.PasswordHash) {
 		return
 	}
+	h.finishLogin(ctx, c, &req, login, securityevent.AuthPassword)
+}
+
+// finishLogin goes on from a right password, auth or legacy proof: MFA, then
+// the session, or the upgrade ticket after a legacy proof.
+func (h *Handler) finishLogin(ctx context.Context, c *gin.Context, req *LoginRequest, login loginCandidate, method securityevent.AuthMethod) {
+	user := &login.user
 
 	// Age-verification terminal disable (#1623): block disabled accounts AFTER the
 	// credential check, so disabled status is never revealed to an unauthenticated
@@ -2237,20 +2333,20 @@ func (h *Handler) Login(c *gin.Context) {
 		return
 	}
 
-	if err := h.clearLoginAttempts(ctx, lockoutKey); err != nil {
+	if err := h.clearLoginAttempts(ctx, CanonicalUserLockoutKey(user.ID)); err != nil {
 		h.emitHTTPEvent(c, securityevent.Event{EventType: securityevent.EventDependency, Outcome: securityevent.OutcomeDegraded, Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonDependencyUnavailable, RouteTemplate: securityevent.RouteAuthLogin})
 	}
-	rememberMe := resolveRememberMe(&req)
+	rememberMe := resolveRememberMe(req)
 
-	passkeyVerified := h.isPasskeyLoginVerified(ctx, req.PasskeyToken, user.ID, loginEpoch)
+	passkeyVerified := h.isPasskeyLoginVerified(ctx, req.PasskeyToken, user.ID, login.epoch)
 
-	if !passkeyVerified && h.mfaChecker != nil && h.handleMFAChallenge(ctx, c, user.ID, rememberMe, loginEpoch, securityevent.AuthPassword) {
+	if !passkeyVerified && h.mfaChecker != nil && h.handleMFAChallenge(ctx, c, user.ID, rememberMe, login.epoch, method) {
 		return
 	}
 
 	// No MFA was owed when that was read. Refuse the mint if MFA was turned on
 	// since; the next attempt is challenged.
-	h.CompleteLoginWithProof(c, user.ID, rememberMe, loginEpoch, securityevent.AuthPassword, h.noMFAEnabledSince(user.ID, mfaSeen))
+	h.CompleteLoginWithProof(c, user.ID, rememberMe, login.epoch, method, h.noMFAEnabledSince(user.ID, login.mfaSeen))
 }
 
 func (h *Handler) handleMissingLoginDB(ctx context.Context, c *gin.Context, identifier string) {
@@ -2261,14 +2357,6 @@ func (h *Handler) handleMissingLoginDB(ctx context.Context, c *gin.Context, iden
 	}
 	h.emitHTTPEvent(c, securityevent.Event{EventType: securityevent.EventDependency, Outcome: securityevent.OutcomeDegraded, Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonDependencyUnavailable, RouteTemplate: securityevent.RouteAuthLogin})
 	c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgLoginFailed})
-}
-
-// handleUnknownLoginIdentifier answers an identifier that matches no account
-// through the same steps as a wrong password, so a burst of guesses is counted
-// and refused at the same point for known and unknown identifiers.
-func (h *Handler) handleUnknownLoginIdentifier(ctx context.Context, c *gin.Context, identifier, password string) {
-	// Always false: nothing matches the dummy hash, and the call has answered.
-	h.verifyCredentials(ctx, c, unknownLoginLockoutKey(identifier), password, dummyLoginPasswordHash)
 }
 
 func (h *Handler) isPasskeyLoginVerified(ctx context.Context, token, userID, loginEpoch string) bool {
@@ -2394,6 +2482,17 @@ func (h *Handler) completeLogin(c *gin.Context, userID string, rememberMe bool, 
 		return false
 	}
 
+	switch primaryAuthMethod {
+	case securityevent.AuthLegacyProof:
+		return h.writeUpgradeTicket(ctx, c, tx, userID)
+	case securityevent.AuthPassword, securityevent.AuthSSO, securityevent.AuthSession:
+	default:
+		// Only these methods may ever make a session.
+		h.log.Error("Login mint refused: method makes no session", "user_id", userID)
+		c.JSON(http.StatusUnauthorized, gin.H{"error": errMsgInvalidCredentials})
+		return false
+	}
+
 	deviceName := c.GetHeader(headerDeviceName)
 	ipAddress := c.ClientIP()
 	userAgent := truncateUserAgent(c.GetHeader(headerUserAgent))
@@ -2492,7 +2591,7 @@ func loginPrimaryAuthMethod(method securityevent.AuthMethod) (securityevent.Auth
 	switch method {
 	case "", securityevent.AuthPassword:
 		return securityevent.AuthPassword, true
-	case securityevent.AuthSSO, securityevent.AuthSession:
+	case securityevent.AuthSSO, securityevent.AuthSession, securityevent.AuthLegacyProof:
 		return method, true
 	default:
 		return "", false
@@ -3055,7 +3154,7 @@ func MFAUpgradeBypassKey(userID, refreshSessionID string) string {
 }
 
 // MFAUpgradeBypassValue ties a bypass to the enable it was earned against, so
-// turning MFA off and on again voids it.
+// a later enable voids it.
 func MFAUpgradeBypassValue(mfaEnabledAt time.Time) string {
 	return strconv.FormatInt(mfaEnabledAt.UnixMicro(), 10)
 }
@@ -4469,6 +4568,15 @@ func (h *Handler) buildVerifyCodeResponse(ctx context.Context, tx *sql.Tx, recov
 	if resp["credential"], err = splitcredential.Read(ctx, tx, id); err != nil {
 		return nil, err
 	}
+	// The client checks the private key it recovers against this one.
+	var publicKey []byte
+	if err := tx.QueryRowContext(ctx,
+		`SELECT public_key FROM public_keys WHERE user_id = $1 ORDER BY key_version DESC LIMIT 1`, userID,
+	).Scan(&publicKey); err == nil {
+		resp["public_key"] = base64.StdEncoding.EncodeToString(publicKey)
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return nil, fmt.Errorf("read recovery public key: %w", err)
+	}
 	return resp, nil
 }
 
@@ -5042,6 +5150,9 @@ func (h *Handler) recoveryWork(senderID uuid.UUID, fenceOp *credepoch.Op, creden
 		if err != nil {
 			return recoveryPresenceResult{}, err
 		}
+		// The recovery factors prove the account, so a legacy one may move to
+		// the split credential here.
+		credential.FromLegacy = true
 		if err := splitcredential.WriteTx(ctx, tx, senderID, credential); err != nil {
 			return recoveryPresenceResult{}, err
 		}

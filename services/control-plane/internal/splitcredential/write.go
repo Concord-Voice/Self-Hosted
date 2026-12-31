@@ -36,7 +36,9 @@ type State struct {
 	// public key, and no descriptor can then be written.
 	AccountKeyGeneration int64 `json:"account_key_generation"`
 
-	realm string
+	// Realm is the server id that a new descriptor names. A legacy account has
+	// no descriptor to read it from.
+	Realm string `json:"realm"`
 }
 
 // Querier is a *sql.DB or a *sql.Tx.
@@ -52,11 +54,48 @@ func Read(ctx context.Context, q Querier, userID uuid.UUID) (State, error) {
 		       COALESCE((SELECT MAX(key_version) FROM public_keys WHERE user_id = u.id HAVING COUNT(*) = 1), 0),
 		       COALESCE((SELECT credential_realm::text FROM server_identity), '')
 		FROM users u WHERE u.id = $1`, userID,
-	).Scan(&s.Protocol, &s.Descriptor, &s.NextGeneration, &s.AccountKeyGeneration, &s.realm)
+	).Scan(&s.Protocol, &s.Descriptor, &s.NextGeneration, &s.AccountKeyGeneration, &s.Realm)
 	if err != nil {
 		return State{}, fmt.Errorf("read credential state: %w", err)
 	}
 	return s, nil
+}
+
+// Initial is the protocol and the generation of a new account's credential.
+type Initial struct {
+	Protocol   string
+	Generation int64
+}
+
+// New returns what the INSERT of a new account stores beside its descriptor,
+// which CheckNew has accepted. An empty one makes a legacy account.
+func New(descriptor string) Initial {
+	if descriptor == "" {
+		return Initial{Protocol: legacyProtocol}
+	}
+	return Initial{Protocol: Protocol, Generation: 1}
+}
+
+// CheckNew checks the credential fields of a sign-up.
+func CheckNew(ctx context.Context, q Querier, descriptor, alg string, salt []byte) error {
+	if descriptor == "" {
+		if alg != "" && alg != LegacyAlg {
+			return ErrInvalid
+		}
+		return nil
+	}
+	var realm string
+	if err := q.QueryRowContext(ctx, `SELECT credential_realm::text FROM server_identity`).Scan(&realm); err != nil {
+		return fmt.Errorf("read credential realm: %w", err)
+	}
+	d, err := ParseDescriptor(descriptor, realm)
+	if err != nil {
+		return err
+	}
+	if d.Generation != 1 || alg != Protocol || !bytes.Equal(salt, d.Salt[:]) {
+		return ErrInvalid
+	}
+	return nil
 }
 
 // Change is one write of an existing account's credential.
@@ -100,7 +139,7 @@ func check(ctx context.Context, q Querier, userID uuid.UUID, c Change) (int64, e
 		}
 		return 0, nil
 	}
-	d, err := ParseDescriptor(c.Descriptor, s.realm)
+	d, err := ParseDescriptor(c.Descriptor, s.Realm)
 	if err != nil {
 		return 0, err
 	}

@@ -1080,11 +1080,11 @@ func TestWebAuthnDeleteAnswersAMalformedIDAsNotFound(t *testing.T) {
 // still accepted. An empty list after a failed read would hide every key the
 // user still has, so the field is left out instead.
 func TestWebAuthnDeleteOmitsTheRemainingKeysWhenItCannotListThem(t *testing.T) {
-	response, _ := deleteWebAuthnCredential(t, &mfaEventDB{})
+	response, _ := deleteWebAuthnCredential(t, &mfaEventDB{keyRemains: true})
 	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
 	require.Contains(t, response.Body.String(), `"remaining_credential_ids":[]`, "control: a readable empty list is sent")
 
-	response, _ = deleteWebAuthnCredential(t, &mfaEventDB{},
+	response, _ = deleteWebAuthnCredential(t, &mfaEventDB{keyRemains: true},
 		scriptedAnswer{match: "SELECT credential_id FROM user_mfa_webauthn", err: errReadFailed})
 	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
 	require.NotContains(t, response.Body.String(), "remaining_credential_ids")

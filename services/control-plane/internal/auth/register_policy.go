@@ -12,7 +12,6 @@ import (
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/keystatus"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/loginfamily"
-	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/models"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/serviceinvites"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/splitcredential"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/config"
@@ -88,11 +87,8 @@ func (h *Handler) validateRegistrationPolicy(req *RegisterRequest) (email, code 
 	if err := ValidateUsername(req.Username); err != nil {
 		return "", "invalid_username", err
 	}
-	if err := ValidatePasswordStrength(req.Password); err != nil {
+	if err := CheckNewPassword(req.CredentialDescriptor, req.Password); err != nil {
 		return "", "weak_password", err
-	}
-	if req.KeyDerivationAlg != "" && req.KeyDerivationAlg != splitcredential.LegacyAlg {
-		return "", "", splitcredential.ErrInvalid
 	}
 	return email, "", nil
 }
@@ -110,7 +106,7 @@ func isValidRegistrationEmail(addr string) bool {
 // unknownLoginLockoutKey hashes an unresolved login identifier so Redis keys
 // never store raw usernames or email addresses for unknown accounts.
 func unknownLoginLockoutKey(identifier string) string {
-	sum := sha256Hex(strings.ToLower(strings.TrimSpace(identifier)))
+	sum := sha256Hex(normalizeLoginName(identifier))
 	return "unknown:" + sum
 }
 
@@ -151,31 +147,6 @@ func (h *Handler) resolveLoginIdentifier(req *LoginRequest) (identifier string, 
 	return lower, strings.Contains(lower, "@"), "", nil
 }
 
-func (h *Handler) lookupUserForLoginByIdentifier(identifier string, isEmail bool) (models.User, string, sql.NullTime, error) {
-	if isEmail {
-		return h.lookupUserForLogin(identifier)
-	}
-	var user models.User
-	var email sql.NullString
-	var credEpoch sql.NullString
-	var mfaEnabledAt sql.NullTime
-	err := h.db.QueryRow(
-		`SELECT id, email, username, password_hash, display_name, bio, avatar_url, COALESCE(links, '[]'::jsonb),
-		        email_verified, age_verified, created_at, updated_at, password_login_disabled, disabled, credential_epoch,
-		        mfa_enabled_at
-		 FROM users WHERE LOWER(username) = LOWER($1)`,
-		identifier,
-	).Scan(
-		&user.ID, &email, &user.Username, &user.PasswordHash,
-		&user.DisplayName, &user.Bio, &user.AvatarURL, &user.Links,
-		&user.EmailVerified, &user.AgeVerified,
-		&user.CreatedAt, &user.UpdatedAt, &user.PasswordLoginDisabled, &user.Disabled, &credEpoch,
-		&mfaEnabledAt,
-	)
-	user.Email = email.String
-	return user, credEpoch.String, mfaEnabledAt, err
-}
-
 type directAccountInsert struct {
 	userID       string
 	username     string
@@ -204,10 +175,13 @@ func (h *Handler) insertDirectAccountTx(ctx context.Context, tx *sql.Tx, in dire
 		ageAckAt = in.now
 	}
 
+	credential := splitcredential.New(in.req.CredentialDescriptor)
 	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO users (id, email, username, password_hash, email_verified, age_verified, age_acknowledged_at, setup_completed_at, terms_accepted_at, privacy_accepted_at)
-		 VALUES ($1, NULL, $2, $3, FALSE, $4, $5, $6, $7, $8)`,
+		`INSERT INTO users (id, email, username, password_hash, email_verified, age_verified, age_acknowledged_at, setup_completed_at, terms_accepted_at, privacy_accepted_at,
+		                    credential_protocol, credential_descriptor, credential_generation)
+		 VALUES ($1, NULL, $2, $3, FALSE, $4, $5, $6, $7, $8, $9, NULLIF($10, ''), $11)`,
 		in.userID, in.username, in.passwordHash, ageVerified, ageAckAt, setupCompletedAt, termsAt, privacyAt,
+		credential.Protocol, in.req.CredentialDescriptor, credential.Generation,
 	); err != nil {
 		return err
 	}

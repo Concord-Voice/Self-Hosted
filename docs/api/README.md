@@ -51,6 +51,7 @@ npx @redocly/cli lint docs/api/admin-metrics.openapi.yaml
 ## Public Authentication Flow
 
 1. **Register** or **Login** creates a logical login family and refresh session and returns `access_token` plus its `session_id`. A login response that mints a session sets `X-Concord-Session-Issued: true`. It exposes that exact row as `X-Concord-Session-ID`, so a client can clean up even when a successful response body is malformed.
+   An app that never sends the password reads `POST /auth/credential-settings` first and then logs in with `auth`, `legacy_proof` and `nonce` ([ADR-0051](../adr/0051-nonmedia-e2ee-context-and-credential-domains.md)). For a legacy account the login answers `credential_upgrade` and no session; the app sends `POST /auth/credential-upgrade` and logs in again.
 2. Pass `Authorization: Bearer <access_token>` on protected endpoints.
 3. **Refresh** with the HttpOnly `refresh_token` cookie, or `X-Refresh-Token` for non-browser clients. Rotation returns the successor `session_id` and the replaced `previous_session_id`, retaining the same family through normal and grace recovery. Clients must accept the result only for that exact lineage.
 4. **Logout** selects explicit `X-Refresh-Token`, then `X-Session-ID` authorized by its owning bearer or exact refresh cookie, then the cookie alone. With no selected target, a valid bearer may select its live family. Invalid explicit targets refuse without fallback. Logout terminalizes the whole selected family, including rotating predecessor/successor SIDs. Explicit credentials never clear an ambient cookie; cookie cleanup still requires the exact matched row. An unrelated bearer family survives selection of another family.
@@ -94,7 +95,7 @@ bound to those operation definitions rather than duplicating them here.
 
 A boolean `email_phone_hardened` in `GET /mfa/status` signals support for independent settings. Use `POST /mfa/email-sms/disable` with `method` set to `email` to keep the verified phone. Older servers can remove both. Use `PUT /mfa/recovery-hardened` with `scope` set to `email_phone` and the desired `enabled` value to pair or separate the factors. Both changes require the usual settings verification. Enabling pairing requires both factors to be eligible for sign-in, plus an authenticator app or security key that is not reserved for recovery, so that the user can still sign in when phone delivery is unavailable. Recovery also requires both while paired. Turning off pairing restores the independent recovery preference, even if delivery is unavailable. The `recovery_hardened` response reports the effective recovery requirement. It never implies paired sign-in.
 
-While paired, the server returns `409 Conflict` if you try to remove either method, reserve either for recovery only, lower the recovery requirement, or reserve or remove the last authenticator app or security key available for sign-in. Turn off pairing before making those changes.
+While paired, the server returns `409 Conflict` if you try to remove either method, reserve either for recovery only, lower the recovery requirement, or reserve or remove the last authenticator app or security key available for sign-in. Turn off pairing before making those changes. That still does not let you remove the account's only authenticator app or security key: the server always answers `409` with `inline_factor_required: true`, so add another one first.
 
 When the server offers `email_phone`, present one choice alongside the other offered methods. Request an email code at `POST /auth/mfa/email/send` and verify it at `POST /auth/mfa/verify` with method `email_phone`. The response `{"mfa_required":true,"next_method":"sms"}` means the challenge is still open. Keep its token, choose an offered route from `phone_mfa` and call `POST /auth/mfa/phone/send`. Verify the phone code with method `sms` and the same token. A different eligible method can still complete the challenge. Use `default_method` only when offered.
 
@@ -135,9 +136,9 @@ the counts below can count the same operation twice.
 
 | Tag | Ops | Representative paths | Auth |
 | --- | ---: | --- | --- |
-| Auth | 31 | `/auth/{register,login,refresh,logout,ws-ticket}`, `/auth/register/*`, `/auth/recovery/*`, `/auth/sso/{provider}/*`, `/auth/mfa/{verify,email/send}`, `/auth/passkey/{begin,finish}`, `/auth/backup-email/remove/*` | Mixed — public (rate-limited), refresh cookie or `X-Refresh-Token`, MFA challenge token, Bearer for `ws-ticket` |
+| Auth | 33 | `/auth/{register,login,refresh,logout,ws-ticket}`, `/auth/credential-{settings,upgrade}`, `/auth/register/*`, `/auth/recovery/*`, `/auth/sso/{provider}/*`, `/auth/mfa/{verify,email/send}`, `/auth/passkey/{begin,finish}`, `/auth/backup-email/remove/*` | Mixed — public (rate-limited), refresh cookie or `X-Refresh-Token`, MFA challenge token, Bearer for `ws-ticket` |
 | MFA | 45 | `/mfa/{status,totp/*,webauthn/*,backup-codes/*,trusted-devices/*,recovery-*,backup-email,backup-emails*,email-target,email-sms/*}` | Bearer |
-| Users | 27 | `/users/me`, `/users/me/{keys,password,preferences,link-preview-policy,security,saved-gifs,sso-identities,friend-organization,email/*}`, `/users/me/keys/enrollment`, `/users/me/keys/enrollment/challenge`, `/users/search`, `/users/{user_id}/{profile,public-key,friend-request-eligibility}` | Bearer |
+| Users | 28 | `/users/me`, `/users/me/{keys,password,preferences,link-preview-policy,security,saved-gifs,sso-identities,friend-organization,email/*}`, `/users/me/keys/enrollment`, `/users/me/keys/enrollment/challenge`, `/users/me/credential-upgrade/ticket`, `/users/search`, `/users/{user_id}/{profile,public-key,friend-request-eligibility}` | Bearer |
 | Sessions | 4 | `/sessions`, `/sessions/{id}`, `/sessions/{revoke-all,revocation-mode}` | Bearer |
 | Servers | 26 | `/servers`, `/servers/{id}`, `/servers/unread-status`, `/servers/{id}/{roles,roles/{role_id},roles/reorder,permissions,audit-log,entitlements,mute-states,transfer-ownership}`, `/ownership/reverse/{token}` | Bearer |
 | Directory | 7 | `/directory/servers`, `/servers/{id}/directory`, `/servers/{id}/directory/rotate-invite`, `/admin/directory/servers/*` | Mixed — public directory search, Bearer (`Manage Server` + MFA) for listing management, Admin token for moderation |
@@ -188,6 +189,8 @@ http://localhost:8080/admin/api/v1
 ```http
 POST /api/v1/auth/register
 POST /api/v1/auth/login
+POST /api/v1/auth/credential-settings
+POST /api/v1/auth/credential-upgrade
 POST /api/v1/auth/logout
 POST /api/v1/auth/refresh
 POST /api/v1/auth/ws-ticket        # Protected (Bearer + verified email)

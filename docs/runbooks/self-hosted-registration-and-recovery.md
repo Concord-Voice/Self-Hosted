@@ -47,7 +47,7 @@ Unknown login identifiers execute constant-cost dummy Argon2id work and rate-lim
 No-email accounts retain full E2EE and MFA protection. Local recovery never disables MFA and never bypasses E2EE key wrapping:
 
 ```bash
-control-plane admin issue-user-recovery --username <name> --ttl 15m
+docker exec concordvoice-control-plane ./main admin issue-user-recovery --username <name> --ttl 15m
 ```
 
 - Stores only the SHA-256 digest in `local_recovery_tokens` (migrations `000285`–`000286`), bound to `users.credential_epoch` and capped at `1h` TTL.
