@@ -49,6 +49,8 @@ var agentRefusals = map[string]bool{
 	"peer_forbidden": true, "authorization_busy": true, "invalid_authorization": true,
 	"writes_disabled": true, "alerts_not_configured": true,
 	"update_downgrade_refused": true, "running_version_unknown": true,
+	"update_requires_checkout": true, "update_requires_signers": true,
+	"update_check_failed": true,
 }
 
 type serverActionRequest struct {

@@ -36,6 +36,26 @@ and the caller polls the job:
 | `restore` | `{"archive":"concord-backup-<UTC>.tar.gz"}` | `restore <backups>/<archive> --confirm --json` |
 | `update` | `{"tag":"vX.Y.Z"}` | `update --to <tag> --confirm --json` (signed tags only) |
 
+#### Update eligibility
+
+Before the Host Agent starts authorization, it runs the wrapper's fixed local update check. The check does not use the requested tag. It checks that the installation is the root of a Git checkout and that `release-signers` contains a readable SSH key. Only signature verification at update time can authorize a tag.
+
+A package or archive installation has no supported Host Agent update. The Host Agent returns 409 `update_requires_checkout`. Use the verified archive procedure in [Self-host archive update and recovery](selfhost-archive-update.md) for that installation.
+
+A checkout returns 409 `update_requires_signers` if the wrapper cannot read a public key from `release-signers`.
+Check for a missing or unreadable file, a symbolic link, or a file that is not a regular file.
+An empty file, comments alone or keys that fail SSH parsing also cause this refusal.
+Obtain verified release keys from the release publisher.
+Do not use the requested tag, remote response or downloaded archive to establish trust.
+
+The agent returns 409 `update_check_failed` if the wrapper check fails, times out or returns oversized or unrecognized output.
+Check that the Host Agent and wrapper come from the same release.
+
+An initial refusal prevents the WebAuthn prompt.
+The agent checks again before it consumes the proof and at job admission.
+A refusal at any of these checks does not create a job or consume the hourly backup interval.
+A backup remains available unless an earlier backup or update already used that interval.
+
 - Only one write runs at a time; another gets 409 `write_in_progress`.
   Reads keep working while it runs. The lock covers only the agent: do not
   run `concord-selfhost` by hand while the console runs a write.
@@ -47,8 +67,9 @@ and the caller polls the job:
   takes only a tag shaped like `vX.Y.Z`; the CLI then refuses any tag that is
   not signed by a release key. Any other field, a body on an action that
   takes none, or a body over 1 KiB gets 400.
-- `update` never moves the host to an older release. The agent compares the
-  tag with the install's `VERSION` file and refuses an older tag with 409
+- `update` checks local eligibility before authorization and admission. It
+  never moves the host to an older release. The agent compares the tag with
+  the install's `VERSION` file and refuses an older tag with 409
   `update_downgrade_refused`. If it cannot read `VERSION`, it refuses with
   409 `running_version_unknown`. To roll back on purpose, run
   `concord-selfhost` as root on the host (see [Break-glass](#break-glass)).
@@ -112,17 +133,18 @@ of 30 requests per minute per client address; more get 429 `rate_limited`.
 | `GET /admin/api/v1/server/jobs` | `/v1/jobs` |
 | `GET /admin/api/v1/server/jobs/<id>` | `/v1/jobs/<id>` |
 | `GET /admin/api/v1/server/backups` | `/v1/backups` |
-| `POST /admin/api/v1/server/stepup` | none: starts a WebAuthn check |
+| `POST /admin/api/v1/server/stepup` | `/v1/authorizations` |
 | `POST /admin/api/v1/server/actions/<action>` | `/v1/actions/<action>` |
 
 ### Console write actions
 
-1. Every action starts a fresh, user-verified WebAuthn ceremony in the Host
-   Agent. Its root-owned authorizer store supplies the administrator's
-   credential; the control plane cannot substitute a credential from its
-   database.
+1. Each eligible write requires a new WebAuthn challenge and user verification.
+   The Host Agent reads the administrator's credential from its root-owned
+   authorizer store. The control plane cannot substitute a credential from
+   its database.
 2. The console sends the normalized action and, for update or restore, its
-   tag or archive to begin the ceremony. The agent returns a one-use handle
+   tag or archive to begin the ceremony. For an update, the Host Agent checks
+   eligibility before it issues the challenge. The agent returns a one-use handle
    and assertion options. The handle is bound to that administrator, action
    and exact arguments as the agent recorded them at begin time, expires after
    two minutes, and is spent before the assertion is checked. A retry always
@@ -130,10 +152,12 @@ of 30 requests per minute per client address; more get 429 `rate_limited`.
    the action, not to what the user sees: the authenticator shows the relying
    party, not the action. Login and host actions use the same keys and the
    same root-owned sign counter for each key.
-3. The console then submits only the handle and assertion. The agent executes
-   the normalized arguments stored at begin time after it verifies the
-   assertion, persists the authenticator counter, and durably records the
-   admission.
+3. The console sends the action arguments again, with the handle and
+   assertion in `stepup`. The control plane checks the administrator, action
+   and arguments against the one-use binding. It forwards only the handle and
+   assertion to the agent. The agent uses the arguments it stored at the start
+   of the ceremony. Before execution, it verifies the assertion, saves the
+   authenticator counter and records the admission.
 4. Every begin and action attempt writes a `server_write` audit
    row with the action, tag or archive, whether a step-up passed, the job id
    when one started, and the reason for a refusal. Step-up begins carry
@@ -144,11 +168,16 @@ of 30 requests per minute per client address; more get 429 `rate_limited`.
    agent did. When the agent may have started a job but its answer was lost,
    the row says `"may_have_started": true`; check `/server/jobs`. Unlike
    reads, these rows also emit a privileged-action security event.
-5. Refusals: 403 `stepup_required`, `stepup_failed` or `stepup_unavailable`
-   (no enrolled key), 400 `invalid_request`, 404 `unknown_action`, 503
-   `audit_unavailable` or `agent_unavailable`, 500 `internal_error`. The
-   agent's own refusals (for example 409 `write_in_progress`) pass through
-   with its code; anything else from the agent becomes 502 `agent_error`. Job
+5. A missing proof returns 403 `stepup_required`. A mismatched binding
+   returns 400 `stepup_binding_mismatch`. An invalid request returns 400
+   `invalid_request`. An unknown write action returns 404 `unknown_action`.
+   Known agent refusals keep their HTTP status and code, including 409
+   `update_requires_checkout`, `update_requires_signers`, `update_check_failed`
+   and `write_in_progress`. If the agent returns no recognized code at
+   authorization begin, the control plane maps 403 to `stepup_failed` and
+   429 or 503 to `stepup_unavailable`. Other errors include 503
+   `audit_unavailable` or `agent_unavailable`, 500 `internal_error`
+   and 502 `agent_error`. Job
    polls answer 400 `invalid_request`, 404 `unknown_job`, 502 `agent_error`
    or 503 `agent_unavailable`. The console shows a plain message for each
    refusal code. On an appliance-managed host, jobs, job polls
@@ -157,8 +186,8 @@ of 30 requests per minute per client address; more get 429 `rate_limited`.
 
 The Server page's Actions panel uses these routes. It has buttons for start,
 stop, restart and back up, a release-tag field for update and a backup picker
-for restore. It asks for the security key before all six write actions,
-follows the running job every 5 seconds, shows its output and lists recent
+for restore. It asks for the security key only after the agent issues a challenge.
+It follows the running job every 5 seconds, shows its output and lists recent
 jobs. While a job runs the buttons are disabled. The panel checks the jobs list
 every 30 seconds, so a job started in another tab or by another admin locks
 them too. A rate-limited or failed poll is retried; it does not drop the job. On an
@@ -239,7 +268,7 @@ sudo systemctl restart concord-agent
 Later imports, revocations and counter updates take effect without a restart,
 because the agent reads the file on every check.
 
-Then have the imported administrator begin a host write from the Admin Console.
+Then have the imported administrator begin an eligible host write from the Admin Console.
 It must reach the WebAuthn authorization prompt rather than report
 `authorizer_unavailable`; only complete the action if it is an intended host
 operation. While the Host Agent overlay is active, admin WebAuthn login also
