@@ -12,6 +12,7 @@ import (
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/securityevent"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 )
 
@@ -88,6 +89,8 @@ func TestTOTPRevealAndRotate_EmailTheOwner(t *testing.T) {
 	h := iuHandler(db, iuNewTestRedis(t), kr)
 	smtp := startMockEmailSMTP(t)
 	h.SetEmailService(smtp.service(t))
+	events := &passkeyEventRecorder{}
+	h.SetSecurityEvents(events)
 	userID, secret, codes := busyBackupUser(t, db, kr)
 	mail := func(n int32, subject string) {
 		t.Helper()
@@ -110,6 +113,11 @@ func TestTOTPRevealAndRotate_EmailTheOwner(t *testing.T) {
 	w = rrFinish(h, userID, begun, iuTOTPCode(t, secret))
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	mail(2, "Your Concord authenticator app was rotated")
+
+	last := events.events[len(events.events)-1]
+	require.Equal(t, securityevent.ReasonFactorRotated, last.ReasonCode)
+	require.Equal(t, securityevent.SeverityMedium, last.Severity, "a backup code approved it")
+	require.Equal(t, securityevent.SeverityInformational, totpRotateSeverity("totp"))
 }
 
 // A Commit error does not prove a rollback, so finish bumps the permission

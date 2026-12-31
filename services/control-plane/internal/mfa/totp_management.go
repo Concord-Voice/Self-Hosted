@@ -842,6 +842,16 @@ func totpRotateAuthMethod(proof string) securityevent.AuthMethod {
 	return securityevent.AuthTOTP
 }
 
+// totpRotateSeverity rates a replacement approved without the old app or a
+// security key higher: that is also how an account takeover would look.
+func totpRotateSeverity(proof string) securityevent.Severity {
+	switch proof {
+	case "email", "phone", "backup_code":
+		return securityevent.SeverityMedium
+	}
+	return securityevent.SeverityInformational
+}
+
 // spendTOTPRotateChallenge deletes the code that approved this request. The
 // phone operation was consumed by the transaction, so its key only needs
 // tidying. The emailed code lives in Redis alone: of two requests that carry
@@ -1247,7 +1257,7 @@ func (h *Handler) TOTPRotateFinish(c *gin.Context) {
 	}
 
 	h.delBestEffort(ctx, "Could not clear a finished TOTP rotation", userID, fmt.Sprintf(redisKeyTOTPRotate, userID, req.RotationID), attemptsKey)
-	h.emitHTTPEvent(c, securityevent.Event{EventType: securityevent.EventMFA, Outcome: securityevent.OutcomeSuccess, Severity: securityevent.SeverityInformational, ReasonCode: securityevent.ReasonFactorRotated, AuthMethod: totpRotateAuthMethod(pending.Proof)})
+	h.emitHTTPEvent(c, securityevent.Event{EventType: securityevent.EventMFA, Outcome: securityevent.OutcomeSuccess, Severity: totpRotateSeverity(pending.Proof), ReasonCode: securityevent.ReasonFactorRotated, AuthMethod: totpRotateAuthMethod(pending.Proof)})
 
 	h.sendTOTPSecurityAlert(ctx, userID,
 		"Your Concord authenticator app was rotated",
