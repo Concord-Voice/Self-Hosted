@@ -30,10 +30,15 @@ belongs in it, and write it if the section has none. Do not edit the
 
 ## [Prerelease]
 
-This release fixes two rare problems with attachments.
+An authenticator app can now be replaced without turning MFA off, also with a backup code if the app is lost.
+
+### Added
+
+- **Security:** Added replacement of an authenticator app without turning MFA off, through `POST /api/v1/mfa/totp/rotate/{send-code,begin,finish}`. It takes the password and a passkey or security key, or, on an account that has neither, the password and the current code, a backup code, or an enabled email or phone code. The old app works until the new one is confirmed. Also added a name and use times for the authenticator app (migration `000290`, `PATCH /api/v1/mfa/totp`), `POST /api/v1/mfa/totp/reveal` (password and current code), one registration for passkeys and security keys (`allow_passkey_login`), and `POST /api/v1/mfa/webauthn/register/fallback`, which continues a passkey registration as a security key once. Replacing or revealing the authenticator app emails the account. The steps in 0.7.0 for swapping your only factor are no longer needed for an authenticator app.
 
 ### Fixed
 
+- **Accounts:** a wrong code when you confirm a new primary email or verify a backup email is now refused with status 400 instead of 401. The apps took the 401 for an ended session, sent the code a second time, and could sign you out after two wrong codes in a row.
 - **Attachments:** An uploaded file could lose its content when the database saved it but the reply to the server was lost, or when the app finished the same upload twice. The server now keeps the content, and the daily cleanup removes it if the file was not saved.
 - **Attachments:** Deleting a server while a member deleted one of their files in it could make one of the two fail. They now wait for each other.
 
