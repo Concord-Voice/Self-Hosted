@@ -101,4 +101,10 @@ const (
 	// EventServerWrite marks an admin asking the host agent to run a write
 	// action (#188), whether it started, was refused or failed.
 	EventServerWrite = "server_write"
+	// EventAgeAccountReenabled marks an authorized operator re-enabling an
+	// age-disabled user account (#62), or a denied/failed attempt to do so.
+	EventAgeAccountReenabled = "age_account_reenabled"
+	// EventServiceInvite marks issuing, revoking, or changing service-admission
+	// invites or service roles (Self-Hosted#115). Never stores plaintext codes.
+	EventServiceInvite = "service_invite"
 )

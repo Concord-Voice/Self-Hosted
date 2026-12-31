@@ -13,8 +13,9 @@
 #     (ReDoS on patterns with several `**`, affects <=12.0.4) and needs Python >=3.11.5, through bracex)
 # The read-only PR compatibility job installs the proposed lock and tests rule paths, CLI
 # exclusions and a bounded multi-star match. This is not exhaustive compatibility proof.
-# The protected run installs main's copy, so a change reaches it only after it merges and the
-# protected reusable workflow pin is updated. Drop an override once semgrep permits a fixed version.
+# The protected run installs main's copy, so a change reaches it as soon as it merges. For a new
+# semgrep version, the pinned workflow must accept it first: docs/ci/protected-scan-revision.md,
+# "Semgrep version bump". Drop an override once semgrep permits a fixed version.
 # Lines may only be comments, name==version [; marker] pins and --hash lines; the install step
 # refuses any other line in both runs.
 #

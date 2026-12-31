@@ -71,6 +71,17 @@ For network layout and settings, see the [architecture](../architecture.md) and 
 
 Start with the tested host and software in [Fresh installation](#fresh-installation). The packaged preflight checks operating system, Docker and Compose versions, CPU, memory, disk, log rotation and available ports.
 
+### Environment and secret requirements
+
+Both the control plane and media plane default `ENVIRONMENT` to `production` when unset. Secret guards run in **every** environment except explicit `development` or `test` (including `staging`, `prod`, `production`, and empty values):
+
+- `JWT_SECRET` and `TURN_SECRET`: at least 32 bytes; example/placeholder values are refused.
+- `DATABASE_URL` password (unless using `passfile=`), `REDIS_URL` password (in `legacy` mode), and `STORAGE_SECRET_KEY`: at least 16 bytes; example/placeholder values are refused.
+- `MFA_ENCRYPTION_KEY`: 64 hexadecimal characters (32 decoded bytes) and not all zeros.
+- `REDEMPTION_ADMIN_TOKEN` and `DIRECTORY_ADMIN_TOKEN`: at least 32 characters when set.
+
+Generate unique values with `openssl rand -hex 32`. See `.env.example` for the full list of variables.
+
 ## Firewall and Docker publish boundary
 
 Review the port list printed by the packaged installer against the host firewall, provider firewall and NAT for each address family you expose. Keep the database, Redis and NATS without published host ports. The API and media signaling listeners on ports 8080 and 3000 should listen on loopback.
@@ -95,6 +106,40 @@ The last command must show both ranges. If the host already reserves other ports
 
 Before public use, check the intended DNS records and permitted and forbidden listeners from a separate network. Use the [manual public-host checklist](selfhost-public-acceptance.md#manual-public-host-lane) for the external checks.
 
+### Check the proxy logs
+
+The supplied nginx virtual hosts log these four fields, for example:
+
+```text
+2026-12-30T06:08+00:00 route=api status=200 latency=lt_100ms
+```
+
+They write no address, path, header or account, and they discard nginx error lines, because those quote the request. Health checks and blocked scanner paths are not logged. A request from a known scanner can be in both `scanner.log` and `access.log`. A WebSocket is logged when it closes.
+
+`status=502` or `status=504` means that nginx could not reach a service in time, or that the control plane reported a failed dependency. `route=signaling` is the media plane. If a request reached the control plane, its [request log](../architecture.md#routine-control-plane-output) shows the route. If that log has no matching line, check that the service is running.
+
+If you use the Admin Console virtual host, update both files together. Each file uses log variables that the other version does not have, so `nginx -t` fails when only one is new. `concord-ctl.sh nginx-reload` replaces both and restores the old files if the test fails. If you copy files by hand and the test fails, put the old file back: nginx cannot restart with a file that fails the test.
+
+After you update the virtual hosts and reload nginx, count all lines, the lines that do not have this shape, and the error lines that name a client:
+
+```bash
+sudo sh -c 'cd /var/log/nginx && zcat -f *access.log* scanner.log*' | awk '
+  !/^[0-9T:-]+(Z|[+-][0-9:]+) route=(auth|websocket|signaling|upload|updates|api|admin_api|admin_ui|acme|unmatched) status=[0-9]+ latency=(lt_100ms|100ms_to_1s|1s_to_5s|ge_5s)$/ { other++ }
+  END { print "all lines:", NR; print "not this shape:", other + 0 }'
+sudo sh -c 'cd /var/log/nginx && zcat -f error.log*' | grep -c 'client:' | sed 's/^/error lines with a client: /'
+```
+
+The count of all lines must be more than `0`. The other two must be `0` once files from before the change are gone. Lines from an older version still hold paths and, for the Admin Console, addresses and account names. Copies that you forward or back up do too.
+
+Delete the old files when you no longer need them, and within 45 days of the oldest entry. After you delete a file that nginx still writes to, run `sudo systemctl reload nginx`. Otherwise nginx keeps the old data on disk and writes new lines to a file that you cannot see.
+
+New lines in the old format have two possible causes:
+
+- **An nginx worker from before the reload.** It keeps its open WebSocket connections and writes the old format when they close. Wait and check again, or restart nginx, which disconnects those users.
+- **Another site on this nginx.** The distribution's default site is a common source: it logs addresses and full request lines for any host name that Concord Voice does not serve, and for requests that nginx rejects before it reads the host name. Remove `/etc/nginx/sites-enabled/default` once the Concord Voice virtual host is installed, or set `access_log off;` and `error_log /dev/null;` in it.
+
+A line with `route=admin_api` or `route=admin_ui` and status `301` or `444` is a redirect or a refused host name. It is not an administrator action.
+
 ## Object storage (bundled or BYO S3)
 
 The acceptance run used bundled storage. If you choose your own S3-compatible storage, verify connectivity and your storage backup and recovery separately.
@@ -104,7 +149,7 @@ The acceptance run used bundled storage. If you choose your own S3-compatible st
 ### Check media startup
 
 When you run `concord-selfhost up` or restore a backup, the wrapper uses GNU Coreutils
-`timeout` to limit the media-plane Compose start to 300 seconds. It allows
+`timeout` to limit the media-plane Compose start to 900 seconds. It allows
 10 seconds for termination and up to 6 seconds for a status query.
 This limit applies to that start step. It excludes image builds, the rest
 of the restore and separate readiness checks. Docker can continue work after
@@ -174,6 +219,16 @@ The update from v0.5.0 to v0.6.0, and the rollback to v0.5.0 with its backup, [p
 
 - `UPLOAD_MAX_SIZE` is now enforced as written, as the largest file each user can send: whole bytes, from `1048576` (1 MiB) to `4294967296` (4 GiB). The control plane refuses to start on any other value. Leave it unset for the 1 GiB default. Update `docker-compose.yml` together with the images, because the old file always passes `26214400`, which would now limit files to 25 MiB.
 - Concord Desktop older than 0.4.4 can no longer send channel or conversation encryption keys. Ask people who use it to update.
+
+For v0.7.2, do or check these things first:
+
+- Keep a rollback point: a backup plus a copy of the NATS volume ([how](selfhost-backup-restore.md#before-the-update-keep-a-rollback-point)). After v0.7.2 has started once, v0.6.0 refuses to start on that database. The only way back is to restore the rollback point on v0.6.0 in a fresh database, which loses everything newer ([migration 000289](selfhost-backup-restore.md#migration-000289-sign-in-without-the-password)).
+- Provision the broker once as root, with the command that `up` prints (see [Broker authentication](#broker-authentication)).
+- Ask everyone to update to Concord Desktop 0.7.0 and the matching phone app. An account moves to the new sign-in the first time it signs in with one of them. It is then signed out on every device, and older apps can no longer sign in to it.
+- Check your secrets against the [secret requirements](#environment-and-secret-requirements). The control plane and the media plane refuse to start with one that is too short or still holds a value from `.env.example`. Two of them need more than an edit of `.env`: a new database password must also be set in PostgreSQL, and a new `MFA_ENCRYPTION_KEY` needs the old one kept until [`mfa-rekey`](phone-mfa.md) finishes. Leave `owner-password-in-secret-file` as it is.
+- New accounts need a one-time invite. See [service admission invites](service-admission-invites.md).
+- If you use phone verification, set up the [restricted record files](phone-mfa.md#restricted-dispatch-evidence) and add the new consent fields to your privacy notice.
+- If accounts are bound to an account authority, keep the four `ACCOUNT_AUTHORITY_*` variables set. The first start stops without them.
 
 ### Trusted proxy gateway provenance
 
@@ -301,3 +356,13 @@ supplies no restart or deployment authorization.
 ## TLS
 
 Run the certificate provisioning command printed by the installer before testing and starting nginx. Keep self-signed certificates on a trusted local network. Before public use, verify certificate issuance, renewal and Desktop system-CA trust separately.
+
+## Service identity and client compatibility descriptor
+
+Control-plane exposes the public pre-auth endpoint `GET /api/v1/service/descriptor` (rate-limited at 30 req/min/IP, `Cache-Control: no-store`). Existing `/api/v1/client/config` and `/api/v1/server/capabilities` remain available for older clients.
+
+Optional environment variables (soft-defaulted; invalid non-empty values fail startup):
+
+- `SERVICE_DISPLAY_NAME`: operator-chosen display name (1–64 chars, no control or bidi characters; default `"Concord Voice"`). Shown alongside the canonical origin; never grants trust.
+- `CLIENT_MIN_IPC_CONTRACT`: optional minimum Desktop IPC contract (`0..1000000`, default `0` = unenforced). Distinct from SaaS's `SPA_IPC_CONTRACT`.
+- `CLIENT_MIN_SPA_VERSION`: optional minimum stable `X.Y.Z` SPA version (default empty = unenforced).

@@ -559,7 +559,7 @@ func TestUpdateRevocationMode_RevokedActorCannotResetAllowance(t *testing.T) {
 	hook, hookedDB := stmthook.Open(t)
 	rig.handler.db = hookedDB
 	rig.router.PUT("/api/v1/sessions/revocation-mode", rig.handler.UpdateRevocationMode)
-	hook.Arm([]string{`SELECT email, password_hash FROM users WHERE id = $1`}, func() error {
+	hook.Arm([]string{`SELECT password_hash FROM users WHERE id = $1`}, func() error {
 		_, err := auth.RevokeAllRefreshTokens(context.Background(), rig.db, rig.user, auth.RevokeAllRefreshTokensOptions{})
 		return err
 	}, nil)

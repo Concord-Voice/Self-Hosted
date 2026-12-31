@@ -60,7 +60,7 @@ func TestPrepareAccountErasure_ExhaustedMFABudgetDoesNotReservePassword(t *testi
 		require.Equal(t, http.StatusTooManyRequests, stepErr.Status)
 	}
 
-	require.False(t, ts.Redis.Exists(ctx, "login_attempts:"+user.Email).Val() > 0,
+	require.False(t, ts.Redis.Exists(ctx, "login_attempts:uid:"+user.ID).Val() > 0,
 		"an MFA-budget denial must not reserve an unchecked password guess")
 	login := ts.DoRequest(http.MethodPost, "/api/v1/auth/login", map[string]string{
 		"email": user.Email, "password": user.Password,
@@ -410,6 +410,11 @@ func TestEmailVerified_ReadsTheAccountFlag(t *testing.T) {
 	got, err = service.EmailVerified(ctx, unverified.ID)
 	require.NoError(t, err)
 	assert.False(t, got)
+	_, err = ts.DB.Exec(`UPDATE users SET email = NULL WHERE id = $1`, unverified.ID)
+	require.NoError(t, err)
+	got, err = service.EmailVerified(ctx, unverified.ID)
+	require.NoError(t, err)
+	assert.True(t, got, "an account with no address has nothing to confirm")
 	_, err = service.EmailVerified(ctx, uuid.NewString())
 	require.Error(t, err, "an unknown account is an error, not an unverified address")
 }

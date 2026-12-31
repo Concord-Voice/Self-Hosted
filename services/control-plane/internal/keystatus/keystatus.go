@@ -48,6 +48,10 @@ func (s Status) Bound() bool {
 // unenrolled. The reads take no lock on the binding.
 const Select = "COALESCE(b.status, 'unenrolled')"
 
+// ErrPending is the refusal of a credential upgrade while an enrollment is
+// pending: its evidence covers the credential epoch that the upgrade replaces.
+var ErrPending = errors.New("keystatus: a key enrollment is pending")
+
 // ErrBound is the refusal of a key change while the key is bound.
 var ErrBound = errors.New("keystatus: the key is bound to an authority enrollment")
 
@@ -95,6 +99,23 @@ func RefuseIfBoundTx(ctx context.Context, tx *sql.Tx, userID string) error {
 // pre-check that only refuses; the transaction must check again.
 func RefuseIfBound(ctx context.Context, db *sql.DB, userID string) error {
 	return refuseIfBound(db.QueryRowContext(ctx, statusSQL, userID))
+}
+
+// RefuseIfPendingTx reads the binding FOR SHARE in tx and returns ErrPending
+// while an enrollment is pending.
+func RefuseIfPendingTx(ctx context.Context, tx *sql.Tx, userID string) error {
+	var status Status
+	err := tx.QueryRowContext(ctx, statusForShareSQL, userID).Scan(&status)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return nil
+	case err != nil:
+		return fmt.Errorf("keystatus: read the binding: %w", err)
+	case status == Pending:
+		return ErrPending
+	default:
+		return nil
+	}
 }
 
 func refuseIfBound(row *sql.Row) error {

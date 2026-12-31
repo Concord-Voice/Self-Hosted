@@ -12,7 +12,7 @@ import (
 // routes shared would let a token minted for one be spent on the other.
 func TestPurposes_ClosedSet(t *testing.T) {
 	all := Purposes()
-	require.Len(t, all, 63, "one purpose per consumer route; update the table and this count together")
+	require.Len(t, all, 66, "one purpose per consumer route; update the table and this count together")
 
 	seen := map[Purpose]bool{}
 	for _, p := range all {
@@ -37,6 +37,8 @@ func TestPurposes_ClosedSet(t *testing.T) {
 	// (#3455), so their wire spelling is pinned here as well as there.
 	require.Equal(t, Purpose("messages.delete"), PurposeMessageDelete)
 	require.Equal(t, Purpose("messages.edit"), PurposeMessageEdit)
+	require.Equal(t, Purpose("dm.expiration"), PurposeDMExpiration)
+	require.Equal(t, Purpose("dm.group_delete"), PurposeDMGroupDelete)
 	require.Equal(t, Purpose("dm.message_delete"), PurposeDMMessageDelete)
 	require.Equal(t, Purpose("dm.message_edit"), PurposeDMMessageEdit)
 	require.Equal(t, Purpose("messages.channel_purge"), PurposeChannelPurge)
@@ -109,7 +111,7 @@ func TestGraceEligiblePurposes_ClosedSet(t *testing.T) {
 		PurposeServerBillingCheckout, PurposeServerBillingCancel,
 		PurposeServerAfterburnerPoolCreate, PurposeServerAfterburnerPoolCancel,
 		// The own-rule-only and settings routes are outside D-2 entirely.
-		PurposeDMClear, PurposeDMPurge, PurposeTOTPDisable, PurposePhoneEnrollment, PurposePhoneDisable, PurposePasswordChange,
+		PurposeDMClear, PurposeDMPurge, PurposeDMExpiration, PurposeDMGroupDelete, PurposeTOTPDisable, PurposePhoneEnrollment, PurposePhoneDisable, PurposePasswordChange,
 		PurposeAccountErase, PurposeWebAuthnDelete, PurposeSSOUnlink, PurposeSSOTrustEnable, PurposeOwnershipTransferConfirm,
 		"", "not.a.purpose",
 	} {

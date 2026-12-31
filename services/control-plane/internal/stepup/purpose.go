@@ -49,6 +49,7 @@ const (
 	// one helper (verifyStepUpWithLockedUser) and still take one purpose each.
 	PurposePasswordChange    Purpose = "account.password_change"
 	PurposeE2EEKeyReset      Purpose = "account.e2ee_key_reset"
+	PurposeCredentialUpgrade Purpose = "account.credential_upgrade"
 	PurposePurgeFenceDisable Purpose = "privacy.purge_fence_disable"
 	PurposeAccountErase      Purpose = "privacy.account_erase"
 	PurposeSSOUnlink         Purpose = "account.sso_unlink"
@@ -66,9 +67,13 @@ const (
 
 	// internal/dm. PurposeDMMessageDelete confirms a DM message delete past the
 	// delete-rate soft-lock (#3455); PurposeDMMessageEdit confirms a DM message
-	// edit once the message is past the edit grace window.
+	// edit once the message is past the edit grace window; PurposeDMExpiration
+	// confirms destructive DM expiration policy transitions; PurposeDMGroupDelete
+	// confirms permanent group DM deletion.
 	PurposeDMPurge         Purpose = "dm.purge"
 	PurposeDMClear         Purpose = "dm.clear"
+	PurposeDMExpiration    Purpose = "dm.expiration"
+	PurposeDMGroupDelete   Purpose = "dm.group_delete"
 	PurposeDMMessageDelete Purpose = "dm.message_delete"
 	PurposeDMMessageEdit   Purpose = "dm.message_edit"
 
@@ -138,6 +143,7 @@ var allPurposes = [...]Purpose{
 	PurposeRecoveryCircleDelete,
 	PurposePasswordChange,
 	PurposeE2EEKeyReset,
+	PurposeCredentialUpgrade,
 	PurposePurgeFenceDisable,
 	PurposeAccountErase,
 	PurposeSSOUnlink,
@@ -150,6 +156,8 @@ var allPurposes = [...]Purpose{
 	PurposeOwnershipTransferConfirm,
 	PurposeDMPurge,
 	PurposeDMClear,
+	PurposeDMExpiration,
+	PurposeDMGroupDelete,
 	PurposeDMMessageDelete,
 	PurposeDMMessageEdit,
 	PurposeMessageDelete,
@@ -193,6 +201,8 @@ var allPurposes = [...]Purpose{
 // client/desktop/src/renderer/components/Auth/stepUpPurpose.ts mirrors it.
 var ownRulePurposes = [...]Purpose{
 	PurposeDMClear,
+	PurposeDMExpiration,
+	PurposeDMGroupDelete,
 	PurposeDMMessageDelete,
 	PurposeDMMessageEdit,
 	PurposeMessageDelete,

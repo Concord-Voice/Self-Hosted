@@ -59,13 +59,13 @@ func (h *Hub) BroadcastChannelEventToViewers(
 		}
 	}
 	serverMessage := ServerBroadcastMessage{
-		ServerID:                                    serverID,
-		ChannelID:                                   channelID,
-		RequireChannelViewAuth:                      true,
-		serverSubscribersOnly:                       true,
-		exemptUserIDs:                               exempt,
+		ServerID:               serverID,
+		ChannelID:              channelID,
+		RequireChannelViewAuth: true,
+		serverSubscribersOnly:  true,
+		exemptUserIDs:          exempt,
 		serverVoiceRetryOnAuthorizationInvalidation: true,
-		Data:                                        msg,
+		Data: msg,
 	}
 	return h.enqueueServerVoiceBroadcast(ctx, serverMessage)
 }

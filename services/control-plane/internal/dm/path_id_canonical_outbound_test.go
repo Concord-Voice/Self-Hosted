@@ -201,6 +201,9 @@ func TestAddMember_AlternateSpellingUserID_CanonicalPayload(t *testing.T) {
 func TestDeleteGroup_AlternateSpelling_CanonicalWSPayload(t *testing.T) {
 	ts := setupTS(t)
 	admin := ts.CreateTestUser(t, "canondeladmin")
+	_, optErr := ts.DB.Exec(`INSERT INTO privacy_settings (user_id, require_auth_before_purge) VALUES ($1, FALSE)
+		ON CONFLICT (user_id) DO UPDATE SET require_auth_before_purge = FALSE`, admin.ID)
+	require.NoError(t, optErr)
 	member := ts.CreateTestUser(t, "canondelmember")
 	convID := createTestGroup(t, ts, admin, member)
 	conn := dialDMObserver(t, ts, member.ID, convID)

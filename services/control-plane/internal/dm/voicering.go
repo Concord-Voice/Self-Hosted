@@ -219,6 +219,18 @@ func (p *PendingCall) isCurrentLocked() bool {
 	return loaded && stored == p
 }
 
+// isEnding reports whether an accept, decline, cancel or timeout has claimed this
+// ring. The map keeps the ring until that transition's side effects are done. A
+// held lock counts as ending: transitions hold it across database and Redis work,
+// and a read must not wait for that.
+func (p *PendingCall) isEnding() bool {
+	if !p.mu.TryLock() {
+		return true
+	}
+	defer p.mu.Unlock()
+	return p.terminalOwned
+}
+
 func (p *PendingCall) isExpired(now time.Time) bool {
 	return !now.Before(p.RingStartedAt.Add(time.Duration(DefaultRingTimeoutSeconds) * time.Second))
 }
@@ -323,8 +335,13 @@ func (p *PendingCall) tryTerminate() bool {
 func (p *PendingCall) rollbackTerminate() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.isCurrentLocked() {
-		p.terminalOwned = false
+	if !p.isCurrentLocked() {
+		return
+	}
+	p.terminalOwned = false
+	// The timeout fires once and gives up while another transition owns the ring.
+	if p.TimeoutTimer != nil && p.isExpired(time.Now()) {
+		p.TimeoutTimer.Reset(0)
 	}
 }
 

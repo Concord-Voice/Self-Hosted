@@ -12,6 +12,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	dbtest "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
@@ -28,6 +29,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/credepoch"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/loginfamily"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/securityevent"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/splitcredential"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 )
@@ -304,7 +306,7 @@ func TestVerifyPassword_GoodPassword_Succeeds(t *testing.T) {
 
 	// Pre-seed a failure counter so we can verify the success path clears it.
 	require.NoError(t, rig.Redis.Set(
-		context.Background(), "login_attempts:verify@example.test", "3", 0,
+		context.Background(), "login_attempts:"+auth.CanonicalUserLockoutKey(userID), "3", 0,
 	).Err())
 
 	_, err := rig.Handler.VerifyPassword(context.Background(), userID, password)
@@ -312,10 +314,10 @@ func TestVerifyPassword_GoodPassword_Succeeds(t *testing.T) {
 
 	// Counter should be cleared (Get returns redis.Nil when key is absent).
 	_, redisErr := rig.Redis.Get(
-		context.Background(), "login_attempts:verify@example.test",
+		context.Background(), "login_attempts:"+auth.CanonicalUserLockoutKey(userID),
 	).Result()
 	assert.True(t, errors.Is(redisErr, redis.Nil),
-		"successful verify must clear the per-email login_attempts counter")
+		"successful verify must clear the canonical uid login_attempts counter")
 }
 
 // TestVerifyPassword_WrongPassword_IncrementsCounter verifies the bad-password
@@ -336,7 +338,7 @@ func TestVerifyPassword_WrongPassword_IncrementsCounter(t *testing.T) {
 
 	// Counter should be 1 after one failure.
 	v, err := rig.Redis.Get(
-		context.Background(), "login_attempts:wrong@example.test",
+		context.Background(), "login_attempts:"+auth.CanonicalUserLockoutKey(userID),
 	).Result()
 	require.NoError(t, err)
 	assert.Equal(t, "1", v)
@@ -354,7 +356,7 @@ func TestVerifyPassword_PreflightLockout_ReturnsSentinel(t *testing.T) {
 
 	// Simulate the /login lockout having tripped — set the lockout key.
 	require.NoError(t, rig.Redis.Set(
-		context.Background(), "login_lockout:locked@example.test", "1", 0,
+		context.Background(), "login_lockout:"+auth.CanonicalUserLockoutKey(userID), "1", 0,
 	).Err())
 
 	// Even with the CORRECT password, lockout pre-flight wins.
@@ -758,4 +760,32 @@ func TestNormalizeUsername_LowercasesViaAdapter(t *testing.T) {
 
 func (*stubMFAChecker) ValidateRecoveryClaimsTx(context.Context, *sql.Tx, *auth.RecoveryClaims) error {
 	return nil
+}
+
+// Only a legacy account that got a value in the form of an auth text is told
+// that it needs the upgrade.
+func TestVerifyPassword_NamesTheUpgrade(t *testing.T) {
+	rig := newAdapterRig(t)
+	const password = "CorrectHorseBatteryStaple1!" // pragma: allowlist secret
+	legacy := insertAdapterUser(t, rig, "upgrade-legacy@example.test", "upgradelegacy", password)
+	split := insertAdapterUser(t, rig, "upgrade-split@example.test", "upgradesplit", password)
+	hash, err := auth.HashPassword(password)
+	require.NoError(t, err)
+	_, err = rig.DB.Exec(`UPDATE users SET password_hash = $2, credential_protocol = $3, credential_descriptor = $4, credential_generation = 1 WHERE id = $1`,
+		split, hash, splitcredential.Protocol, splitcredential.Descriptor{Realm: uuid.NewString(), Generation: 1}.String())
+	require.NoError(t, err)
+	authText := base64.RawURLEncoding.EncodeToString(make([]byte, 32))
+
+	for name, tc := range map[string]struct {
+		userID, value string
+		upgrade       bool
+	}{
+		"legacy account, auth text":      {legacy, authText, true},
+		"legacy account, wrong password": {legacy, "wrong", false},
+		"split account, wrong auth text": {split, authText, false},
+	} {
+		_, err := rig.Handler.VerifyPassword(t.Context(), tc.userID, tc.value)
+		require.ErrorIs(t, err, auth.ErrInvalidCredentials, name)
+		require.Equal(t, tc.upgrade, errors.Is(err, splitcredential.ErrUpgradeRequired), name)
+	}
 }

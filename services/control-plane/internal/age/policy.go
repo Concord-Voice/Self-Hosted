@@ -45,13 +45,15 @@ type Level2Policy struct {
 type JurisdictionPolicy struct {
 	PolicyVersion           string              `json:"policy_version"`
 	ObligationSchemaVersion string              `json:"obligation_schema_version"`
+	AgePolicy               string              `json:"age_policy,omitempty"`
 	Jurisdictions           []JurisdictionEntry `json:"jurisdictions"`
 	VPNPolicy               VPNPolicy           `json:"vpn_policy"`
 	Level2Policy            Level2Policy        `json:"level_2_policy"`
 }
 
-// BuildPolicy constructs the static jurisdiction policy. Any empty or invalid
-// level2VerifierURL fails closed to action "block" with no verifier_url.
+// BuildPolicy constructs the static jurisdiction policy matching the v1
+// cross-implementation parity fixture. Any empty or invalid level2VerifierURL
+// fails closed to action "block" with no verifier_url.
 func BuildPolicy(level2VerifierURL string) JurisdictionPolicy {
 	level2 := Level2Policy{Action: "block"}
 	if cleaned, err := config.ValidateAgeLevel2VerifierURL(level2VerifierURL); err == nil && cleaned != "" {
@@ -81,8 +83,19 @@ func BuildPolicy(level2VerifierURL string) JurisdictionPolicy {
 	}
 }
 
-func marshalPolicyJSON(level2VerifierURL string) []byte {
-	b, err := json.Marshal(BuildPolicy(level2VerifierURL))
+// BuildPolicyWithMode constructs the static jurisdiction policy with the
+// configured deployment age policy ("enabled" or "disabled").
+func BuildPolicyWithMode(level2VerifierURL, agePolicy string) JurisdictionPolicy {
+	if agePolicy != config.AgePolicyDisabled {
+		agePolicy = config.AgePolicyEnabled
+	}
+	p := BuildPolicy(level2VerifierURL)
+	p.AgePolicy = agePolicy
+	return p
+}
+
+func marshalPolicyJSONWithMode(level2VerifierURL, agePolicy string) []byte {
+	b, err := json.Marshal(BuildPolicyWithMode(level2VerifierURL, agePolicy))
 	if err != nil {
 		// JurisdictionPolicy contains only primitive strings, ints, bools, and slices.
 		panic("age: failed to marshal static jurisdiction policy: " + err.Error())

@@ -18,6 +18,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/collection"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/credepoch"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dmblock"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dmlimits"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/entitlements"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/expiration"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/joinpause"
@@ -1030,6 +1031,28 @@ func dmTopologyBlockedTx(ctx context.Context, q dmRowQuerier, leftID, rightID st
 	return pending, nil
 }
 
+// dmTopologyAnyBlockedTx is dmTopologyBlockedTx for every pair in users, in one
+// statement: a full group has 300 pairs, and its callers hold the users locked.
+func dmTopologyAnyBlockedTx(ctx context.Context, q dmRowQuerier, users []uuid.UUID) (bool, error) {
+	ids := make([]string, len(users))
+	for i, id := range users {
+		ids[i] = id.String()
+	}
+	var blocked bool
+	if err := q.QueryRowContext(ctx, `
+		SELECT EXISTS(
+			SELECT 1 FROM friendships
+			WHERE requester_id = ANY($1::uuid[]) AND addressee_id = ANY($1::uuid[])
+			  AND status = 'blocked'
+		) OR EXISTS(
+			SELECT 1 FROM dm_block_reconciliations
+			WHERE user_a_id = ANY($1::uuid[]) AND user_b_id = ANY($1::uuid[])
+		)`, pq.Array(ids)).Scan(&blocked); err != nil {
+		return false, fmt.Errorf("recheck dm topology blocks: %w", err)
+	}
+	return blocked, nil
+}
+
 func dmTopologyPermittedTx(ctx context.Context, q dmRowQuerier, senderID, targetID string) (bool, error) {
 	blocked, err := dmTopologyBlockedTx(ctx, q, senderID, targetID)
 	if err != nil || blocked {
@@ -1077,16 +1100,12 @@ func dmTopologyPermittedTx(ctx context.Context, q dmRowQuerier, senderID, target
 }
 
 func recheckDMTopologyTx(ctx context.Context, q dmRowQuerier, actor uuid.UUID, users []uuid.UUID) error {
-	for left := range users {
-		for right := left + 1; right < len(users); right++ {
-			blocked, err := dmTopologyBlockedTx(ctx, q, users[left].String(), users[right].String())
-			if err != nil {
-				return err
-			}
-			if blocked {
-				return errDMTopologyBlocked
-			}
-		}
+	blocked, err := dmTopologyAnyBlockedTx(ctx, q, users)
+	if err != nil {
+		return err
+	}
+	if blocked {
+		return errDMTopologyBlocked
 	}
 	for _, target := range users {
 		if target == actor {
@@ -1423,10 +1442,12 @@ func (h *Handler) CreateGroup(c *gin.Context) {
 		return
 	}
 
-	if errMsg := validateGroupMembers(req.UserIDs, userID); errMsg != "" {
+	members, errMsg := normalizeGroupMembers(req.UserIDs, userID)
+	if errMsg != "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": errMsg})
 		return
 	}
+	req.UserIDs = members
 
 	// Group DM creation must honor each target's DM privacy settings — otherwise a
 	// caller can pull a user who has DMs disabled (or restricted to friends/FoF/
@@ -1482,22 +1503,34 @@ func (h *Handler) CreateGroup(c *gin.Context) {
 	c.JSON(http.StatusCreated, gin.H{"conversation": conv})
 }
 
-func validateGroupMembers(userIDs []string, callerID string) string {
+// normalizeGroupMembers returns the canonical, distinct member IDs, so a
+// repeated ID or another spelling of one neither counts twice against the cap
+// nor hides the caller. The string result is the message for a refused list.
+func normalizeGroupMembers(userIDs []string, callerID string) ([]string, string) {
 	if len(userIDs) < 1 {
-		return "At least one other user is required"
+		return nil, "At least one other user is required"
 	}
-	if len(userIDs) > 9 {
-		return "Group DMs are limited to 10 participants"
-	}
-	for _, uid := range userIDs {
-		if _, err := uuid.Parse(uid); err != nil {
-			return "Invalid user ID: " + uid
+	seen := make(map[string]bool, dmlimits.MaxGroupParticipants)
+	members := make([]string, 0, dmlimits.MaxGroupParticipants)
+	for _, raw := range userIDs {
+		id, err := uuid.Parse(raw)
+		if err != nil {
+			return nil, "Invalid user ID: " + raw
 		}
+		uid := id.String()
 		if uid == callerID {
-			return "Cannot include yourself in user_ids"
+			return nil, "Cannot include yourself in user_ids"
 		}
+		if seen[uid] {
+			continue
+		}
+		if len(members) == dmlimits.MaxGroupParticipants-1 {
+			return nil, fmt.Sprintf("Group DMs are limited to %d participants", dmlimits.MaxGroupParticipants)
+		}
+		seen[uid] = true
+		members = append(members, uid)
 	}
-	return ""
+	return members, ""
 }
 
 func (h *Handler) insertGroupConversation(ctx context.Context, name *string, creatorID string, allUserIDs []string, credentialEpoch string) (string, error) {
@@ -1832,8 +1865,8 @@ func (h *Handler) AddMember(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedAddMember})
 		return
 	}
-	if count >= 10 {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Group DM cannot exceed 10 members"})
+	if count >= dmlimits.MaxGroupParticipants {
+		c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("Group DM cannot exceed %d members", dmlimits.MaxGroupParticipants)})
 		return
 	}
 
@@ -1991,7 +2024,7 @@ func (h *Handler) addMemberTx(ctx context.Context, convID, targetUserID, callerU
 	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM dm_participants WHERE conversation_id = $1`, convID).Scan(&count); err != nil {
 		return 0, fmt.Errorf("recheck participant count: %w", err)
 	}
-	if count >= 10 {
+	if count >= dmlimits.MaxGroupParticipants {
 		return 0, dmblock.ErrMembershipChanged
 	}
 	var pendingEjection int
@@ -3753,8 +3786,10 @@ func (h *Handler) liveDMCallEvent(
 		return nil, false
 	}
 	if stored, loaded := pendingDMCalls.Load(convUUID); loaded {
+		// An accepted or ended ring stays in the map until its event is sent. That
+		// event, not this response, tells the client what happened.
 		ring, ok := stored.(*PendingCall)
-		if !ok {
+		if !ok || ring.isEnding() {
 			return nil, false
 		}
 		return liveCallEvent(ring.RingID, ring.CallerUserID, ring.RingStartedAt, time.Time{}), true
@@ -3769,10 +3804,13 @@ func (h *Handler) liveDMCallEvent(
 		// call ended. Rows past the lease window are left over from a lost terminal
 		// event, as in expireStaleDMVoiceParticipants.
 		oldest := time.Now().Add(-DMVoiceCallLeaseTTL).UnixMicro()
-		return nil, !slices.ContainsFunc(participants, func(p dmVoiceParticipant) bool { return p.EventTsUs >= oldest })
+		if slices.ContainsFunc(participants, func(p dmVoiceParticipant) bool { return p.EventTsUs >= oldest }) {
+			return nil, false
+		}
+		return nil, h.markedDMRingEnded(ctx, convUUID)
 	}
 	if lease.RingID == uuid.Nil {
-		return nil, true
+		return nil, h.markedDMRingEnded(ctx, convUUID)
 	}
 	if !lease.Promoted || len(participants) == 0 {
 		return nil, false
@@ -3782,6 +3820,28 @@ func (h *Handler) liveDMCallEvent(
 		return nil, false
 	}
 	return liveCallEvent(lease.CallID, lease.CallerUserID, joinedAt, joinedAt), true
+}
+
+// markedDMRingEnded reports whether the ring in the conversation's shared marker,
+// if any, has a stored row. Pending rings are local to one process, so without
+// that row another process can still own the ring.
+func (h *Handler) markedDMRingEnded(ctx context.Context, convID uuid.UUID) bool {
+	ringID, err := lookupDMPendingVoiceCall(ctx, h.redis, convID)
+	if err != nil {
+		h.log.Warn("Failed to look up the pending DM call marker", "error", err)
+		return false
+	}
+	if ringID == uuid.Nil {
+		return true
+	}
+	var stored bool
+	if err := h.db.QueryRowContext(ctx,
+		`SELECT EXISTS (SELECT 1 FROM dm_messages WHERE id = $1 AND conversation_id = $2)`, ringID, convID,
+	).Scan(&stored); err != nil {
+		h.log.Warn("Failed to look up the marked DM call's row", "error", err)
+		return false
+	}
+	return stored
 }
 
 // --- Personal Thread ---
@@ -5410,12 +5470,6 @@ func (h *Handler) RingDMCall(c *gin.Context) {
 		return
 	}
 	defer rollbackDMVoiceMembershipTx(tx, h.log)
-	if err := MarkDMPendingVoiceCall(c.Request.Context(), h.redis, convUUID, reservationID); err != nil {
-		h.log.Error("Failed to mark pending DM voice call", "error", err,
-			"conversation_id", sanitizeLogValue(convIDStr))
-		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedAuthorize})
-		return
-	}
 	// T1 commits the durable topology effect before either a map claim or a
 	// user-visible invitation. A reset that wins after T1 therefore leaves no
 	// ephemeral ring to retract.
@@ -5445,6 +5499,15 @@ func (h *Handler) RingDMCall(c *gin.Context) {
 	}
 	if len(recipients.calleeIDs) == 0 {
 		c.JSON(http.StatusBadRequest, gin.H{"error": noDMVoiceCalleesError(recipients.isGroup)})
+		return
+	}
+	// Mark only a ring that is about to exist: a marker without a ring or a row keeps
+	// the live call snapshot unknown until it expires. This transaction's conversation
+	// lock keeps retirement out until the marker is visible.
+	if err := MarkDMPendingVoiceCall(c.Request.Context(), h.redis, convUUID, reservationID); err != nil {
+		h.log.Error("Failed to mark pending DM voice call", "error", err,
+			"conversation_id", sanitizeLogValue(convIDStr))
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedAuthorize})
 		return
 	}
 
