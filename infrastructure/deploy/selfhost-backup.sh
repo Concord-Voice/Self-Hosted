@@ -637,7 +637,7 @@ _restore_purge_redis_authority() {
 }
 
 _restore_body() {
-  local archive="$1" stage="$2" release="$3" i staged_env='' digest inherited=false
+  local archive="$1" stage="$2" release="$3" i staged_env='' digest inherited=false grants revokes
   # One read of the archive: only a top-level directory and the known parts as
   # regular files are accepted, and each is written by name, never by path.
   python3 - "$archive" "$stage" <<'PY' || { _backup_fail 'archive is not a Concord backup'; return 1; }
@@ -693,10 +693,16 @@ PY
     sleep 2
   done
   _erasure_recovery_require_legacy || return 1
+  # The archive sets the default grants, so a repeated restore also ends with
+  # them if this one is interrupted.
+  grants="$(_restore_default_grants GRANT TO)" && revokes="$(_restore_default_grants REVOKE FROM)" \
+    && _restore_psql <<<"$revokes" \
+    || { _restore_auth_incomplete 'cannot clear the default grants before the database restore'; return 1; }
   # --single-transaction: a failed restore leaves the database as it was.
   compose exec -T "$BACKUP_PG_SERVICE" pg_restore -U concord -d concord --clean --if-exists \
     --no-owner --single-transaction <"$stage/postgres.dump" \
-    || { _restore_auth_incomplete 'pg_restore failed; the database is unchanged but authorization cleanup did not run'; return 1; }
+    || { { [[ -n $grants ]] && _restore_psql <<<"$grants"; } || _backup_fail 'cannot set the default grants again; a completed restore sets them'
+      _restore_auth_incomplete 'pg_restore failed; the database is unchanged but authorization cleanup did not run'; return 1; }
   _erasure_recovery_require_legacy || return 1
   # An older backup can revive a refresh token revoked after it was taken.
   # Use a past timestamp so the 30-second grace-refresh path cannot recover it.
@@ -737,6 +743,24 @@ PY
   _restore_as_owner up || return 1
   _restore_as_owner health || return 1
   echo 'Restore complete. Every user must sign in again. Password, MFA, key, invite and ownership-transfer changes made after this backup were rolled back; re-apply them (see the restore runbook).'
+}
+
+# _restore_psql — run the SQL on stdin as the owner in one transaction.
+_restore_psql() {
+  compose exec -T "$BACKUP_PG_SERVICE" psql -U concord -d concord -X -v ON_ERROR_STOP=1 -1 -qAt -f -
+}
+
+# _restore_default_grants GRANT TO | REVOKE FROM — print one statement for each
+# default grant in the public schema to a role other than the owner.
+_restore_default_grants() {
+  _restore_psql <<SQL
+SELECT format('ALTER DEFAULT PRIVILEGES FOR ROLE %I IN SCHEMA public $1 %s ON %s $2 %s;',
+  pg_get_userbyid(d.defaclrole), a.privilege_type,
+  CASE d.defaclobjtype WHEN 'r' THEN 'TABLES' WHEN 'S' THEN 'SEQUENCES' WHEN 'f' THEN 'FUNCTIONS' ELSE 'TYPES' END,
+  CASE a.grantee WHEN 0 THEN 'PUBLIC' ELSE quote_ident(pg_get_userbyid(a.grantee)) END)
+FROM pg_default_acl d CROSS JOIN LATERAL aclexplode(d.defaclacl) a
+WHERE d.defaclnamespace = 'public'::regnamespace AND a.grantee <> d.defaclrole;
+SQL
 }
 
 # _restore_unchanged DIGEST INHERITED MSG — this run failed before it changed

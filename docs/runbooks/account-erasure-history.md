@@ -235,7 +235,7 @@ Database voice rows alone cannot prove that a media connection has closed.
    provider release is implied by this work.
 
 Before any scoped state exists, quiesce new readers and writers and return
-to compatible binaries before reversing 295 through 291 in descending order.
+to compatible binaries before reversing 296 through 291 in descending order.
 Migrations 276–288 belong to other work. Leave them in place when rolling back
 this change. An older target also requires the rollback checks of each of
 those migrations. See the [migrations README](../../services/control-plane/migrations/README.md).

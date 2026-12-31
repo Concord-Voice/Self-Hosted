@@ -83,7 +83,15 @@ run_fn() {
         'exec -T postgres pg_restore '*)
           erasure_scope="${STUB_ERASURE_SCOPE_AFTER:-$erasure_scope}"
           cat >"$WORK/restored.dump"
+          [[ "${STUB_PG_RESTORE_RC:-0}" == 0 ]] || return "$STUB_PG_RESTORE_RC"
           ;;
+        'exec -T postgres psql '*' -f -')
+          sql="$(cat)"
+          case "$sql" in
+            *'IN SCHEMA public GRANT %s'*) printf 'grant defaults\n' ;;
+            *'IN SCHEMA public REVOKE %s'*) printf 'revoke defaults\n' ;;
+            *) printf 'sql %s\n' "$sql" >>"$WORK/calls"; return "${STUB_DEFAULTS_RC:-0}" ;;
+          esac ;;
         'exec -T postgres psql '*) return "${STUB_REFRESH_REVOKE_RC:-0}" ;;
         'up -d redis') dependency_containers=1; return "${STUB_REDIS_START_RC:-0}" ;;
         'down')
@@ -514,6 +522,34 @@ else
   fail "scoped restore gate rc=$rc err=$err calls=$(cat "$WORK/calls")"
 fi
 rm -f -- "$ROOT/.concord-erasure-recovery-quarantine"
+
+# Order of the default-grant steps around pg_restore.
+: >"$WORK/calls"
+run_fn verb_restore "$archive" --confirm >/dev/null 2>&1; rc=$?
+limit_line="$(call_line '^sql revoke defaults$')"
+restore_line="$(call_line '^compose exec -T postgres pg_restore ')"
+if [[ $rc -eq 0 && -n "$limit_line" && "$limit_line" -lt "$restore_line" ]] \
+  && ! grep -q '^sql grant defaults$' "$WORK/calls"; then
+  pass "the default-grant step runs before pg_restore"
+else
+  fail "default grants rc=$rc calls=$(cat "$WORK/calls")"
+fi
+: >"$WORK/calls"
+STUB_DEFAULTS_RC=1 run_fn verb_restore "$archive" --confirm >/dev/null 2>&1; rc=$?
+if [[ $rc -ne 0 ]] && ! grep -q 'pg_restore\|^main up$' "$WORK/calls"; then
+  pass "restore stops when the default-grant step fails"
+else
+  fail "default grants failure rc=$rc calls=$(cat "$WORK/calls")"
+fi
+: >"$WORK/calls"
+STUB_PG_RESTORE_RC=1 run_fn verb_restore "$archive" --confirm >/dev/null 2>&1; rc=$?
+grant_line="$(call_line '^sql grant defaults$')"
+if [[ $rc -ne 0 && -n "$grant_line" && "$grant_line" -gt "$(call_line '^compose exec -T postgres pg_restore ')" ]] \
+  && ! grep -q '^main up$' "$WORK/calls"; then
+  pass "a failed pg_restore sets the default grants and keeps the stack stopped"
+else
+  fail "failed pg_restore rc=$rc calls=$(cat "$WORK/calls")"
+fi
 
 # A database restore can resurrect a refresh token that was revoked after the
 # backup. Revoke every restored active token before either application plane
