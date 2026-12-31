@@ -261,8 +261,9 @@ const nonUSAreaCodes = " 204 226 236 249 250 257 263 273 289 306 343 354 365 367
 	" 242 246 264 268 284 345 441 473 649 658 664 721 758 767 784 809 829 849 868 869 876 " // Bermuda and the Caribbean
 
 // IsUSNumber reports whether a NormalizeE164 result is a United States number.
+// No area code starts with 0 or 1.
 func IsUSNumber(e164 string) bool {
-	return len(e164) == 12 && strings.HasPrefix(e164, "+1") && !strings.Contains(nonUSAreaCodes, " "+e164[2:5]+" ")
+	return len(e164) == 12 && strings.HasPrefix(e164, "+1") && e164[2] >= '2' && !strings.Contains(nonUSAreaCodes, " "+e164[2:5]+" ")
 }
 
 // MaskE164 returns a non-routable display value for an already validated number.

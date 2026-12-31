@@ -409,6 +409,8 @@ func TestIsUSNumber(t *testing.T) {
 		"+442079460000":  false,
 		"+4915112345678": false,
 		"+1202555015":    false,
+		"+10116834000":   false, // +1 011 is not an area code
+		"+11995550151":   false,
 		"":               false,
 	} {
 		assert.Equal(t, want, IsUSNumber(number), number)
