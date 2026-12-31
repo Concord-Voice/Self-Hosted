@@ -161,7 +161,7 @@ the counts below can count the same operation twice.
 | Age Verification | 2 | `/age/claim`, `/age/status` | Bearer + verified email |
 | Attestation | 4 | `/attestation/verify`, `/internal/attestation/publish/{binary,spa}` | Bearer |
 | Redemption | 2 | `/redeem`, `/admin/redemption/codes` | Bearer; the admin path additionally requires an admin token |
-| Feedback | 1 | `/feedback` | Bearer |
+| Feedback | 2 | `/feedback`, `/feedback/screenshots/{id}` (withdrawal, self-hosted only) | Bearer |
 | Reports | 2 | `/reports`, `/reports/screenshots` | Bearer (self-hosted always returns `503 reporting_disabled`) |
 | Platform | 26 | `/client/config`, `/server/capabilities`, `/service/descriptor`, `/authority/relay`, `/entitlements`, `/subscriptions/me`, `/updates/{filename}` | Mixed — `client/config`, `server/capabilities`, `service/descriptor`, `authority/relay` and the update downloads need no bearer token, the billing webhook is signed, the rest Bearer |
 | WebSocket | 1 | `/ws` | Ticket or Bearer |
