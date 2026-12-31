@@ -8,13 +8,15 @@ import (
 )
 
 // m299Items makes one item for each combination of the rules: erasure choice,
-// authorship, grant, message state, audience limit and hold.
+// authorship, grant, a second admitted erasure, message state, audience limit
+// and hold. Without a grant or a listing, another viewer has it.
 const m299Items = `CREATE TEMP TABLE m299 AS
 	SELECT gen_random_uuid() AS item, gen_random_uuid() AS context, gen_random_uuid() AS audience, *
 	FROM unnest(ARRAY['channel','dm','file']) kind,
 	     unnest(ARRAY['none','keep_eligible','purge_authored']) action,
 	     unnest(ARRAY[true,false]) admitted, unnest(ARRAY[true,false]) authored, unnest(ARRAY[true,false]) granted,
-	     unnest(ARRAY['live','expired','moved','missing']) message,
+	     unnest(ARRAY['none','granted','other']) second,
+	     unnest(ARRAY['live','timed','expired','moved','missing']) message,
 	     unnest(ARRAY['none','denied','listed','unlisted']) audience_limit,
 	     unnest(ARRAY['none','active','released']) hold`
 
@@ -33,39 +35,45 @@ func TestMigration000299_KeepsReaderRules(t *testing.T) {
 		require.NoError(t, err)
 	}
 	const viewer = "00000000-0000-4000-8000-000000000299"
+	const other = "00000000-0000-4000-8000-000000000300"
 	exec(`SET LOCAL session_replication_role = replica`) // no parent rows
 	exec(m299Items)
-	exec(`CREATE TEMP TABLE m299_ops AS SELECT gen_random_uuid() AS id, action, admitted
-		FROM unnest(ARRAY['keep_eligible','purge_authored']) action, unnest(ARRAY[true,false]) admitted`)
+	exec(`CREATE TEMP TABLE m299_ops AS SELECT gen_random_uuid() AS id, *
+		FROM (SELECT * FROM unnest(ARRAY['keep_eligible','purge_authored']) action, unnest(ARRAY[true,false]) admitted
+			UNION ALL SELECT 'second', true) o`)
 	exec(`INSERT INTO erasure_history_operations (operation_id, nonce, action, review_revision, scope_revision,
 			capability_version, disclosure_version, receipt_digest, state, expires_at, receipt_expires_at,
 			admitted_at, resolved_at, active_done)
-		SELECT id, gen_random_uuid(), action, 'r', 's', 'c', 'd', decode(repeat('00', 32), 'hex'),
+		SELECT id, gen_random_uuid(), CASE action WHEN 'second' THEN 'keep_eligible' ELSE action END, 'r', 's', 'c', 'd', decode(repeat('00', 32), 'hex'),
 			CASE WHEN admitted THEN 'completed' ELSE 'expired' END, now() + interval '1 hour', now() + interval '1 hour',
 			CASE WHEN admitted THEN now() END, CASE WHEN admitted THEN now() END, admitted FROM m299_ops`)
 	exec(`INSERT INTO erasure_history_items (operation_id, kind, item_id, context_id, authored)
-		SELECT o.id, kind, item, context, authored FROM m299 JOIN m299_ops o USING (action, admitted)`)
+		SELECT o.id, kind, item, context, authored FROM m299 JOIN m299_ops o USING (action, admitted)
+		UNION ALL SELECT o.id, kind, item, context, authored FROM m299 JOIN m299_ops o ON o.action = 'second' WHERE second <> 'none'`)
 	exec(`INSERT INTO erasure_history_reader_grants (operation_id, kind, item_id, viewer_id)
-		SELECT o.id, kind, item, $1 FROM m299 JOIN m299_ops o USING (action, admitted) WHERE granted`, viewer)
+		SELECT o.id, kind, item, CASE WHEN granted THEN $1::uuid ELSE $2 END FROM m299 JOIN m299_ops o USING (action, admitted)
+		UNION ALL SELECT o.id, kind, item, CASE second WHEN 'granted' THEN $1::uuid ELSE $2 END
+		FROM m299 JOIN m299_ops o ON o.action = 'second' WHERE second <> 'none'`, viewer, other)
 	exec(`INSERT INTO messages (id, channel_id, user_id, content, key_version, expires_at)
 		SELECT item, CASE message WHEN 'moved' THEN gen_random_uuid() ELSE context END, $1, 'x', 1,
-			CASE message WHEN 'expired' THEN now() - interval '1 hour' END
+			CASE message WHEN 'expired' THEN now() - interval '1 hour' WHEN 'timed' THEN now() + interval '1 hour' END
 		FROM m299 WHERE kind = 'channel' AND message <> 'missing'`, viewer)
 	exec(`INSERT INTO dm_messages (id, conversation_id, user_id, content, key_version, expires_at)
 		SELECT item, CASE message WHEN 'moved' THEN gen_random_uuid() ELSE context END, $1, 'x', 1,
-			CASE message WHEN 'expired' THEN now() - interval '1 hour' END
+			CASE message WHEN 'expired' THEN now() - interval '1 hour' WHEN 'timed' THEN now() + interval '1 hour' END
 		FROM m299 WHERE kind = 'dm' AND message <> 'missing'`, viewer)
 	exec(`INSERT INTO erasure_history_item_audience_limits (audience_id, kind, item_id, context_id, deny_all)
 		SELECT audience, kind, item, context, audience_limit = 'denied' FROM m299 WHERE audience_limit <> 'none'`)
 	exec(`INSERT INTO erasure_history_item_audience_viewers (audience_id, viewer_id)
-		SELECT audience, $1 FROM m299 WHERE audience_limit IN ('denied', 'listed')`, viewer)
+		SELECT audience, CASE audience_limit WHEN 'unlisted' THEN $2 ELSE $1::uuid END
+		FROM m299 WHERE audience_limit <> 'none'`, viewer, other)
 	exec(`INSERT INTO erasure_history_holds (operation_id, kind, item_id, basis, custodian, review_at, released_at)
 		SELECT gen_random_uuid(), kind, item, 'case', 'lead', now(), CASE hold WHEN 'released' THEN now() END
 		FROM m299 WHERE hold <> 'none'`)
 
 	readable := func() (items []string) {
 		t.Helper()
-		require.NoError(t, tx.QueryRow(`SELECT COALESCE(array_agg(concat_ws(' ', kind, action, admitted, authored, granted,
+		require.NoError(t, tx.QueryRow(`SELECT COALESCE(array_agg(concat_ws(' ', kind, action, admitted, authored, granted, second,
 				message, audience_limit, hold) ORDER BY item), '{}')
 			FROM m299 WHERE erasure_history_can_read(kind, item, $1)`, viewer).Scan(pq.Array(&items)))
 		return items

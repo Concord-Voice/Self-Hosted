@@ -1,6 +1,6 @@
 -- 000299: check the readers in one query. PostgreSQL plans a nested SQL function
--- again on every call, so 000293 made each message check many times slower, also
--- with no erasure record. The rules are those of erasure_history_reader_eligible
+-- again on every call, so the nested form (since 000292, last defined in 000293)
+-- made each message check many times slower, also with no erasure record. The rules are those of erasure_history_reader_eligible
 -- (000292) and the hold check of 000293. CREATE OR REPLACE keeps the owner and
 -- the grants.
 SET LOCAL lock_timeout = '3s';
