@@ -2149,6 +2149,44 @@ func TestDeleteMediaAllowsCurrentDMParticipant(t *testing.T) {
 	assert.False(t, ts.store.hasObject(storageKey))
 }
 
+// Server deletion locks its channels, then reaches members and media. A file
+// deletion that held its media row while it waited would close a cycle.
+func TestDeleteMediaWaitsForServerDeletionWithoutHoldingTheFile(t *testing.T) {
+	ts := setupMediaTest(t)
+	serverOwner := ts.createTestUser(t, "deadlockowner")
+	uploader := ts.createTestUser(t, "deadlockuploader")
+	serverID := ts.createTestServer(t, serverOwner, "Deadlock Server")
+	channelID := ts.createTestChannel(t, serverID, "deadlock")
+	_, err := ts.db.Exec(`INSERT INTO server_members (server_id, user_id, role) VALUES ($1, $2, 'member')`, serverID, uploader)
+	require.NoError(t, err)
+	fileID := uuid.New().String()
+	_, err = ts.db.Exec(`INSERT INTO media_files (id, uploader_id, file_type, media_tier, mime_type, file_size, storage_key, key_version, channel_id)
+		VALUES ($1, $2, 'file', 2, 'application/octet-stream', 4, $3, 1, $4)`, fileID, uploader, fmt.Sprintf(fmtAttachmentsKey, fileID), channelID)
+	require.NoError(t, err)
+
+	deletion, err := ts.db.BeginTx(t.Context(), nil)
+	require.NoError(t, err)
+	defer func() { _ = deletion.Rollback() }()
+	_, err = deletion.Exec(`SELECT 1 FROM channels WHERE server_id = $1 FOR UPDATE`, serverID)
+	require.NoError(t, err)
+	_, err = deletion.Exec(`DELETE FROM server_members WHERE server_id = $1`, serverID)
+	require.NoError(t, err)
+	var txID int64
+	require.NoError(t, deletion.QueryRow(`SELECT txid_current()`).Scan(&txID))
+
+	code := make(chan int, 1)
+	go func() {
+		code <- ts.doJSON(ts.handler.DeleteMedia, http.MethodDelete, pathMediaPrefix+fileID, uploader, gin.Params{{Key: "file_id", Value: fileID}}).Code
+	}()
+	testdb.WaitForRowLockWaiter(t, ts.db, txID)
+	_, err = deletion.Exec(`SELECT 1 FROM media_files WHERE id = $1 FOR UPDATE NOWAIT`, fileID)
+	require.NoError(t, err, "the waiting file deletion must not hold the file")
+	_, err = deletion.Exec(`DELETE FROM servers WHERE id = $1`, serverID)
+	require.NoError(t, err)
+	require.NoError(t, deletion.Commit())
+	require.Equal(t, http.StatusNotFound, <-code)
+}
+
 func TestDeleteMediaWaitsForConcurrentMembershipRevocation(t *testing.T) {
 	ts := setupMediaTest(t)
 	serverOwner := ts.createTestUser(t, "deleteraceowner")

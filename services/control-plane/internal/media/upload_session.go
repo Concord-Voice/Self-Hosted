@@ -158,11 +158,9 @@ func attachIngressKey(sessionID string) string {
 // orphanedObjectsKey holds storage keys of COMPLETED objects whose metadata
 // write failed and whose delete then also failed.
 //
-// Nothing else can find them. The session sweeper's work queue is
-// ListMultipartUploads, which by definition cannot see a completed object, and
-// the bucket lifecycle rule only aborts INCOMPLETE uploads. Without this list a
-// failed delete strands up to a whole file (4 GiB at most) permanently, with no database row
-// pointing at it and no process that will ever look.
+// Neither the session sweeper nor the bucket lifecycle rule can find them: both
+// see only INCOMPLETE uploads. OrphanReaper finds them from the bucket after a
+// day; this list retries sooner.
 const orphanedObjectsKey = "attach_orphaned_objects"
 
 // orphanedObjectEntry encodes one queue entry as the PAIR that identifies the
@@ -1435,7 +1433,7 @@ func (h *Handler) CommitUploadSession(c *gin.Context) {
 		channelID: sess.channelID, conversationID: sess.conversationID,
 		storageBackend: sess.backend,
 	}); err != nil {
-		h.abandonCommittedObject(c, rdb, sess)
+		h.abandonCommittedObject(c, rdb, sess, err)
 		if errors.Is(err, credepoch.ErrEpochMismatch) || errors.Is(err, credepoch.ErrBlocked) {
 			c.JSON(http.StatusUnauthorized, gin.H{"error": "Authentication required"})
 			return
@@ -1494,10 +1492,16 @@ func reconcileParts(stored []storage.ObjectPartInfo, sess *uploadSession) ([]sto
 // abandonCommittedObject deletes the just-completed object after the metadata
 // write failed. The delete is detached because the metadata write can fail
 // precisely BECAUSE the request context was cancelled, and a cleanup on that
-// same context would strand an orphaned blob no reaper can find (#2201).
-func (h *Handler) abandonCommittedObject(c *gin.Context, rdb *redis.Client, sess *uploadSession) {
+// same context would leave the blob behind for a day (#2201). An object whose
+// commit outcome is unknown stays: its row may be live, and OrphanReaper
+// reclaims it after 24 hours if it is not.
+func (h *Handler) abandonCommittedObject(c *gin.Context, rdb *redis.Client, sess *uploadSession, cause error) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(c.Request.Context()), 10*time.Second)
 	defer cancel()
+	if errors.Is(cause, errAttachmentCommit) {
+		h.dropSessionKeys(ctx, rdb, sess)
+		return
+	}
 	store, err := h.storeForRow(sess.backendPtr())
 	if err != nil {
 		// Unresolvable backend: the object cannot be deleted here at all, so go
@@ -1512,10 +1516,8 @@ func (h *Handler) abandonCommittedObject(c *gin.Context, rdb *redis.Client, sess
 		return
 	}
 	if err := store.DeleteObject(ctx, sess.storageKey); err != nil {
-		// A log line cannot be the whole remediation for an UNRECOVERABLE leak.
-		// No sweep covers a completed object, so without a durable record this
-		// blob is unreclaimable forever -- and the user, having received a 500,
-		// will retry and make a second one.
+		// Queue it for an early retry: the user, having received a 500, will
+		// retry and make a second blob.
 		h.log.Error("Orphaned attachment object could not be deleted; queued for retry",
 			"error", err, "storage_key", sess.storageKey)
 		if qErr := rdb.RPush(ctx, orphanedObjectsKey, orphanedObjectEntry(sess.backend, sess.storageKey)).Err(); qErr != nil {

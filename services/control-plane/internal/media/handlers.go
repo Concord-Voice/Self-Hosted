@@ -523,16 +523,7 @@ func (h *Handler) UploadAttachment(c *gin.Context) {
 		channelID: channelID, conversationID: conversationID,
 		storageBackend: backendID,
 	}); err != nil {
-		// #2201 review: the metadata write can fail precisely BECAUSE the request
-		// context was canceled (client disconnect). Deleting the just-uploaded
-		// object with that same canceled context would also fail and strand an
-		// orphaned blob the reaper can't find (no media_files row). Detach the
-		// cleanup delete so it runs regardless.
-		cleanupCtx, cancelCleanup := context.WithTimeout(context.WithoutCancel(c.Request.Context()), 10*time.Second)
-		if delErr := store.DeleteObject(cleanupCtx, storageKey); delErr != nil {
-			h.log.Error("Failed to delete orphaned attachment object", "error", delErr, "storage_key", storageKey)
-		}
-		cancelCleanup()
+		h.deleteUnrecordedAttachment(c, store, storageKey, err)
 		if errors.Is(err, credepoch.ErrEpochMismatch) || errors.Is(err, credepoch.ErrBlocked) {
 			c.JSON(http.StatusUnauthorized, gin.H{"error": "Authentication required"})
 			return
@@ -551,6 +542,22 @@ func (h *Handler) UploadAttachment(c *gin.Context) {
 		"file_type":   fileType,
 		"file_size":   header.Size,
 	})
+}
+
+// deleteUnrecordedAttachment deletes a just-uploaded object after its metadata
+// write failed. The delete is detached because that write can fail precisely
+// BECAUSE the request context was canceled (#2201). An object whose commit
+// outcome is unknown stays: its row may be live, and OrphanReaper reclaims it
+// after 24 hours if it is not.
+func (h *Handler) deleteUnrecordedAttachment(c *gin.Context, store ObjectStore, storageKey string, cause error) {
+	if errors.Is(cause, errAttachmentCommit) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(c.Request.Context()), 10*time.Second)
+	defer cancel()
+	if err := store.DeleteObject(ctx, storageKey); err != nil {
+		h.log.Error("Failed to delete orphaned attachment object", "error", err, "storage_key", storageKey)
+	}
 }
 
 const (
@@ -1268,15 +1275,19 @@ func (h *Handler) ProxyFeedbackScreenshot(c *gin.Context) {
 	}
 }
 
-// lockMediaConversation takes a key-share lock on the DM conversation a file
-// belongs to, in the order DM retirement uses. A channel file has none to lock.
-// sql.ErrNoRows means the conversation is gone.
-func lockMediaConversation(ctx context.Context, tx *sql.Tx, conversationID sql.NullString) error {
-	if !conversationID.Valid {
-		return nil
-	}
+// lockMediaParent takes a key-share lock on the DM conversation or channel a
+// file belongs to, before its media row. DM retirement, channel deletion and
+// server deletion lock the parent first and reach the media rows later.
+// sql.ErrNoRows means the parent is gone.
+func lockMediaParent(ctx context.Context, tx *sql.Tx, channelID, conversationID sql.NullString) error {
 	var locked int
-	return tx.QueryRowContext(ctx, `SELECT 1 FROM dm_conversations WHERE id = $1 FOR KEY SHARE`, conversationID.String).Scan(&locked)
+	if conversationID.Valid {
+		return tx.QueryRowContext(ctx, `SELECT 1 FROM dm_conversations WHERE id = $1 FOR KEY SHARE`, conversationID.String).Scan(&locked)
+	}
+	if channelID.Valid {
+		return tx.QueryRowContext(ctx, `SELECT 1 FROM channels WHERE id = $1 FOR KEY SHARE`, channelID.String).Scan(&locked)
+	}
+	return nil
 }
 
 // lockMediaMembership key-share locks the uploader's membership of the file's
@@ -1312,20 +1323,19 @@ func (h *Handler) lockMediaDeletionUploader(c *gin.Context, tx *sql.Tx, userID s
 	return true
 }
 
-func (h *Handler) locateMediaForDeletion(c *gin.Context, tx *sql.Tx, fileID, userID string) (sql.NullString, bool) {
-	var conversationID sql.NullString
-	err := tx.QueryRowContext(c.Request.Context(), `SELECT conversation_id FROM media_files
-		WHERE id = $1 AND uploader_id = $2 AND media_tier = 2 AND deleted_at IS NULL`, fileID, userID).Scan(&conversationID)
+func (h *Handler) locateMediaForDeletion(c *gin.Context, tx *sql.Tx, fileID, userID string) (channelID, conversationID sql.NullString, ok bool) {
+	err := tx.QueryRowContext(c.Request.Context(), `SELECT channel_id, conversation_id FROM media_files
+		WHERE id = $1 AND uploader_id = $2 AND media_tier = 2 AND deleted_at IS NULL`, fileID, userID).Scan(&channelID, &conversationID)
 	if errors.Is(err, sql.ErrNoRows) {
 		c.JSON(http.StatusNotFound, gin.H{"error": errMsgFileNotFound})
-		return sql.NullString{}, false
+		return sql.NullString{}, sql.NullString{}, false
 	}
 	if err != nil {
 		h.log.Error("Failed to locate file for deletion", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedDeleteFile})
-		return sql.NullString{}, false
+		return sql.NullString{}, sql.NullString{}, false
 	}
-	return conversationID, true
+	return channelID, conversationID, true
 }
 
 type mediaDeletionTarget struct {
@@ -1397,19 +1407,20 @@ func (h *Handler) DeleteMedia(c *gin.Context) {
 	if !h.lockMediaDeletionUploader(c, tx, userID) {
 		return
 	}
-	// DM retirement locks the conversation before cascading to participants and
-	// media. Read its ID without taking the media row lock, then share that order.
-	expectedConversationID, ok := h.locateMediaForDeletion(c, tx, fileID, userID)
+	// DM retirement and channel deletion lock the parent before cascading to
+	// members and media. Read its ID without taking the media row lock, then
+	// share that order.
+	channelID, expectedConversationID, ok := h.locateMediaForDeletion(c, tx, fileID, userID)
 	if !ok {
 		return
 	}
-	err = lockMediaConversation(c.Request.Context(), tx, expectedConversationID)
+	err = lockMediaParent(c.Request.Context(), tx, channelID, expectedConversationID)
 	if errors.Is(err, sql.ErrNoRows) {
 		c.JSON(http.StatusNotFound, gin.H{"error": errMsgFileNotFound})
 		return
 	}
 	if err != nil {
-		h.log.Error("Failed to lock media conversation", "error", err)
+		h.log.Error("Failed to lock media parent", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedDeleteFile})
 		return
 	}
@@ -2449,6 +2460,10 @@ type attachmentParams struct {
 	storageBackend string
 }
 
+// errAttachmentCommit marks a metadata commit that returned an error. The
+// database may still have committed the row, so its object must not be deleted.
+var errAttachmentCommit = errors.New("attachment commit outcome unknown")
+
 func createAttachmentRecord(h *Handler, c *gin.Context, p attachmentParams) error {
 	var chID, convID interface{}
 	if p.channelID != "" {
@@ -2488,7 +2503,10 @@ func createAttachmentRecord(h *Handler, c *gin.Context, p attachmentParams) erro
 		p.mimeType, p.fileSize, p.storageKey, p.keyVersion, chID, convID, backend); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("%w: %w", errAttachmentCommit, err)
+	}
+	return nil
 }
 
 // proxyTier1Media fetches a Tier 1 media object from MinIO and streams it to
