@@ -133,6 +133,7 @@ def main(root, name=None):
     if configure and not os.path.lexists(CONFIG.parent):
         trusted_directory(CONFIG.parent.parent)
         CONFIG.parent.mkdir(mode=0o755)
+    require(configure or os.path.lexists(CONFIG), "configure the restore user before restoring")
     trusted_directory(CONFIG.parent)
     existing = None
     if os.path.lexists(CONFIG):
@@ -143,7 +144,7 @@ def main(root, name=None):
         require(isinstance(existing, dict) and isinstance(existing.get("name"), str), "invalid restore user")
         if not configure:
             name = existing["name"]
-    require(name, "configure the restore user before restoring")
+    require(name, "invalid restore user")
     user = check_user(name, deploy)
     record = {"project": str(root), "name": name, "uid": user.pw_uid, "gid": user.pw_gid, "home": user.pw_dir}
     require(existing is None or existing == record, "configuration does not match the installation or account")

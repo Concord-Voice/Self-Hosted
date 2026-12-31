@@ -168,6 +168,27 @@ owner_refusal_case 'a root-owned deploy directory' 0
 owner_refusal_case 'an unreadable deploy directory owner' fail
 owner_refusal_case 'a deploy directory owner without a passwd entry' 4242424
 
+# Without /etc/concord-voice the helper names the missing setup, not an errno.
+unset_out="$(python3 -I -B - "$DEPLOY/selfhost-restore-user.py" "$WORK/no-such-dir/restore-user" 2>&1 <<'PY'
+import importlib.util, pathlib, sys
+spec = importlib.util.spec_from_file_location("restore_user", sys.argv[1])
+helper = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(helper)
+helper.CONFIG = pathlib.Path(sys.argv[2])
+helper.os.geteuid = lambda: 0
+helper.check_tree = lambda root: root
+try:
+    helper.main(pathlib.Path("/unused"))
+except (OSError, ValueError) as exc:
+    print(exc)
+PY
+)"
+if [[ "$unset_out" == 'configure the restore user before restoring' ]]; then
+  pass "an unset restore user is reported without a raw missing-folder error"
+else
+  fail "unset restore user printed: $unset_out"
+fi
+
 # A root-owned package install takes its account only from the provisioned helper.
 # The helper's own fixed-path and ownership checks have a separate root-container proof.
 fixture bundled
