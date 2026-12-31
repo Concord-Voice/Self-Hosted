@@ -28035,7 +28035,7 @@ components:
         reply START to the sender after an opt-out. When someone adds a phone,
         the server itself can also return `phone_number_unsupported` if the
         operator accepts only United States numbers. It then stores and sends
-        nothing.
+        nothing and does not charge the send budget.
       content:
         application/json:
           schema:

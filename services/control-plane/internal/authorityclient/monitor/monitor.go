@@ -283,7 +283,7 @@ func (m *Monitor) list(ctx context.Context) error {
 	for after, page := "", 0; page < maxPages; page++ {
 		p, err := m.c.PendingHeads(ctx, after)
 		if err != nil {
-			m.failed(err)
+			m.failed(ctx, err)
 			return err
 		}
 		for _, id := range p.AccountIDs {
@@ -366,7 +366,7 @@ func (m *Monitor) read(ctx context.Context, ln send.Lane, accountID string, from
 		m.s.Refused(ac.ReasonMalformed)
 		return Head{}, nil, nil
 	case err != nil:
-		m.failed(err)
+		m.failed(ctx, err)
 		return Head{}, nil, err
 	}
 	chain, status, reason := m.live.VerifyHead(accountID, from, in)
@@ -446,9 +446,10 @@ func (m *Monitor) refused(from *ac.ChainHead, reason ac.Reason) {
 	}
 }
 
-// failed reports a failed read, except one that the server's stop ended.
-func (m *Monitor) failed(err error) {
-	if !errors.Is(err, context.Canceled) {
+// failed reports a failed read, except one that ends as the server stops. It
+// asks ctx, not err: a reply can still arrive, and fail to parse, after the stop.
+func (m *Monitor) failed(ctx context.Context, err error) {
+	if !errors.Is(ctx.Err(), context.Canceled) {
 		m.s.Failure(ClassRead, err)
 	}
 }
