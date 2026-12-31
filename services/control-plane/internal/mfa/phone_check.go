@@ -338,7 +338,7 @@ func (p *PhoneOperations) recordCheckResult(ctx context.Context, candidate pendi
 // approvalRecorded is rotationApplied for an approved check.
 func (p *PhoneOperations) approvalRecorded(ctx context.Context, candidate pendingPhoneCheckResult) bool {
 	var recorded bool
-	err := p.db.QueryRowContext(ctx, `SELECT state='approved' FROM public.phone_mfa_operations WHERE operation_id=$1 AND dispatch_generation=$2 FOR SHARE`, candidate.OperationID, candidate.dispatchID).Scan(&recorded)
+	err := readAfterLostCommit(ctx, p.db, &recorded, `SELECT state='approved' FROM public.phone_mfa_operations WHERE operation_id=$1 AND dispatch_generation=$2 FOR SHARE`, candidate.OperationID, candidate.dispatchID)
 	return err == nil && recorded
 }
 

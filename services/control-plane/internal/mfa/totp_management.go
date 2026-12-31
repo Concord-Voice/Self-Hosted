@@ -1409,14 +1409,28 @@ func (h *Handler) commitTOTPRotation(c *gin.Context, userID string, pending totp
 }
 
 // rotationApplied reports whether a commit that returned an error took effect:
-// the answer can be lost after the server has committed. FOR SHARE waits for a
-// commit that is still running.
+// the answer can be lost after the server has committed.
 func (h *Handler) rotationApplied(ctx context.Context, userID string, nonce []byte) bool {
+	var applied bool
+	err := readAfterLostCommit(ctx, h.db, &applied, `SELECT totp_secret_nonce = $2 FROM public.user_mfa_totp WHERE user_id = $1 FOR SHARE`, userID, nonce)
+	return err == nil && applied
+}
+
+// readAfterLostCommit runs a FOR SHARE read, which waits for a commit that is
+// still running. It has its own time limit, so it works when the commit used
+// up the caller's. The lock is held in a transaction that is rolled back.
+func readAfterLostCommit(ctx context.Context, db *sql.DB, found *bool, query string, args ...any) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), postCommitTimeout)
 	defer cancel()
-	var applied bool
-	err := h.db.QueryRowContext(ctx, `SELECT totp_secret_nonce = $2 FROM public.user_mfa_totp WHERE user_id = $1 FOR SHARE`, userID, nonce).Scan(&applied)
-	return err == nil && applied
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin read after lost commit: %w", err)
+	}
+	defer tx.Rollback() //nolint:errcheck // read only
+	if err := tx.QueryRowContext(ctx, query, args...).Scan(found); err != nil {
+		return fmt.Errorf("read after lost commit: %w", err)
+	}
+	return nil
 }
 
 // guardTOTPRotateFinishTx re-checks, under the users lock, what begin relied

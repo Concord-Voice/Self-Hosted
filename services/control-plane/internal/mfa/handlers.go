@@ -2555,10 +2555,8 @@ func (h *Handler) WebAuthnDeleteCredential(c *gin.Context) {
 
 // credentialGone is rotationApplied for a removed key.
 func (h *Handler) credentialGone(ctx context.Context, userID, credentialID string) bool {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), postCommitTimeout)
-	defer cancel()
 	var present bool
-	err := h.db.QueryRowContext(ctx, `SELECT TRUE FROM public.user_mfa_webauthn WHERE id = $1 AND user_id = $2 FOR SHARE`, credentialID, userID).Scan(&present)
+	err := readAfterLostCommit(ctx, h.db, &present, `SELECT TRUE FROM public.user_mfa_webauthn WHERE id = $1 AND user_id = $2 FOR SHARE`, credentialID, userID)
 	return errors.Is(err, sql.ErrNoRows)
 }
 
