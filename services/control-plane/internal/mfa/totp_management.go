@@ -84,6 +84,8 @@ type totpRotatePending struct {
 // provider holds its own code.
 type totpRotateChallenge struct {
 	ChallengeID string `json:"challenge_id"`
+	// CodeHash is of the emailed code, or of the phoned code that the provider
+	// approved.
 	CodeHash    string `json:"code_hash,omitempty"`
 	LoginFamily string `json:"login_family"`
 	CredEpoch   string `json:"cred_epoch"`
@@ -139,11 +141,12 @@ func setNoStoreHeaders(c *gin.Context) {
 	c.Header("Pragma", "no-cache")
 }
 
-// sendTOTPSecurityAlert sends a best-effort out-of-band notice when a user
-// reveals or rotates their TOTP seed. Never includes secret or code material.
+// sendSecurityAlert sends a best-effort out-of-band notice when a user reveals
+// or rotates their TOTP seed, or removes a passkey or security key. Never
+// includes secret or code material.
 // It runs in the background: the change has committed, and a slow mail server
 // must not make the client believe that it failed.
-func (h *Handler) sendTOTPSecurityAlert(ctx context.Context, userID, subject, bodyText string) {
+func (h *Handler) sendSecurityAlert(ctx context.Context, userID, subject, bodyText string) {
 	if h.emailSvc == nil {
 		return
 	}
@@ -152,11 +155,11 @@ func (h *Handler) sendTOTPSecurityAlert(ctx context.Context, userID, subject, bo
 		defer cancel()
 		var emailAddr sql.NullString
 		if err := h.db.QueryRowContext(alertCtx, `SELECT email FROM public.users WHERE id = $1`, userID).Scan(&emailAddr); err != nil || emailAddr.String == "" {
-			h.log.Warn("Could not look up email for TOTP security alert", "user_id", userID, "error", err)
+			h.log.Warn("Could not look up email for a security alert", "user_id", userID, "error", err)
 			return
 		}
 		if err := h.emailSvc.SendSecurityNotice(emailAddr.String, subject, bodyText); err != nil {
-			h.log.Warn("Could not send TOTP security alert email", "user_id", userID, "error", err)
+			h.log.Warn("Could not send a security alert email", "user_id", userID, "error", err)
 		}
 	}()
 }
@@ -363,7 +366,7 @@ func (h *Handler) TOTPReveal(c *gin.Context) {
 	h.clearTxStepUpAfterCommit(c, userID)
 	h.emitHTTPEvent(c, securityevent.Event{EventType: securityevent.EventMFA, Outcome: securityevent.OutcomeSuccess, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonFactorSecretRevealed, AuthMethod: securityevent.AuthTOTP})
 
-	h.sendTOTPSecurityAlert(ctx, userID,
+	h.sendSecurityAlert(ctx, userID,
 		"Your Concord authenticator key was viewed",
 		"Someone verified your password and authenticator code to view your Concord Voice TOTP setup key. If this wasn't you, rotate your password and authenticator app immediately.",
 	)
@@ -418,14 +421,16 @@ func (h *Handler) guardTOTPRotateSessionTx(c *gin.Context, tx *sql.Tx, userID st
 }
 
 // TOTPRotateSendCode sends an Email or Phone verification code for sole-TOTP
-// rotation recovery when the account has no usable WebAuthn credentials.
+// rotation recovery when the account has no usable WebAuthn credentials. It
+// takes the password, because a code interrupts the owner and holds the number.
 // POST /api/v1/mfa/totp/rotate/send-code
 func (h *Handler) TOTPRotateSendCode(c *gin.Context) {
 	userID := c.GetString("user_id")
 
 	var req struct {
-		Method string `json:"method"` // "email" or "phone"
-		Route  string `json:"route"`  // optional phone route ("text" or "whatsapp")
+		Password string `json:"password"` //nolint:gosec // request field, not a secret
+		Method   string `json:"method"`   // "email" or "phone"
+		Route    string `json:"route"`    // optional phone route ("text" or "whatsapp")
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgInvalidRequest})
@@ -436,7 +441,7 @@ func (h *Handler) TOTPRotateSendCode(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Method must be 'email' or 'phone'"})
 		return
 	}
-	if !h.checkSoleTOTP(c, userID) {
+	if !h.checkSoleTOTP(c, userID) || !h.checkTOTPRotatePasswordAlone(c, userID, req.Password) {
 		return
 	}
 
@@ -1001,10 +1006,11 @@ func (h *Handler) approvePhoneRotateCode(c *gin.Context, r *totpRotateBegin) boo
 	if r.proof() != "phone" || r.password == "" || r.mfaCode == "" || !r.phoneEnabled || r.state.paired {
 		return true
 	}
-	if _, ok := r.challenge(); !ok {
+	ch, ok := r.challenge()
+	if !ok {
 		return true
 	}
-	if !h.checkPhoneRotatePasswordTx(c, r) {
+	if !h.checkTOTPRotatePasswordAlone(c, r.userID, r.password) {
 		return false
 	}
 	proof, err := h.phone.ApproveTOTPRotate(c.Request.Context(), PhoneTOTPRotateCheck{
@@ -1013,6 +1019,8 @@ func (h *Handler) approvePhoneRotateCode(c *gin.Context, r *totpRotateBegin) boo
 		ChallengeJTI:    r.challengeID,
 		CredentialEpoch: r.credEpoch,
 		Code:            r.mfaCode,
+
+		ApprovedCodeHash: ch.CodeHash,
 	})
 	if errors.Is(err, ErrPhoneMFAInvalid) {
 		return true
@@ -1021,12 +1029,42 @@ func (h *Handler) approvePhoneRotateCode(c *gin.Context, r *totpRotateBegin) boo
 		return false
 	}
 	r.phoneProof = &proof
+	h.rememberApprovedPhoneCode(c.Request.Context(), r, ch)
 	return true
 }
 
-func (h *Handler) checkPhoneRotatePasswordTx(c *gin.Context, r *totpRotateBegin) bool {
+// rememberApprovedPhoneCode keeps the hash of the code the provider approved,
+// so that a request refused after this point can be repeated with that code and
+// no other. When it cannot be kept, a repeat is refused.
+func (h *Handler) rememberApprovedPhoneCode(ctx context.Context, r *totpRotateBegin, ch totpRotateChallenge) {
+	hash := sha256Hex(r.mfaCode)
+	if ch.CodeHash == hash {
+		return
+	}
+	ch.CodeHash = hash
+	next, err := json.Marshal(ch)
+	if err != nil {
+		h.log.Warn("Could not encode an approved TOTP rotation phone code", "user_id", r.userID, "error", err)
+		return
+	}
+	ttl, err := h.redis.PTTL(ctx, r.challengeKey()).Result()
+	if err == nil && ttl > 0 {
+		var swapped int
+		swapped, err = swapOwnedScript.Run(ctx, h.redis, []string{r.challengeKey()}, r.challengeRaw, next, max(1, ttl.Milliseconds())).Int()
+		if err == nil && swapped == 1 {
+			r.challengeRaw = next
+		}
+	}
+	if err != nil {
+		h.log.Warn("Could not keep an approved TOTP rotation phone code", "user_id", r.userID, "error", err)
+	}
+}
+
+// checkTOTPRotatePasswordAlone verifies the password in a short transaction of
+// its own, for a step that then sends a code or asks the provider about one.
+func (h *Handler) checkTOTPRotatePasswordAlone(c *gin.Context, userID, password string) bool {
 	ctx := c.Request.Context()
-	attempt, ok := h.reserveStepUpPassword(c, r.userID, r.password)
+	attempt, ok := h.reserveStepUpPassword(c, userID, password)
 	if !ok {
 		return false
 	}
@@ -1037,12 +1075,12 @@ func (h *Handler) checkPhoneRotatePasswordTx(c *gin.Context, r *totpRotateBegin)
 		return false
 	}
 	defer h.rollbackQuietly(tx)
-	subj, subjErr := stepup.LockSubjectTx(ctx, tx, r.userID, lockForShare, r.credEpoch)
+	subj, subjErr := stepup.LockSubjectTx(ctx, tx, userID, lockForShare, middleware.TokenCredentialEpoch(c))
 	if subjErr != nil {
 		h.refuseMFASettingsStepUp(c, subjErr, subjectStage(subjErr))
 		return false
 	}
-	return h.checkTOTPRotatePassword(c, attempt, subj, r.password)
+	return h.checkTOTPRotatePassword(c, attempt, subj, password)
 }
 
 func (h *Handler) checkTOTPRotatePassword(c *gin.Context, attempt *stepup.PasswordAttempt, subj stepup.Subject, password string) bool {
@@ -1259,7 +1297,7 @@ func (h *Handler) TOTPRotateFinish(c *gin.Context) {
 	h.delBestEffort(ctx, "Could not clear a finished TOTP rotation", userID, fmt.Sprintf(redisKeyTOTPRotate, userID, req.RotationID), attemptsKey)
 	h.emitHTTPEvent(c, securityevent.Event{EventType: securityevent.EventMFA, Outcome: securityevent.OutcomeSuccess, Severity: totpRotateSeverity(pending.Proof), ReasonCode: securityevent.ReasonFactorRotated, AuthMethod: totpRotateAuthMethod(pending.Proof)})
 
-	h.sendTOTPSecurityAlert(ctx, userID,
+	h.sendSecurityAlert(ctx, userID,
 		"Your Concord authenticator app was rotated",
 		"Your Concord Voice TOTP authenticator app was rotated to a new key, approved with your password and "+totpRotateProofText(pending.Proof)+". Unused backup codes remain valid. If this wasn't you, secure your account immediately.",
 	)

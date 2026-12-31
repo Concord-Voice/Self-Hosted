@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gin-gonic/gin"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 
@@ -178,4 +179,56 @@ func TestRegenerateBackupCodes_SecretReplacedMeanwhile(t *testing.T) {
 	sfRequireFired(t, hits)
 	require.Equal(t, http.StatusForbidden, w.Code, w.Body.String())
 	require.Equal(t, before, stored())
+}
+
+// A code goes out only after the password: without it nothing is sent and no
+// code is stored.
+func TestTOTPRotateSendCode_NeedsThePassword(t *testing.T) {
+	db := iuNewTestDB(t)
+	kr := iuKeyring(t)
+	rdb := iuNewTestRedis(t)
+	h := iuHandler(db, rdb, kr)
+	smtp := startMockEmailSMTP(t)
+	h.SetEmailService(smtp.service(t))
+	userID := iuCreateUser(t, db, iuPassword)
+	iuEnrollTOTP(t, db, kr, userID)
+	_, err := db.Exec(`UPDATE users SET email_mfa_enabled = TRUE WHERE id = $1`, userID)
+	require.NoError(t, err)
+
+	missing := rrCall(h.TOTPRotateSendCode, `{"method":"email"}`, userID, "")
+	require.Equal(t, http.StatusForbidden, missing.Code, missing.Body.String())
+	require.Equal(t, true, iuBody(t, missing)["password_required"])
+	wrong := rrCall(h.TOTPRotateSendCode, `{"method":"email","password":"wrong"}`, userID, "")
+	require.Equal(t, http.StatusForbidden, wrong.Code, wrong.Body.String())
+	require.Zero(t, smtp.deliveryCount())
+	require.Zero(t, rdb.Exists(t.Context(), fmt.Sprintf(redisKeyTOTPRotateEmailCode, userID)).Val())
+
+	right := rrCall(h.TOTPRotateSendCode, fmt.Sprintf(`{"method":"email","password":%q}`, iuPassword), userID, "")
+	require.Equal(t, http.StatusOK, right.Code, right.Body.String())
+	require.EqualValues(t, 1, smtp.deliveryCount())
+}
+
+func TestWebAuthnDeleteCredential_EmailsTheOwner(t *testing.T) {
+	db := iuNewTestDB(t)
+	kr := iuKeyring(t)
+	h := iuHandler(db, iuNewTestRedis(t), kr)
+	smtp := startMockEmailSMTP(t)
+	h.SetEmailService(smtp.service(t))
+	userID := iuCreateUser(t, db, iuPassword)
+	secret := iuEnrollTOTP(t, db, kr, userID)
+	iuAddWebAuthnCredential(t, db, userID)
+	iuSetFlags(t, db, userID, []string{"totp", "webauthn"})
+	var id string
+	require.NoError(t, db.QueryRow(`SELECT id FROM user_mfa_webauthn WHERE user_id = $1`, userID).Scan(&id))
+
+	c, w := iuGinContext(http.MethodDelete, "/api/v1/mfa/webauthn/credentials/"+id,
+		fmt.Sprintf(`{"password":%q,"mfa_code":%q}`, iuPassword, iuTOTPCode(t, secret)), userID, "")
+	c.Params = gin.Params{{Key: "id", Value: id}}
+	h.WebAuthnDeleteCredential(c)
+
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	require.Eventually(t, func() bool { return smtp.deliveryCount() == 1 }, 5*time.Second, 10*time.Millisecond)
+	smtp.mu.Lock()
+	defer smtp.mu.Unlock()
+	require.Contains(t, smtp.msgs[0], "A passkey or security key was removed")
 }

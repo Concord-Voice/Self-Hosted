@@ -2226,13 +2226,32 @@ func (m *webAuthnRegMeta) boundTo(c *gin.Context) bool {
 	return sameLogin && sameEpoch
 }
 
+// challengeIs reports whether challenge is the one register/begin returned for
+// this ceremony. Only the client that passed the step-up there has it.
+func (m *webAuthnRegMeta) challengeIs(challenge string) bool {
+	var session webauthn.SessionData
+	if challenge == "" || json.Unmarshal([]byte(m.Session), &session) != nil || session.Challenge == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(session.Challenge), []byte(challenge)) == 1
+}
+
 // WebAuthnRegisterFallback atomically downgrades an in-flight passkey
 // registration session to a non-resident Security Key ceremony without
-// requiring the user to re-enter password/MFA. Single-use and preserves the
-// original session TTL ceiling.
+// requiring the user to re-enter password/MFA: the caller sends the challenge
+// that register/begin returned instead. Single-use and preserves the original
+// session TTL ceiling.
 func (h *Handler) WebAuthnRegisterFallback(c *gin.Context) {
 	userID := c.GetString("user_id")
 	ctx := c.Request.Context()
+
+	var req struct {
+		Challenge string `json:"challenge"`
+	}
+	if err := bindOptionalJSON(c, &req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgInvalidRequest})
+		return
+	}
 
 	// Read only: a refused fallback must leave the ceremony it was refused for.
 	key := fmt.Sprintf(redisKeyWebAuthnReg, userID)
@@ -2245,7 +2264,7 @@ func (h *Handler) WebAuthnRegisterFallback(c *gin.Context) {
 		c.JSON(http.StatusConflict, gin.H{"error": errMsgFallbackOnce})
 		return
 	}
-	if meta.LoginFamily == "" || !meta.boundTo(c) {
+	if meta.LoginFamily == "" || !meta.boundTo(c) || !meta.challengeIs(req.Challenge) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Registration session does not match this sign-in"})
 		return
 	}
@@ -2508,6 +2527,10 @@ func (h *Handler) WebAuthnDeleteCredential(c *gin.Context) {
 		h.clearTxStepUpAfterCommit(c, userID)
 	}
 	h.emitHTTPEvent(c, securityevent.Event{EventType: securityevent.EventMFA, Outcome: securityevent.OutcomeSuccess, Severity: securityevent.SeverityInformational, ReasonCode: securityevent.ReasonFactorDisabled, AuthMethod: securityevent.AuthWebAuthn})
+	h.sendSecurityAlert(ctx, userID,
+		"A passkey or security key was removed from your Concord account",
+		"A passkey or security key was removed from your Concord Voice account. If this wasn't you, change your password and secure your account immediately.",
+	)
 
 	resp := gin.H{
 		"message": "Credential deleted",

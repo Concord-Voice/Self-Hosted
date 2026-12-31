@@ -456,7 +456,14 @@ func TestSecurityKeyRegistrationReportsWhatItRegistered(t *testing.T) {
 			require.Equal(t, http.StatusOK, begun.Code, begun.Body.String())
 			access, _ = tokensOf(t, refreshWith(ts, session))
 			if fallback {
-				begun = ts.DoRequest(http.MethodPost, fallbackURL, nil, testhelpers.AuthHeaders(access))
+				var options struct {
+					PublicKey struct {
+						Challenge string `json:"challenge"`
+					} `json:"publicKey"`
+				}
+				testhelpers.ParseJSON(t, begun, &options)
+				begun = ts.DoRequest(http.MethodPost, fallbackURL,
+					map[string]any{"challenge": options.PublicKey.Challenge}, testhelpers.AuthHeaders(access))
 				require.Equal(t, http.StatusOK, begun.Code, begun.Body.String())
 			}
 

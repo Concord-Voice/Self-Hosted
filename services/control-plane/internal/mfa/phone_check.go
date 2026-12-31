@@ -2,6 +2,7 @@ package mfa
 
 import (
 	"context"
+	"crypto/subtle"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -26,6 +27,7 @@ type phoneCheckRequest struct {
 	sessionID       string
 	operationID     string
 	code            string
+	approvedHash    string // PhoneTOTPRotateCheck.ApprovedCodeHash
 	purpose         PhoneOperationPurpose
 }
 
@@ -79,6 +81,7 @@ func (p *PhoneOperations) ApproveTOTPRotate(ctx context.Context, r PhoneTOTPRota
 		credentialEpoch: r.CredentialEpoch,
 		sessionID:       r.LoginFamily,
 		code:            r.Code,
+		approvedHash:    r.ApprovedCodeHash,
 	})
 }
 
@@ -109,9 +112,13 @@ func (p *PhoneOperations) noPendingCheckTx(ctx context.Context, tx *sql.Tx, requ
 
 // approvedTOTPRotateTx resumes an approval that this login family earned and
 // has not used, because the rotation's own transaction refused after it. The
-// provider judges a code only once, so it cannot be asked again. The caller has
-// verified the password, and the approval still expires with its operation.
+// provider judges a code only once, so it cannot be asked again: the code must
+// be the one it approved. The caller has verified the password, and the approval
+// still expires with its operation.
 func (p *PhoneOperations) approvedTOTPRotateTx(ctx context.Context, tx *sql.Tx, r phoneCheckRequest) (PhoneProof, error) {
+	if r.approvedHash == "" || subtle.ConstantTimeCompare([]byte(r.approvedHash), []byte(sha256Hex(r.code))) != 1 {
+		return PhoneProof{}, ErrPhoneMFAInvalid
+	}
 	proof := PhoneProof{UserID: r.userID, Purpose: r.purpose, ChallengeJTI: r.challengeJTI, CredentialEpoch: r.credentialEpoch}
 	err := tx.QueryRowContext(ctx, `SELECT operation_id, factor_id, factor_revision
 		FROM public.phone_mfa_operations

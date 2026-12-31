@@ -16786,8 +16786,8 @@ paths:
       - MFA
       summary: Send Email or Phone code for sole-TOTP rotation
       description: >-
-        Sends a 6-digit email or phone code that `/mfa/totp/rotate/begin` accepts together
-        with the password. It works only when the authenticator app is the account's only
+        Checks the account password, then sends a 6-digit email or phone code that
+        `/mfa/totp/rotate/begin` accepts together with the password. It works only when the authenticator app is the account's only
         inline factor and the chosen channel is an enabled MFA method. It is refused when
         sign-in requires the email and phone codes together, since one of them alone is
         not a complete factor there. A phone request repeated while an earlier one is live
@@ -16807,7 +16807,11 @@ paths:
               type: object
               required:
               - method
+              - password
               properties:
+                password:
+                  type: string
+                  description: An account without a password omits it.
                 method:
                   type: string
                   enum:
@@ -16852,10 +16856,25 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '403':
+          description: >-
+            The password is missing or wrong. When it is missing, the body sets
+            `password_required`. Nothing was sent.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StepUpError'
         '409':
           description: >-
             The account has a usable passkey or security key and must use it, requires its email and phone codes together, or already has
             another phone verification in progress.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '423':
+          description: >-
+            Too many wrong passwords locked the account's password checks.
           content:
             application/json:
               schema:
@@ -17576,6 +17595,7 @@ paths:
         and a valid enrolled MFA proof when MFA is enabled.
 
         Returns the remaining credential IDs so the client can update the authenticator.
+        The account gets an email notice.
 
         Once the change commits, every connected client of the account receives
         a `permissions_changed` WebSocket event (`data` is `{}`). It is the same
@@ -17769,7 +17789,8 @@ paths:
       summary: Continue a passkey registration as a security key
       description: >-
         Replaces the caller's passkey registration in progress with security key creation
-        options, without asking for the password and factor again. It works once per
+        options, without asking for the password and factor again. The caller sends the
+        challenge that `/mfa/webauthn/register/begin` returned instead. It works once per
         registration and only from the sign-in that began it, and it keeps the original
         5-minute expiry.
 
@@ -17778,6 +17799,19 @@ paths:
       operationId: mfaWebauthnRegisterFallback
       security:
       - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+              - challenge
+              properties:
+                challenge:
+                  type: string
+                  description: >-
+                    `publicKey.challenge` exactly as `/mfa/webauthn/register/begin` returned it.
       responses:
         '200':
           description: Security Key credential creation options (CredentialCreation)
@@ -17791,7 +17825,8 @@ paths:
                     additionalProperties: true
         '400':
           description: >-
-            No registration is in progress, or it belongs to another sign-in.
+            No registration is in progress, it belongs to another sign-in, or the challenge
+            is missing or not the one of this registration.
           content:
             application/json:
               schema:

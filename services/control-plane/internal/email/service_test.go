@@ -11,8 +11,10 @@ import (
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"fmt"
+	"io"
 	"math/big"
 	"net"
+	"net/textproto"
 	"strings"
 	"sync"
 	"testing"
@@ -518,7 +520,14 @@ func TestSendMailAuthFailure(t *testing.T) {
 
 	err := svc.SendVerificationCode(testUserEmail, "123456")
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "SMTP auth")
+	assert.Regexp(t, `^SMTP auth: server answered \d{3}$`, err.Error())
+}
+
+// A server's reply can repeat the recipient, and callers log the error.
+func TestSMTPStepErrorDropsTheServerText(t *testing.T) {
+	reply := fmt.Errorf("wrapped: %w", &textproto.Error{Code: 550, Msg: "no such user " + testUserEmail})
+	assert.EqualError(t, smtpStepError("SMTP RCPT TO", reply), "SMTP RCPT TO: server answered 550")
+	require.ErrorIs(t, smtpStepError("SMTP DATA", io.EOF), io.EOF)
 }
 
 func TestSendMailDialFailure(t *testing.T) {

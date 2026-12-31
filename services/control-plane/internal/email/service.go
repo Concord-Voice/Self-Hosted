@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/mail"
 	"net/smtp"
+	"net/textproto"
 	"net/url"
 	"strings"
 	"time"
@@ -277,6 +278,17 @@ func canonicalAccountErasureToken(value string) bool {
 	return true
 }
 
+// smtpStepError wraps the error of one SMTP step. A server's reply can repeat
+// the recipient's address, and callers log these errors, so of a reply only its
+// code is kept.
+func smtpStepError(step string, err error) error {
+	var reply *textproto.Error
+	if errors.As(err, &reply) {
+		return fmt.Errorf("%s: server answered %d", step, reply.Code)
+	}
+	return fmt.Errorf("%s: %w", step, err)
+}
+
 // sendMail handles the SMTP connection and message delivery.
 func (s *Service) sendMail(from, to, msg string) error {
 	addr := net.JoinHostPort(s.host, fmt.Sprintf("%d", s.port))
@@ -299,13 +311,13 @@ func (s *Service) sendMail(from, to, msg string) error {
 	client, err := smtp.NewClient(conn, s.host)
 	if err != nil {
 		_ = conn.Close()
-		return fmt.Errorf("create SMTP client: %w", err)
+		return smtpStepError("create SMTP client", err)
 	}
 	defer func() { _ = client.Close() }()
 
 	if ok, _ := client.Extension("STARTTLS"); ok {
 		if err := client.StartTLS(tlsCfg); err != nil {
-			return fmt.Errorf("STARTTLS: %w", err)
+			return smtpStepError("STARTTLS", err)
 		}
 	} else {
 		return fmt.Errorf("SMTP server does not support STARTTLS — refusing to send codes over plaintext")
@@ -313,28 +325,31 @@ func (s *Service) sendMail(from, to, msg string) error {
 
 	if s.username != "" {
 		if err := client.Auth(auth); err != nil {
-			return fmt.Errorf("SMTP auth: %w", err)
+			return smtpStepError("SMTP auth", err)
 		}
 	}
 
 	if err := client.Mail(from); err != nil {
-		return fmt.Errorf("SMTP MAIL FROM: %w", err)
+		return smtpStepError("SMTP MAIL FROM", err)
 	}
 	if err := client.Rcpt(to); err != nil {
-		return fmt.Errorf("SMTP RCPT TO: %w", err)
+		return smtpStepError("SMTP RCPT TO", err)
 	}
 	w, err := client.Data()
 	if err != nil {
-		return fmt.Errorf("SMTP DATA: %w", err)
+		return smtpStepError("SMTP DATA", err)
 	}
 	if _, err := w.Write([]byte(msg)); err != nil {
-		return fmt.Errorf("SMTP write: %w", err)
+		return smtpStepError("SMTP write", err)
 	}
 	if err := w.Close(); err != nil {
-		return fmt.Errorf("SMTP close data: %w", err)
+		return smtpStepError("SMTP close data", err)
 	}
 
-	return client.Quit()
+	if err := client.Quit(); err != nil {
+		return smtpStepError("SMTP QUIT", err)
+	}
+	return nil
 }
 
 // SendOwnershipTransferNotification sends an ownership transfer notification to the server owner.
