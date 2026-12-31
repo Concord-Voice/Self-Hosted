@@ -1422,7 +1422,7 @@ _RUN_TIMEOUT = 2580
 # The isolated attested guest may run under software emulation.
 _ATTESTED_RUN_TIMEOUT = 150 * 60
 # Retain time inside that deadline for two bounded media observations.
-_ATTESTED_STARTUP_OBSERVATION_RESERVE = 20
+_ATTESTED_STARTUP_OBSERVATION_RESERVE = 2 * _MEDIA_DIAG_TIMEOUT + 20
 # Startups use the remaining shared run budget and retain startup diagnostics.
 _START_TIMEOUT = _RUN_TIMEOUT
 _LIVE_READY_TIMEOUT = 180
@@ -2074,7 +2074,8 @@ class AcceptanceRunner:
             try:
                 startup_budget = self._run_budget()
                 if attested_observe:
-                    startup_budget = self._bounded_timeout(startup_budget) - _ATTESTED_STARTUP_OBSERVATION_RESERVE
+                    startup_budget = self._bounded_timeout(startup_budget)
+                    startup_budget -= min(_ATTESTED_STARTUP_OBSERVATION_RESERVE, startup_budget / 2)
                     if startup_budget <= 0:
                         raise AcceptanceError("COMMAND_FAILED", 124)
                 result = self._execute(command, timeout=startup_budget)

@@ -357,7 +357,7 @@ bundle (services/media-plane):
 | winston-transport | 4.9.0 | MIT | https://github.com/winstonjs/winston-transport |
 | winston | 3.19.0 | MIT | https://github.com/winstonjs/winston |
 | wrappy | 1.0.2 | ISC | https://github.com/npm/wrappy |
-| ws | 8.23.1 | MIT | https://github.com/websockets/ws |
+| ws | 8.23.4 | MIT | https://github.com/websockets/ws |
 
 ---
 

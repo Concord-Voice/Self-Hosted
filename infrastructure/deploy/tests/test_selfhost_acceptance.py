@@ -4487,8 +4487,8 @@ class AttestedBundleAcceptanceTests(_PublicBundleAcceptanceFixture, unittest.Tes
              mock.patch.object(acceptance.AcceptanceRunner, "run", observe_failure), \
              mock.patch("sys.stdout", stdout), mock.patch("sys.stderr", stderr):
             self.assertEqual(self.invoke_bundle(), 1)
-        self.assertEqual(observed, [("startup", 8980), ("inspect", 150), ("logs", 150)],
-                         "attested initial startup must reserve 20 seconds for owned media diagnostics")
+        self.assertEqual(observed, [("startup", 8680), ("inspect", 150), ("logs", 150)],
+                         "attested initial startup must reserve 320 seconds for owned media diagnostics")
         self.assertEqual(errors, [("COMMAND_FAILED", 124)])
         record = self.record()
         self.assertEqual([check["assertion"] for check in record["checks"] if check["status"] == "FAIL"],
@@ -4522,7 +4522,7 @@ class AttestedBundleAcceptanceTests(_PublicBundleAcceptanceFixture, unittest.Tes
         with mock.patch.object(acceptance.time, "monotonic", side_effect=lambda: clock), \
              mock.patch.object(self.executor, "run", side_effect=timed_run):
             self.assertNotEqual(self.invoke_bundle(), 0)
-        self.assertEqual(startup_budgets, [8980, 5400, 1800])
+        self.assertEqual(startup_budgets, [8680, 5400, 1800])
         self.assertTrue(any(row["assertion"] == "startup_timeout" and row["status"] == "FAIL"
                             for row in self.record()["checks"]))
         self.assertEqual([timeout for verb, timeout in self.executor.wrapper_timeouts
