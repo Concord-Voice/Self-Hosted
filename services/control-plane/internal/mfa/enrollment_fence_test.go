@@ -262,9 +262,12 @@ func TestUpgradeProofDoesNotSurviveReEnable(t *testing.T) {
 	}, nil)
 	require.Equal(t, http.StatusOK, proved.Code, proved.Body.String())
 
+	// D1 refuses disabling the sole real MFA factor; verify the
+	// refusal, then simulate a new mfa_enabled_at to exercise the upgrade fence.
 	off := ts.DoRequest(http.MethodPost, urlTOTPDisable, map[string]any{"password": testPassword, "code": backup[0]}, owner)
-	require.Equal(t, http.StatusOK, off.Code, off.Body.String())
-	enrollTOTP(t, ts, user) // a different secret, a new mfa_enabled_at
+	require.Equal(t, http.StatusConflict, off.Code, off.Body.String())
+	_, err := ts.DB.Exec(`UPDATE users SET mfa_enabled_at = mfa_enabled_at + interval '1 second' WHERE id = $1`, user.ID)
+	require.NoError(t, err)
 
 	w := refreshWith(ts, oldSession)
 	require.Equal(t, http.StatusForbidden, w.Code, w.Body.String())
@@ -394,8 +397,14 @@ func TestEmailMFANeedsAnInlineFactorWhenActivated(t *testing.T) {
 	owner := testhelpers.AuthHeaders(user.AccessToken)
 	_, backup := enrollTOTP(t, ts, user)
 	require.NoError(t, ts.Redis.Set(t.Context(), "mfa_emailsms_setup:"+user.ID+":email", "123456", time.Minute).Err())
+	// D1 refuses removing the sole real factor via API; simulate
+	// the zero-inline-factor state directly to keep testing the verify-time fence.
 	off := ts.DoRequest(http.MethodPost, urlTOTPDisable, map[string]any{"password": testPassword, "code": backup[0]}, owner)
-	require.Equal(t, http.StatusOK, off.Code, off.Body.String())
+	require.Equal(t, http.StatusConflict, off.Code, off.Body.String())
+	_, err := ts.DB.Exec(`DELETE FROM user_mfa_totp WHERE user_id = $1`, user.ID)
+	require.NoError(t, err)
+	_, err = ts.DB.Exec(`UPDATE users SET mfa_enabled = false, mfa_methods = '{}', mfa_enabled_at = NULL WHERE id = $1`, user.ID)
+	require.NoError(t, err)
 
 	w := ts.DoRequest(http.MethodPost, urlEmailSmsVerify, map[string]any{"codes": map[string]string{"email": "123456"}}, owner)
 
@@ -431,4 +440,58 @@ func TestOverlappingRefusedEmailActivationsLeaveNothingOn(t *testing.T) {
 	require.Equal(t, http.StatusConflict, overlap)
 	require.Empty(t, mfaMethodsOf(t, ts, user.ID))
 	require.Zero(t, ts.Redis.Exists(t.Context(), key).Val(), "the refused method is taken back")
+}
+
+// The finish answer says what was registered, and a token refresh during the
+// ceremony does not end it.
+func TestSecurityKeyRegistrationReportsWhatItRegistered(t *testing.T) {
+	const fallbackURL = "/api/v1/mfa/webauthn/register/fallback"
+	for _, fallback := range []bool{false, true} {
+		t.Run(map[bool]string{false: "passkey", true: "fallback"}[fallback], func(t *testing.T) {
+			ts := setupTS(t)
+			user := ts.CreateTestUser(t, "fencekind")
+			access, session := tokensOf(t, passwordLogin(ts, user))
+			begun := ts.DoRequest(http.MethodPost, urlWebAuthnRegBegin,
+				map[string]any{"password": testPassword, "allow_passkey_login": true}, testhelpers.AuthHeaders(access))
+			require.Equal(t, http.StatusOK, begun.Code, begun.Body.String())
+			access, _ = tokensOf(t, refreshWith(ts, session))
+			if fallback {
+				var options struct {
+					PublicKey struct {
+						Challenge string `json:"challenge"`
+					} `json:"publicKey"`
+				}
+				testhelpers.ParseJSON(t, begun, &options)
+				begun = ts.DoRequest(http.MethodPost, fallbackURL,
+					map[string]any{"challenge": options.PublicKey.Challenge}, testhelpers.AuthHeaders(access))
+				require.Equal(t, http.StatusOK, begun.Code, begun.Body.String())
+			}
+
+			finish := newSoftKey(t, "kind").finish(t, ts, access, begun)
+
+			require.Equal(t, http.StatusOK, finish.Code, finish.Body.String())
+			body := jsonBody(t, finish)
+			require.Equal(t, fallback, body["downgraded_from_passkey"])
+			require.Equal(t, !fallback, body["is_passkey"])
+			require.Equal(t, map[bool]string{false: "passkey", true: "hardware"}[fallback], body["credential_type"])
+		})
+	}
+}
+
+// A finish from another sign-in is refused and leaves the registration open for
+// the one that began it.
+func TestWebAuthnRegisterFinish_OtherSignInLeavesItOpen(t *testing.T) {
+	ts := setupTS(t)
+	user := ts.CreateTestUser(t, "otherfinish")
+	access, _ := tokensOf(t, passwordLogin(ts, user))
+	key := newSoftKey(t, "own-key")
+	begun := key.begin(ts, access)
+	require.Equal(t, http.StatusOK, begun.Code, begun.Body.String())
+
+	other := key.finish(t, ts, ts.RenewedAccessToken(t, user.ID), begun)
+	require.Equal(t, http.StatusBadRequest, other.Code, other.Body.String())
+	own := key.finish(t, ts, access, begun)
+	require.Equal(t, http.StatusOK, own.Code, own.Body.String())
+	again := key.finish(t, ts, access, begun)
+	require.Equal(t, http.StatusBadRequest, again.Code, again.Body.String())
 }

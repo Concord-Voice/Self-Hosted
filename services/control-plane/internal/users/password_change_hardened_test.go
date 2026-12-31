@@ -201,22 +201,6 @@ func TestPasswordChangeHardenedSupplementalAndSecondaryValidation(t *testing.T) 
 	assert.Contains(t, suppMsg, "challenge_id")
 }
 
-func TestPasswordChangeHardenedMaskEmailAddress(t *testing.T) {
-	assert.Equal(t, "a***@example.com", maskEmailAddress("alice@example.com"))
-	assert.Equal(t, "***@example.com", maskEmailAddress("a@example.com"))
-	assert.Equal(t, "***", maskEmailAddress("not-an-email"))
-	assert.Equal(t, "***", maskEmailAddress(""))
-	assert.Equal(t, "b***@concord.test", maskEmailAddress("  bob@concord.test  "))
-}
-
-func TestPasswordChangeHardenedCanonicalFactorFamily(t *testing.T) {
-	assert.Equal(t, "totp", canonicalFactorFamily("totp"))
-	assert.Equal(t, "totp", canonicalFactorFamily("TOTP"))
-	assert.Equal(t, "totp", canonicalFactorFamily("backup_code"))
-	assert.Equal(t, "webauthn", canonicalFactorFamily("webauthn"))
-	assert.Equal(t, "phone", canonicalFactorFamily("phone"))
-}
-
 func TestPasswordChangeHardenedRecoveryStateErrors(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
@@ -251,26 +235,26 @@ func TestPasswordChangeHardenedRecoveryStateErrors(t *testing.T) {
 	})
 }
 
-func TestPasswordChangeHardenedSettersAndFailClosedBudget(t *testing.T) {
+type noPhoneSecondaryMFA struct{ SecondaryMFAChecker }
+
+func TestPasswordChangeHardenedSettersAndMissingSession(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	h := &Handler{log: logger.New("error")}
 	assert.False(t, h.HasAccountRecovery())
-
 	h.SetAccountRecovery(&accountrecovery.Service{})
+	assert.False(t, h.HasAccountRecovery(), "recovery without a second factor checker is not wired")
+	h.SetSecondaryMFAChecker(noPhoneSecondaryMFA{})
 	assert.True(t, h.HasAccountRecovery())
 
-	// Missing Redis fails closed with 503.
-	w := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(w)
-	c.Request = httptest.NewRequest(http.MethodPost, "/api/v1/users/me/password/forgot/send-code", nil)
-	c.Set("user_id", uuid.NewString())
-	h.SendForgotPasswordEmailCode(c)
-	assert.Equal(t, http.StatusServiceUnavailable, w.Code)
-
-	// Missing user_id returns 401.
-	w2 := httptest.NewRecorder()
-	c2, _ := gin.CreateTestContext(w2)
-	c2.Request = httptest.NewRequest(http.MethodPost, "/api/v1/users/me/password/forgot/send-code", nil)
-	h.SendForgotPasswordEmailCode(c2)
-	assert.Equal(t, http.StatusUnauthorized, w2.Code)
+	// A user ID alone is not a verified session.
+	for _, userID := range []string{"", uuid.NewString()} {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodPost, "/api/v1/users/me/password/forgot/send-code", nil)
+		if userID != "" {
+			c.Set("user_id", userID)
+		}
+		h.SendForgotPasswordEmailCode(c)
+		assert.Equal(t, http.StatusUnauthorized, w.Code)
+	}
 }

@@ -2,291 +2,115 @@ package database_test
 
 import (
 	"database/sql"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
-	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-const migration000287Check = "23514" // check_violation
+// Migration 000287 (#615): consent evidence columns on phone_mfa_consent_events.
+// Every round trip and refusal runs in a transaction that is rolled back.
 
-func migration000287SQL(t *testing.T, direction string) string {
+const m287Table = "phone_mfa_consent_events"
+
+func m287SQL(t *testing.T, direction string) string {
 	t.Helper()
-	recovery := migrationReadFile(t, "../../migrations/000287_account_recovery_window."+direction+".sql")
-	validate := migrationReadFile(t, "../../migrations/000288_validate_phone_mfa_secondary_purpose."+direction+".sql")
-	if direction == "down" {
-		return validate + "\n" + recovery
-	}
-	return recovery + "\n" + validate
+	contents, err := os.ReadFile(filepath.Clean("../../migrations/000287_phone_consent_evidence." + direction + ".sql"))
+	require.NoError(t, err)
+	return string(contents)
 }
 
-func migration000287Fresh(t *testing.T, db *sql.DB) *sql.Tx {
-	t.Helper()
+// m287Insert writes one consent event with one extra column list and its values.
+func m287Insert(q migrationExecer, action, columns, values string) error {
+	statement := `INSERT INTO phone_mfa_consent_events
+		(consent_id, destination_digest, action, route, consent_version, terms_url, privacy_url`
+	tail := `) VALUES ($1, $2, $3, 'text', 'v1', 'https://terms.test', 'https://privacy.test'`
+	if columns != "" {
+		statement, tail = statement+", "+columns, tail+", "+values
+	}
+	_, err := q.Exec(statement+tail+")", uuid.New(), strings.Repeat("a", 64), action)
+	return err
+}
+
+func TestMigration000287_RoundTripAndChecks(t *testing.T) {
+	db, cleanup := setupOwnerDB(t)
+	defer cleanup()
 	tx, err := db.Begin()
 	require.NoError(t, err)
-	t.Cleanup(func() { migrationRollback(t, tx) })
-	_, err = tx.Exec(migration000287SQL(t, "down"))
-	require.NoError(t, err, "down must run on the migrated schema")
-	_, err = tx.Exec(migration000287SQL(t, "up"))
-	require.NoError(t, err, "up must run after down")
-	return tx
-}
+	defer migrationRollback(t, tx)
 
-func migration000287TableExists(t *testing.T, tx *sql.Tx, name string) bool {
-	t.Helper()
-	var exists bool
-	require.NoError(t, tx.QueryRow(`SELECT to_regclass($1) IS NOT NULL`, name).Scan(&exists))
-	return exists
-}
-
-func migration000287ConstraintDef(t *testing.T, tx *sql.Tx, table, conname string) (def string, validated bool) {
-	t.Helper()
-	err := tx.QueryRow(`
-		SELECT pg_get_constraintdef(c.oid), c.convalidated
-		FROM pg_constraint c
-		JOIN pg_class r ON r.oid = c.conrelid
-		WHERE r.relname = $1 AND c.conname = $2
-	`, table, conname).Scan(&def, &validated)
-	if err == sql.ErrNoRows {
-		return "", false
+	comments := func() (out string) {
+		require.NoError(t, tx.QueryRow(`SELECT string_agg(description, E'\n' ORDER BY classoid, objsubid)
+			FROM pg_description WHERE objoid IN ('phone_mfa_consent_events'::regclass,
+				'phone_mfa_stamp_termination_retention()'::regprocedure)`).Scan(&out))
+		return out
 	}
+	applied, appliedComments := migrationSchemaSnapshot(t, tx, m287Table), comments()
+	for _, application := range []string{"desktop", "ios", "android", "web"} {
+		require.NoError(t, m287Insert(tx, "grant", "client_application, client_version", "'"+application+"', repeat('1', 32)"))
+	}
+	_, err = tx.Exec("DELETE FROM phone_mfa_consent_events")
 	require.NoError(t, err)
-	return def, validated
-}
-
-func migration000287ExpectCheck(t *testing.T, tx *sql.Tx, query string, args ...any) {
-	t.Helper()
-	_, err := tx.Exec(`SAVEPOINT m285`)
+	// A record from before this change has no evidence and does not block the down.
+	require.NoError(t, m287Insert(tx, "grant", "", ""))
+	_, err = tx.Exec(m287SQL(t, "down"))
 	require.NoError(t, err)
-	_, err = tx.Exec(query, args...)
-	migrationRequirePQError(t, err, migration000287Check, "")
-	_, err = tx.Exec(`ROLLBACK TO SAVEPOINT m285`)
+	assert.NotEqual(t, applied, migrationSchemaSnapshot(t, tx, m287Table))
+	assert.Contains(t, comments(), "Consent and withdrawal receipts without OTPs or plaintext phone numbers.")
+	assert.Contains(t, comments(), "Keyed destination digest; routable number is intentionally absent.")
+	assert.Contains(t, comments(), "Operator-configured retention deadline for this pseudonymous receipt.")
+	_, err = tx.Exec(m287SQL(t, "up"))
 	require.NoError(t, err)
-}
+	assert.Equal(t, applied, migrationSchemaSnapshot(t, tx, m287Table))
+	assert.Equal(t, appliedComments, comments())
 
-func migration000287SeedPhoneGeneration(t *testing.T, tx *sql.Tx) uuid.UUID {
-	t.Helper()
-	var genID uuid.UUID
-	err := tx.QueryRow(`
-		INSERT INTO phone_mfa_provider_generations (service_namespace, provider_service_sid, state)
-		VALUES ($1, $2, 'active')
-		RETURNING generation_id
-	`, "m285-ns-"+uuid.NewString(), "VA00000000000000000000000000000000").Scan(&genID)
-	require.NoError(t, err)
-	return genID
-}
-
-func TestMigration000287_StaticInvariants(t *testing.T) {
-	files := []string{
-		"../../migrations/000287_account_recovery_window.up.sql",
-		"../../migrations/000287_account_recovery_window.down.sql",
-		"../../migrations/000288_validate_phone_mfa_secondary_purpose.up.sql",
-		"../../migrations/000288_validate_phone_mfa_secondary_purpose.down.sql",
-	}
-	forbiddenCols := []string{"enrolled_at", "enrol_class", "matures_at"}
-	for _, f := range files {
-		content := strings.ToLower(migrationReadFile(t, f))
-		assert.NotContains(t, content, "alter table users", "%s must not alter users table", f)
-		for _, col := range forbiddenCols {
-			assert.NotContains(t, content, col, "%s must not use forbidden column name %q", f, col)
-		}
-	}
-
-	up000287 := migrationReadFile(t, "../../migrations/000287_account_recovery_window.up.sql")
-	assert.Contains(t, up000287, "SET LOCAL lock_timeout = '3s';")
-	assert.Contains(t, up000287, "phone_mfa_operations_purpose_check_v2")
-	assert.Contains(t, up000287, "'secondary_mfa'")
-	assert.Contains(t, up000287, "NOT VALID")
-
-	down000287 := migrationReadFile(t, "../../migrations/000287_account_recovery_window.down.sql")
-	assert.Contains(t, down000287, "SET LOCAL lock_timeout = '3s';")
-	assert.Contains(t, down000287, "to_regclass('account_recovery_states')")
-	assert.Contains(t, down000287, "to_regclass('phone_mfa_operations')")
-	assert.Contains(t, down000287, "LOCK TABLE account_recovery_states IN ACCESS EXCLUSIVE MODE")
-	assert.Contains(t, down000287, "LOCK TABLE phone_mfa_operations IN ACCESS EXCLUSIVE MODE")
-	assert.Contains(t, down000287, "RAISE EXCEPTION")
-	assert.Contains(t, down000287, "VALIDATE CONSTRAINT phone_mfa_operations_purpose_check")
-
-	up000288 := migrationReadFile(t, "../../migrations/000288_validate_phone_mfa_secondary_purpose.up.sql")
-	assert.Contains(t, up000288, "SET LOCAL lock_timeout = '3s';")
-	assert.Contains(t, up000288, "VALIDATE CONSTRAINT phone_mfa_operations_purpose_check")
-
-	down000288 := strings.TrimSpace(migrationReadFile(t, "../../migrations/000288_validate_phone_mfa_secondary_purpose.down.sql"))
-	for _, line := range strings.Split(down000288, "\n") {
-		trimmed := strings.TrimSpace(line)
-		assert.True(t, trimmed == "" || strings.HasPrefix(trimmed, "--"),
-			"000288 down migration must be a comment-only no-op, got: %q", line)
-	}
-}
-
-func TestMigration000287_UpDownUpRoundTrip(t *testing.T) {
-	testhelpers.SetupTestServer(t)
-	tx := migration000287Fresh(t, testhelpers.AdminDB(t))
-
-	tables := []string{
-		"account_recovery_states",
-		"account_recovery_snapshots",
-		"account_change_challenges",
-		"sso_reauth_proofs",
-	}
-	for _, tbl := range tables {
-		assert.True(t, migration000287TableExists(t, tx, tbl), "table %s should exist after up", tbl)
-	}
-
-	def, validated := migration000287ConstraintDef(t, tx, "phone_mfa_operations", "phone_mfa_operations_purpose_check")
-	assert.Contains(t, def, "secondary_mfa")
-	assert.True(t, validated, "000288 must leave purpose CHECK validated")
-
-	_, err := tx.Exec(migration000287SQL(t, "down"))
-	require.NoError(t, err)
-	for _, tbl := range tables {
-		assert.False(t, migration000287TableExists(t, tx, tbl), "table %s should be dropped after down", tbl)
-	}
-	def, validated = migration000287ConstraintDef(t, tx, "phone_mfa_operations", "phone_mfa_operations_purpose_check")
-	assert.NotEmpty(t, def)
-	assert.NotContains(t, def, "secondary_mfa")
-	assert.True(t, validated, "down must leave original 5-value CHECK validated")
-
-	_, err = tx.Exec(migration000287SQL(t, "up"))
-	require.NoError(t, err, "up must reapply cleanly after down")
-	for _, tbl := range tables {
-		assert.True(t, migration000287TableExists(t, tx, tbl), "table %s should exist after reapply", tbl)
-	}
-	def, validated = migration000287ConstraintDef(t, tx, "phone_mfa_operations", "phone_mfa_operations_purpose_check")
-	assert.Contains(t, def, "secondary_mfa")
-	assert.True(t, validated)
-}
-
-func TestMigration000287_RefusesRollbackWithActiveRecoveryState(t *testing.T) {
-	cases := []struct {
-		name  string
-		query string
-	}{
-		{
-			name: "recovery_eligible",
-			query: `INSERT INTO account_recovery_states
-				(user_id, state, eligible_opened_at, eligible_expires_at, last_trigger_kind)
-				VALUES ($1, 'recovery_eligible', now(), now() + interval '48 hours', 'email_change')`,
-		},
-		{
-			name: "in_recovery",
-			query: `INSERT INTO account_recovery_states
-				(user_id, state, recovery_started_at, last_trigger_kind)
-				VALUES ($1, 'in_recovery', now(), 'password_change')`,
-		},
-		{
-			name: "future_post_recovery",
-			query: `INSERT INTO account_recovery_states
-				(user_id, state, post_recovery_until, last_trigger_kind)
-				VALUES ($1, 'post_recovery', now() + interval '24 hours', 'forgot_password_reset')`,
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			ts := testhelpers.SetupTestServer(t)
-			user := ts.CreateTestUser(t, "m285_"+tc.name)
-			tx := migration000287Fresh(t, testhelpers.AdminDB(t))
-
-			_, err := tx.Exec(tc.query, user.ID)
+	for name, tc := range map[string]struct{ action, columns, values, constraint string }{
+		"partial sealed number":    {"grant", "phone_ciphertext", `'\x01'`, "phone_mfa_consent_events_phone_check"},
+		"number on a withdrawal":   {"withdraw", "phone_ciphertext, phone_nonce, encryption_key_version", `'\x01', '\x01', 1`, "phone_mfa_consent_events_phone_check"},
+		"key version zero":         {"grant", "phone_ciphertext, phone_nonce, encryption_key_version", `'\x01', '\x01', 0`, "phone_mfa_consent_events_phone_check"},
+		"unknown application":      {"grant", "client_application", `'toaster'`, "phone_mfa_consent_events_application_check"},
+		"version too long":         {"grant", "client_version", `repeat('1', 33)`, "phone_mfa_consent_events_version_check"},
+		"grant that names a grant": {"grant", "grant_consent_id", `gen_random_uuid()`, "phone_mfa_consent_events_grant_check"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := tx.Exec("SAVEPOINT refused")
 			require.NoError(t, err)
-
-			_, err = tx.Exec(migration000287SQL(t, "down"))
-			require.ErrorContains(t, err, "refusing downgrade")
+			migrationRequirePQError(t, m287Insert(tx, tc.action, tc.columns, tc.values), "23514", tc.constraint)
+			_, err = tx.Exec("ROLLBACK TO SAVEPOINT refused")
+			require.NoError(t, err)
 		})
 	}
 }
 
-func TestMigration000287_RefusesRollbackWithSecondaryMFAPurpose(t *testing.T) {
-	ts := testhelpers.SetupTestServer(t)
-	user := ts.CreateTestUser(t, "m285_sec_mfa")
-	tx := migration000287Fresh(t, testhelpers.AdminDB(t))
+func TestMigration000287_DownRefusesWhileEvidenceExists(t *testing.T) {
+	db, cleanup := setupOwnerDB(t)
+	defer cleanup()
+	const message = "cannot roll back phone consent evidence while a record holds it"
 
-	genID := migration000287SeedPhoneGeneration(t, tx)
-	_, err := tx.Exec(`
-		INSERT INTO phone_mfa_operations
-			(user_id, purpose, factor_revision, destination_digest, provider_generation, expires_at)
-		VALUES
-			($1, 'secondary_mfa', $2, $3, $4, now() + interval '10 minutes')
-	`, user.ID, uuid.New(), strings.Repeat("a", 64), genID)
-	require.NoError(t, err)
+	for name, tc := range map[string]struct{ action, columns, values string }{
+		"sealed number": {"grant", "phone_ciphertext, phone_nonce, encryption_key_version", `'\x01', '\x01', 1`},
+		"address":       {"grant", "ip_address", `'192.0.2.1'`},
+		"application":   {"grant", "client_application", `'web'`},
+		"version":       {"grant", "client_version", `'1.2.3'`},
+		"grant link":    {"withdraw", "grant_consent_id", `gen_random_uuid()`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			tx, err := db.Begin()
+			require.NoError(t, err)
+			defer migrationRollback(t, tx)
+			require.NoError(t, m287Insert(tx, tc.action, tc.columns, tc.values))
+			_, err = tx.Exec(m287SQL(t, "down"))
+			migrationRequirePQError(t, err, "23001", "")
+			assert.Contains(t, err.Error(), message)
+		})
+	}
 
-	_, err = tx.Exec(migration000287SQL(t, "down"))
-	require.ErrorContains(t, err, "refusing downgrade")
-}
-
-func TestMigration000287_Constraints(t *testing.T) {
-	ts := testhelpers.SetupTestServer(t)
-	user := ts.CreateTestUser(t, "m285_constraints")
-	tx := migration000287Fresh(t, testhelpers.AdminDB(t))
-
-	// account_recovery_states: recovery_eligible requires valid window timestamps.
-	migration000287ExpectCheck(t, tx, `
-		INSERT INTO account_recovery_states (user_id, state)
-		VALUES ($1, 'recovery_eligible')
-	`, user.ID)
-
-	// account_recovery_snapshots: TOTP tuple must be all-or-nothing with key_version > 0.
-	migration000287ExpectCheck(t, tx, `
-		INSERT INTO account_recovery_snapshots (
-			user_id, trigger_kind, old_username, new_username,
-			old_primary_email, new_primary_email,
-			old_primary_email_norm, new_primary_email_norm,
-			old_password_hash, new_password_hash,
-			totp_secret_enc, expires_at
-		) VALUES (
-			$1, 'email_change', 'olduser', 'newuser',
-			'old@example.com', 'new@example.com',
-			'old@example.com', 'new@example.com',
-			'oldhash', 'newhash',
-			decode('0102', 'hex'), now() + interval '48 hours'
-		)
-	`, user.ID)
-
-	// account_recovery_snapshots: JSONB fields must be arrays.
-	migration000287ExpectCheck(t, tx, `
-		INSERT INTO account_recovery_snapshots (
-			user_id, trigger_kind, old_username, new_username,
-			old_primary_email, new_primary_email,
-			old_primary_email_norm, new_primary_email_norm,
-			old_password_hash, new_password_hash,
-			backup_emails_snapshot, expires_at
-		) VALUES (
-			$1, 'email_change', 'olduser', 'newuser',
-			'old@example.com', 'new@example.com',
-			'old@example.com', 'new@example.com',
-			'oldhash', 'newhash',
-			'{}'::jsonb, now() + interval '48 hours'
-		)
-	`, user.ID)
-
-	// account_change_challenges: code_hash must be 32 bytes when present.
-	migration000287ExpectCheck(t, tx, `
-		INSERT INTO account_change_challenges (
-			user_id, action_kind, login_family_id, code_hash, expires_at
-		) VALUES (
-			$1, 'email_change_secondary', $2, decode('010203', 'hex'), now() + interval '10 minutes'
-		)
-	`, user.ID, uuid.New())
-
-	// account_change_challenges: send_count bounded to 0..3.
-	migration000287ExpectCheck(t, tx, `
-		INSERT INTO account_change_challenges (
-			user_id, action_kind, login_family_id, send_count, expires_at
-		) VALUES (
-			$1, 'email_change_secondary', $2, 4, now() + interval '10 minutes'
-		)
-	`, user.ID, uuid.New())
-
-	// sso_reauth_proofs: token_hash must be 32 bytes.
-	migration000287ExpectCheck(t, tx, `
-		INSERT INTO sso_reauth_proofs (
-			token_hash, user_id, provider, purpose, login_family_id, expires_at
-		) VALUES (
-			decode('010203', 'hex'), $1, 'google', 'account.email_change', $2, now() + interval '5 minutes'
-		)
-	`, user.ID, uuid.New())
+	t.Run("checks only after it holds the lock", func(t *testing.T) {
+		migrationRequireGuardRunsUnderLock(t, db, m287SQL(t, "down"), m287Table, message,
+			func(tx *sql.Tx) error { return m287Insert(tx, "grant", "client_version", `'1.2.3'`) })
+	})
 }

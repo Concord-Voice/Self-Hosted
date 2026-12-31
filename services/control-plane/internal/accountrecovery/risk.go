@@ -10,10 +10,10 @@ import (
 
 // Fixed classifier reasons returned by AssessDeviceRisk.
 const (
+	RiskReasonSessionUnknown         = "session_unknown"
 	RiskReasonSessionMachineMismatch = "session_machine_mismatch"
 	RiskReasonSessionIPMismatch      = "session_ip_mismatch"
 	RiskReasonTrustedRecoveryDevice  = "trusted_recovery_device"
-	RiskReasonEstablishedLoginFamily = "established_login_family"
 	RiskReasonKnownDeviceHistory     = "known_device_history"
 	RiskReasonNewAccountGrace        = "new_account_grace"
 	RiskReasonUnseenDevice           = "unseen_device"
@@ -23,7 +23,6 @@ const (
 // DeviceSignal carries the request and session signals inspected by AssessDeviceRisk.
 type DeviceSignal struct {
 	UserID         string
-	LoginFamilyID  string
 	RefreshTokenID string
 	MachineID      string
 	IPAddress      string
@@ -36,7 +35,7 @@ type DeviceRiskResult struct {
 	Reason string
 }
 
-// AssessDeviceRisk runs the 6-step risky/unseen-device classifier outside any
+// AssessDeviceRisk runs the 5-step risky/unseen-device classifier outside any
 // mutating transaction. Database errors fail closed with Risky: true.
 func AssessDeviceRisk(ctx context.Context, db *sql.DB, sig DeviceSignal) (DeviceRiskResult, error) {
 	if db == nil || strings.TrimSpace(sig.UserID) == "" {
@@ -56,7 +55,8 @@ func AssessDeviceRisk(ctx context.Context, db *sql.DB, sig DeviceSignal) (Device
 		return DeviceRiskResult{Risky: true, Reason: reason}, nil
 	}
 
-	// Step 2: Trusted recovery device match.
+	// Step 2: Trusted recovery device match (>= 24h). A device designated just
+	// now proves nothing: the person asking may have designated it.
 	if reqMachineID != "" {
 		var trusted bool
 		err = db.QueryRowContext(ctx, `
@@ -64,6 +64,7 @@ func AssessDeviceRisk(ctx context.Context, db *sql.DB, sig DeviceSignal) (Device
 				SELECT 1
 				FROM trusted_recovery_devices
 				WHERE user_id = $1 AND machine_id = $2
+				  AND designated_at <= NOW() - INTERVAL '24 hours'
 			)`, sig.UserID, reqMachineID).Scan(&trusted)
 		if err != nil {
 			return DeviceRiskResult{Risky: true, Reason: RiskReasonDBError}, fmt.Errorf("accountrecovery: check trusted recovery device: %w", err)
@@ -73,27 +74,8 @@ func AssessDeviceRisk(ctx context.Context, db *sql.DB, sig DeviceSignal) (Device
 		}
 	}
 
-	// Step 3: Established login family (>= 24h) with no step-1 mismatch.
-	if familyID := strings.TrimSpace(sig.LoginFamilyID); familyID != "" {
-		var established bool
-		err = db.QueryRowContext(ctx, `
-			SELECT EXISTS (
-				SELECT 1
-				FROM login_families
-				WHERE family_id = $1
-				  AND user_id = $2
-				  AND terminal_at IS NULL
-				  AND created_at <= NOW() - INTERVAL '24 hours'
-			)`, familyID, sig.UserID).Scan(&established)
-		if err != nil {
-			return DeviceRiskResult{Risky: true, Reason: RiskReasonDBError}, fmt.Errorf("accountrecovery: check login family age: %w", err)
-		}
-		if established {
-			return DeviceRiskResult{Risky: false, Reason: RiskReasonEstablishedLoginFamily}, nil
-		}
-	}
-
-	// Step 4: Previously seen device history (>= 24h).
+	// Step 3: Previously seen device history (>= 24h). The age of the login
+	// family doesn't count: a refresh can move an old session to a new device.
 	seen, err := checkDeviceHistory(ctx, db, sig.UserID, reqMachineID, reqIP, reqUA)
 	if err != nil {
 		return DeviceRiskResult{Risky: true, Reason: RiskReasonDBError}, err
@@ -102,7 +84,7 @@ func AssessDeviceRisk(ctx context.Context, db *sql.DB, sig DeviceSignal) (Device
 		return DeviceRiskResult{Risky: false, Reason: RiskReasonKnownDeviceHistory}, nil
 	}
 
-	// Step 5: New-account initial session grace (< 24h since signup) with no
+	// Step 4: New-account initial session grace (< 24h since signup) with no
 	// other distinct machine_id on an earlier refresh_tokens row.
 	inGrace, err := checkNewAccountGrace(ctx, db, sig.UserID, reqMachineID)
 	if err != nil {
@@ -112,37 +94,26 @@ func AssessDeviceRisk(ctx context.Context, db *sql.DB, sig DeviceSignal) (Device
 		return DeviceRiskResult{Risky: false, Reason: RiskReasonNewAccountGrace}, nil
 	}
 
-	// Step 6: Default fail-closed to risky.
+	// Step 5: Default fail-closed to risky.
 	return DeviceRiskResult{Risky: true, Reason: RiskReasonUnseenDevice}, nil
 }
 
+// checkSessionSignalMismatch compares the request with the refresh row of the
+// caller's own session. A rotated row still describes that session, so a
+// revoked one is read too. A session with no row at all is judged risky.
 func checkSessionSignalMismatch(ctx context.Context, db *sql.DB, userID, refreshTokenID, reqMachineID, reqIP string) (bool, string, error) {
-	var (
-		storedMachineID string
-		storedIP        string
-		err             error
-	)
-
-	if refreshTokenID != "" {
-		err = db.QueryRowContext(ctx, `
-			SELECT COALESCE(machine_id, ''), COALESCE(host(ip_address), '')
-			FROM refresh_tokens
-			WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL`,
-			refreshTokenID, userID,
-		).Scan(&storedMachineID, &storedIP)
-	} else {
-		err = db.QueryRowContext(ctx, `
-			SELECT COALESCE(machine_id, ''), COALESCE(host(ip_address), '')
-			FROM refresh_tokens
-			WHERE user_id = $1 AND revoked_at IS NULL
-			ORDER BY last_used_at DESC NULLS LAST, created_at DESC
-			LIMIT 1`,
-			userID,
-		).Scan(&storedMachineID, &storedIP)
+	if refreshTokenID == "" {
+		return true, RiskReasonSessionUnknown, nil
 	}
-
+	var storedMachineID, storedIP string
+	err := db.QueryRowContext(ctx, `
+		SELECT COALESCE(machine_id, ''), COALESCE(host(ip_address), '')
+		FROM refresh_tokens
+		WHERE id = $1 AND user_id = $2`,
+		refreshTokenID, userID,
+	).Scan(&storedMachineID, &storedIP)
 	if errors.Is(err, sql.ErrNoRows) {
-		return false, "", nil
+		return true, RiskReasonSessionUnknown, nil
 	}
 	if err != nil {
 		return true, RiskReasonDBError, fmt.Errorf("accountrecovery: check active session signals: %w", err)
@@ -151,10 +122,10 @@ func checkSessionSignalMismatch(ctx context.Context, db *sql.DB, userID, refresh
 	storedMachineID = strings.TrimSpace(storedMachineID)
 	storedIP = strings.TrimSpace(storedIP)
 
-	if storedMachineID != "" && storedMachineID != reqMachineID {
+	if storedMachineID != reqMachineID {
 		return true, RiskReasonSessionMachineMismatch, nil
 	}
-	if storedMachineID == "" && reqMachineID == "" && storedIP != "" && reqIP != "" && storedIP != reqIP {
+	if storedMachineID == "" && storedIP != "" && reqIP != "" && storedIP != reqIP {
 		return true, RiskReasonSessionIPMismatch, nil
 	}
 	return false, "", nil

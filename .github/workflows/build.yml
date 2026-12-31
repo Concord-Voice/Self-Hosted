@@ -142,11 +142,13 @@ jobs:
               - 'docs/design/trusted-recovery-v2-vectors.json'
               - 'packages/protocol/src/renderer/stores/voice/audioQualityTiers.ts'
               - 'scripts/test-tools/nats-server.sh'
+              - 'infrastructure/docker/coturn/**'
               - 'infrastructure/docker/nats/**'
               - 'infrastructure/deploy/selfhost-nats-credentials.sh'
               - 'infrastructure/deploy/selfhost-nats-keys.py'
               - 'infrastructure/deploy/tests/test-selfhost-nats-credentials.sh'
               - 'docker-compose*.yml'
+              - 'infrastructure/deploy/selfhost-authority.sh'
             media-plane:
               - '.github/ci/docker-engine-packages.lock'
               - 'scripts/ci/install-docker-engine.sh'
@@ -837,7 +839,8 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: services/control-plane/go.mod
-          cache-dependency-path: services/control-plane/go.sum
+          # Keeps other jobs' build output out of the cache saved below.
+          cache: false
 
       - name: Install golangci-lint (rev from .pre-commit-config.yaml)
         run: |
@@ -882,6 +885,7 @@ jobs:
           path: |
             ~/.cache/go-build
             ~/.cache/golangci-lint
+            ~/go/pkg/mod
           key: golangci-lint-${{ runner.os }}-${{ hashFiles('services/control-plane/go.sum') }}-${{ github.sha }}
 
   # ─── Media Plane (Node/TypeScript) ───────────────────────────────────

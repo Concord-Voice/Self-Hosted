@@ -102,11 +102,11 @@ func TestPhoneRecoveryResumeAfterLocalFailure(t *testing.T) {
 	}
 }
 
-func TestPhoneRecoveryResumeRejectsDifferentChallengeAndMalformedCode(t *testing.T) {
+func TestPhoneRecoveryResumeRejectsDifferentChallengeAndCode(t *testing.T) {
 	ts, provider, user, _, challenge := interruptedPhoneRecovery(t, "SET state = 'consumed', consumed_at", false)
 	other := phoneRecoveryChallenge(t, ts, user, "+*******0188")
 	require.NotEqual(t, challenge, other)
-	for _, req := range []struct{ token, code string }{{other, phoneRecoveryTestCode}, {challenge, "!"}} {
+	for _, req := range []struct{ token, code string }{{other, phoneRecoveryTestCode}, {challenge, "!"}, {challenge, "000000"}} {
 		resp := verifyRecoveryPhone(ts, req.token, req.code)
 		require.NotEqual(t, http.StatusOK, resp.Code)
 		require.NotContains(t, resp.Body.String(), "recovery_token")

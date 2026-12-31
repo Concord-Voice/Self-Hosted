@@ -237,7 +237,7 @@ func TestLoad(t *testing.T) {
 		t.Setenv("PORT", "9090")
 		t.Setenv("ENVIRONMENT", "staging")
 		t.Setenv("JWT_SECRET", "staging-jwt-secret-value-at-least-32-bytes")
-		t.Setenv("DATABASE_URL", "postgres://concord:staging-db-password-16ch@db:5432/concord?sslmode=disable")
+		t.Setenv("DATABASE_URL", "postgres://concord:staging-db-password-16ch@db:5432/concord?sslmode=disable") // pragma: allowlist secret; trufflehog:ignore -- synthetic URL fixture
 		t.Setenv("REDIS_URL", "redis://:staging-redis-pass-16ch@redis:6379")
 		t.Setenv("MFA_ENCRYPTION_KEY", "1111111111111111111111111111111111111111111111111111111111111111")
 		t.Setenv("STORAGE_SECRET_KEY", "staging-storage-secret-16ch")
@@ -445,10 +445,10 @@ func TestComputeTrustedProxyCIDRs(t *testing.T) {
 
 // validProductionConfig returns a Config with all production guards satisfied.
 func validProductionConfig() *Config { // #nosec G101 -- test fixture with fake credentials
-	testVal := "real_strong_pw_123456"                                              //nolint:gosec // test fixture, not a real credential
-	dbURL := "postgres://concord:" + testVal + "@db:5432/concord?sslmode=disable"   //nolint:gosec // test fixture
-	redisURL := "redis://:" + testVal + "@redis:6379"                               //nolint:gosec // test fixture
-	return &Config{                                                                 //nolint:gosec // G101: test fixture with fake values, not real credentials
+	testVal := "real_strong_pw_123456"                                            //nolint:gosec // test fixture, not a real credential
+	dbURL := "postgres://concord:" + testVal + "@db:5432/concord?sslmode=disable" //nolint:gosec // test fixture
+	redisURL := "redis://:" + testVal + "@redis:6379"                             //nolint:gosec // test fixture
+	return &Config{                                                               //nolint:gosec // G101: test fixture with fake values, not real credentials
 		Environment:        "production",
 		SiteID:             "us-east",
 		JWTSecret:          "real-production-jwt-secret-value-at-least-32-bytes", //nolint:gosec // G101 false positive: test fixture, not a real secret
@@ -2089,14 +2089,14 @@ func TestRecoveryPortalURL(t *testing.T) {
 	})
 
 	for name, raw := range map[string]string{ //nolint:gosec // negative test cases for rejected URL shapes
-		"http scheme":    "http://concordvoice.chat/recovery",
-		"javascript":     "javascript:alert(1)",
-		"missing host":   "https:///recovery",
-		"with query":     "https://concordvoice.chat/recovery?token=abc",
-		"force query":    "https://concordvoice.chat/recovery?",
-		"with fragment":  "https://concordvoice.chat/recovery#section",
-		"with userinfo":  "https://user:pass@concordvoice.chat/recovery",
-		"malformed url":  "https://[::1",
+		"http scheme":   "http://concordvoice.chat/recovery",
+		"javascript":    "javascript:alert(1)",
+		"missing host":  "https:///recovery",
+		"with query":    "https://concordvoice.chat/recovery?token=abc",
+		"force query":   "https://concordvoice.chat/recovery?",
+		"with fragment": "https://concordvoice.chat/recovery#section",
+		"with userinfo": "https://user@concordvoice.chat/recovery",
+		"malformed url": "https://[::1",
 	} {
 		t.Run("rejects "+name, func(t *testing.T) {
 			t.Setenv("INSTANCE_TYPE", "saas")

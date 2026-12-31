@@ -90,13 +90,14 @@ except ImportError:
 # optional control-plane phone MFA environment mappings (#616), the
 # UPLOAD_MAX_SIZE mapping without a default (#797), the signup MFA gate and
 # legal/mobile policy URL environment mappings (#110), and the service
-# descriptor / client compatibility floor environment mappings (#112).
+# descriptor / client compatibility floor environment mappings (#112). The base
+# file sets no default for the email and age policies, so a SaaS-type stack starts.
 # The base includes broker credentials. Both files pass through the collection limit flag.
 # Keep explicit digests so source
 # changes require baseline review. Snapshot all inputs to detect test-side mutations.
 SOURCE_HASHES = {
-    "docker-compose.yml": "".join(('6e9e5b46', '5242cbe5', '85fc7aa3', '92fed234', 'c4db73ca', '8843317c', '76116ab4', 'bebeb6b8')),
-    "docker-compose.production.yml": "".join(('889f66ee', '3b1bddbb', '97495b56', 'd6af8526', 'a7004c31', '969abf3c', '3db5d228', '987ef9df')),
+    "docker-compose.yml": "".join(('f55ee450', '06b9f9f0', 'e491a832', '8e18ba5d', '0dcb68f5', '3ef88db6', 'e440ec5c', '90ea668f')),
+    "docker-compose.production.yml": "".join(('f27fae82', 'b9a8f281', 'c9f43bf3', '1ceec87a', '6501acaf', '2da9fccf', '0f803bfa', '64688408')),
 }
 SOURCE_FILES = tuple(SOURCE_HASHES) + ("docker-compose.selfhost.yml",)
 if not check("all shared Compose source inputs are available",

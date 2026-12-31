@@ -166,6 +166,10 @@ paths:
                     type: string
                     enum:
                     - v1
+                  age_policy:
+                    type: string
+                    enum: [enabled, disabled]
+                    description: Whether this instance checks ages at all. `disabled` is possible only on self-hosted instances.
                   jurisdictions:
                     type: array
                     items:
@@ -410,7 +414,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/SSOError'
         '409':
-          description: 'Nonce already used (error_code: replayed_nonce)'
+          description: 'Nonce already used (error_code: replayed_nonce), or this instance does not check ages (error_code: age_policy_disabled)'
           content:
             application/json:
               schema:
@@ -590,7 +594,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/SSOError'
         '409':
-          description: 'replayed_nonce / provider_mismatch'
+          description: 'replayed_nonce / provider_mismatch / age_policy_disabled'
           content:
             application/json:
               schema:
@@ -840,18 +844,169 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+  /auth/credential-settings:
+    post:
+      tags:
+      - Auth
+      summary: Read the settings for a sign-in without the password
+      description: |-
+        Return the credential descriptor and the legacy password settings of a sign-in name,
+        and a nonce for one sign-in within 5 minutes. A name without an account gets
+        stable made-up values of the same shape. Two limits remain (ADR-0051): a credential
+        generation above 1 shows that an account exists, and the email address and username of
+        one account get the same values. When both `identifier` and `email` are sent,
+        `identifier` counts unless it is blank. The name must be sent to /auth/login in the same spelling. The same
+        rules as at /auth/login decide which names are accepted.
+
+        Rate limit: 10 requests per 15 minutes (IP-based).
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              anyOf:
+              - required:
+                - email
+              - required:
+                - identifier
+              properties:
+                email:
+                  type: string
+                  format: email
+                identifier:
+                  type: string
+                  maxLength: 255
+                  description: The email address, or on a self-hosted server also the username. An alternative to `email`.
+      responses:
+        '200':
+          description: Settings and a single-use nonce. Never cached.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CredentialSettings'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          description: Cross-site Fetch Metadata or an Origin outside the configured allowlist (`cross_site_request` / `invalid_origin`).
+        '415':
+          description: Missing, malformed or non-JSON Content-Type (`unsupported_media_type`).
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          description: The settings could not be read or the nonce could not be stored
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: The rate-limit backend is unavailable. Try again after `Retry-After`.
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /auth/credential-upgrade:
+    post:
+      tags:
+      - Auth
+      summary: Upgrade a legacy account to the split credential
+      description: |-
+        Replace the password verifier, the wrapped private key and the five password-encrypted
+        documents of a legacy account in one transaction. The ticket and the proof of the
+        account's private key authorize the request, so it takes no session. The upgrade ends
+        every session of the account and issues none; the client signs in again with `auth`.
+
+        Repeating the same submission after success answers 200 again. A ticket is valid
+        for 5 minutes, and a change of the credential or the account key, or turning MFA on or off, voids it.
+
+        Rate limit: 10 requests per 15 minutes (IP-based).
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CredentialUpgradeRequest'
+      responses:
+        '200':
+          description: The account is upgraded, now or by an earlier identical submission
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - status
+                properties:
+                  status:
+                    type: string
+                    enum:
+                    - completed
+        '400':
+          description: A malformed or oversized value (`code` is `invalid_credential`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: The ticket is unknown, expired or void, or the proof is wrong (`code` is `upgrade_refused`). The answer does not say which.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Cross-site Fetch Metadata or an Origin outside the configured allowlist (`cross_site_request` / `invalid_origin`).
+        '415':
+          description: Missing, malformed or non-JSON Content-Type (`unsupported_media_type`).
+        '409':
+          description: A conflict. Nothing is changed.
+          content:
+            application/json:
+              schema:
+                anyOf:
+                - $ref: '#/components/schemas/CredentialUpgradeConflict'
+                - $ref: '#/components/schemas/SyncDomainVersionConflict'
+                - $ref: '#/components/schemas/PresenceOverrideConflict'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          description: The upgrade failed or its commit result was ambiguous. Repeat the same submission.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: The credential fence is unavailable. Nothing is changed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /auth/login:
     post:
       tags:
       - Auth
       summary: Log in
-      description: 'Authenticate with email and password. Returns access token, user profile, and E2EE
-        keys.
+      description: 'Authenticate with a password and either `identifier` or `email`. Returns access token,
+        user profile, and E2EE keys. The two fields must match when both are sent. SaaS accepts an email
+        address only. A self-hosted instance also accepts a username, and accepts nothing else when its
+        `emailPolicy` is `disabled`. An email address is matched in the spelling that was typed first,
+        then in lower case.
 
         Self-hosted instances accept password sign-in regardless of a stored
         password_login_disabled preference because SSO is unavailable. Password
         verification, account lockout, disabled-account checks, MFA and session
         credential-epoch checks still apply. SaaS retains SSO-only account policy.
+
+        A client that never sends the password sends `auth`, `legacy_proof` and `nonce`
+        in its place, built from /auth/credential-settings. The server checks `auth` for a
+        split-auth-wrap-v1 account and `legacy_proof` for a legacy one, and every refusal
+        looks the same. A legacy proof never signs in: after MFA it gives the
+        `credential_upgrade` for /auth/credential-upgrade, and the client then signs in
+        with `auth`.
 
         Rate limit: 10 requests per 15 minutes (IP-based).
 
@@ -867,7 +1022,7 @@ paths:
               $ref: '#/components/schemas/LoginRequest'
       responses:
         '200':
-          description: Signed in, or an MFA challenge to answer at /auth/mfa/verify when the account has a login-eligible MFA factor
+          description: Signed in, or an MFA challenge to answer at /auth/mfa/verify when the account has a login-eligible MFA factor, or the credential upgrade after a legacy proof
           content:
             application/json:
               schema:
@@ -899,6 +1054,7 @@ paths:
                       e2ee_keys:
                         $ref: '#/components/schemas/E2EEKeys'
                   - $ref: '#/components/schemas/MfaChallenge'
+                  - $ref: '#/components/schemas/CredentialUpgradeOffer'
           headers:
             Set-Cookie:
               description: HttpOnly refresh token cookie
@@ -915,24 +1071,36 @@ paths:
               schema:
                 type: string
                 format: uuid
+        '400':
+          description: Malformed body, neither the password nor all three of `auth`, `legacy_proof` and `nonce`, both forms together, no identifier, `identifier` and `email` that differ (`invalid_request`), or an email address on an instance with `emailPolicy` `disabled` (`email_login_disabled`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PolicyError'
         '401':
-          description: Invalid credentials. MFA turned on while the sign-in was in progress gets the same answer; sign in again to get the challenge.
+          description: Invalid credentials, or the account is locked after too many failed attempts. The two answers are the same. MFA turned on while the sign-in was in progress gets the same answer; sign in again to get the challenge.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
         '403':
-          description: Cross-site Fetch Metadata or an Origin outside the configured allowlist (`cross_site_request` / `invalid_origin`).
-        '415':
-          description: Missing, malformed or non-JSON Content-Type (`unsupported_media_type`).
-        '423':
-          description: Account locked due to too many failed attempts
+          description: Cross-site Fetch Metadata or an Origin outside the configured allowlist (`cross_site_request` / `invalid_origin`), an account that signs in only with a provider (`error_code` `account_uses_sso`, with `providers`), or, after a correct password, a disabled account (`error_code` `account_disabled`).
+        '409':
+          description: The legacy proof is right, but the account's encryption key cannot be used, so no upgrade ticket was issued (`code` is `account_key_unusable`)
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '415':
+          description: Missing, malformed or non-JSON Content-Type (`unsupported_media_type`).
         '429':
           $ref: '#/components/responses/RateLimited'
+        '500':
+          description: A dependency failed. Retry the sign-in.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '503':
           description: Two-factor verification is required but no method can answer it right now — a security key is the only login method and its ceremony could not begin. Retry. A challenge offers `webauthn` only together with `webauthn_options`. Also returned when the account's MFA state could not be read again before the session was issued.
           content:
@@ -1192,7 +1360,8 @@ paths:
               $ref: '#/components/schemas/MFAVerifyRequest'
       responses:
         '200':
-          description: 'MFA verified. An ordinary login challenge returns the full login response;
+          description: 'MFA verified. An ordinary login challenge returns the full login response, or the
+            `credential_upgrade` and no session when the sign-in used a legacy proof;
             an SSO-link challenge returns access and refresh credentials only after the identity and
             session commit. Both successful session branches set the refresh cookie.
 
@@ -1245,6 +1414,7 @@ paths:
                       $ref: '#/components/schemas/User'
                     e2ee_keys:
                       $ref: '#/components/schemas/E2EEKeys'
+                - $ref: '#/components/schemas/CredentialUpgradeOffer'
                 - type: object
                   description: SSO account-link completion after verified MFA
                   required: [access_token, refresh_token, session_id, remember_me]
@@ -1314,12 +1484,18 @@ paths:
                   description: Recovery completion (purpose = recovery_challenge)
                   required:
                   - recovery_token
+                  - credential
                   - has_recovery_key
                   - has_trusted_devices
                   - has_recovery_circle
                   properties:
                     recovery_token:
                       type: string
+                    credential:
+                      $ref: '#/components/schemas/CredentialState'
+                    public_key:
+                      type: string
+                      description: The account's current public key (base64-encoded SPKI). Absent when the account has none.
                     has_recovery_key:
                       type: boolean
                     recovery_wrapped_private_key:
@@ -1378,6 +1554,12 @@ paths:
                 $ref: '#/components/schemas/Error'
         '403':
           description: Invalid MFA code, cross-site Fetch Metadata, or Origin outside the configured allowlist.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: The legacy proof is right, but the account's encryption key cannot be used, so no upgrade ticket was issued (`code` is `account_key_unusable`)
           content:
             application/json:
               schema:
@@ -1468,6 +1650,12 @@ paths:
                       recovery email is already live. It depends only on the request and RECOVERY_LEGACY_CODE.
         '400':
           $ref: '#/components/responses/BadRequest'
+        '403':
+          description: This instance sends no email (`email_recovery_disabled`). Use local recovery instead.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PolicyError'
         '429':
           $ref: '#/components/responses/RateLimited'
   /auth/recovery/device-request:
@@ -1651,6 +1839,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '409':
+          description: Credential conflict; nothing is changed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CredentialConflict'
         '500':
           description: Account reset transaction failed or its commit result was ambiguous
           content:
@@ -1706,6 +1900,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '409':
+          description: Credential conflict; nothing is changed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CredentialConflict'
         '500':
           description: Password reset transaction failed or its commit result was ambiguous
           content:
@@ -1961,7 +2161,7 @@ paths:
                             type: string
                             enum: [webauthn]
                   - required: [webauthn_options]
-                - required: [recovery_token, has_recovery_key, has_trusted_devices, has_recovery_circle]
+                - required: [recovery_token, credential, has_recovery_key, has_trusted_devices, has_recovery_circle]
                 properties:
                   mfa_required:
                     type: boolean
@@ -1996,6 +2196,11 @@ paths:
                     $ref: '#/components/schemas/PhoneMFAChallengeOffer'
                   recovery_token:
                     type: string
+                  credential:
+                    $ref: '#/components/schemas/CredentialState'
+                  public_key:
+                    type: string
+                    description: The account's current public key (base64-encoded SPKI). Absent when the account has none.
                   has_recovery_key:
                     type: boolean
                   recovery_wrapped_private_key:
@@ -2129,11 +2334,15 @@ paths:
     post:
       tags:
       - Auth
-      summary: Register a new user (creates a pending registration)
+      summary: Register a new user
       description: 'Start registration with E2EE key material. Creates a PENDING registration
         (#621, migration 000058) — the account is only promoted to a full user after the emailed
         verification code is submitted to /auth/register/confirm, which is the endpoint that
         returns tokens.
+
+        A self-hosted instance whose `emailPolicy` is `optional` or `disabled` accepts a registration
+        without `email`. That account is created at once, with no address and a signed-in session, and
+        no email is sent. A self-hosted instance also requires `service_invite_code`.
 
         Rate limit: 5 requests per 15 minutes (IP-based).
 
@@ -2152,27 +2361,82 @@ paths:
               $ref: '#/components/schemas/RegisterRequest'
       responses:
         '201':
-          description: Pending registration created; verification code emailed
+          description: Pending registration created and verification code emailed, or, without an email address, account created and signed in.
           content:
             application/json:
               schema:
-                type: object
-                properties:
-                  pending_id:
-                    type: string
-                    format: uuid
-                  email:
-                    type: string
-                    format: email
-                  expires_at:
-                    type: string
-                    format: date-time
-                    description: Pending-registration expiry (15-minute TTL)
-                  code_expires_at:
-                    type: string
-                    format: date-time
+                oneOf:
+                - type: object
+                  description: Pending registration. Confirm the emailed code.
+                  required: [pending_id]
+                  properties:
+                    pending_id:
+                      type: string
+                      format: uuid
+                    email:
+                      type: string
+                      format: email
+                    expires_at:
+                      type: string
+                      format: date-time
+                      description: Pending-registration expiry (15-minute TTL)
+                    code_expires_at:
+                      type: string
+                      format: date-time
+                - type: object
+                  description: Account created without an email address (self-hosted only). The response also sets the refresh cookie.
+                  required: [pending_verification, access_token, refresh_token, session_id, expires_at, expires_in, mfa_setup_required, user]
+                  properties:
+                    pending_verification:
+                      type: boolean
+                      enum: [false]
+                    access_token:
+                      type: string
+                    refresh_token:
+                      type: string
+                    session_id:
+                      type: string
+                      format: uuid
+                    expires_at:
+                      type: string
+                      format: date-time
+                      description: Access-token expiry
+                    expires_in:
+                      type: integer
+                      example: 900
+                    mfa_setup_required:
+                      type: boolean
+                    user:
+                      type: object
+                      properties:
+                        id:
+                          type: string
+                          format: uuid
+                        username:
+                          type: string
+                        email_verified:
+                          type: boolean
+                          enum: [false]
+                        has_email:
+                          type: boolean
+                          enum: [false]
+                        mfa_setup_required:
+                          type: boolean
+                        created_at:
+                          type: string
+                          format: date-time
         '400':
-          $ref: '#/components/responses/BadRequest'
+          description: Validation error. A refused policy field has a `code` of `invalid_email`, `email_not_accepted` (an address was sent to an instance with `emailPolicy` `disabled`), `age_confirmation_required`, `legal_acceptance_required`, `invalid_username`, `invalid_credential` (an authentication value, descriptor, algorithm or salt that does not fit together) or `weak_password`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PolicyError'
+        '403':
+          description: Missing, invalid or used service invite on a self-hosted instance. `error_code` is `service_invite_required` or `service_invite_invalid`; a used invite on a registration without an address has `code` `service_invite_required` instead.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PolicyError'
         '409':
           description: Email or username already exists
           content:
@@ -2187,6 +2451,12 @@ paths:
                 $ref: '#/components/schemas/Error'
         '429':
           $ref: '#/components/responses/RateLimited'
+        '503':
+          description: The verification email could not be sent. `code` is `email_delivery_unavailable` when this instance has no email delivery at all; where `emailPolicy` is `optional`, omit `email` to register locally.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PolicyError'
   /auth/register/change-email:
     post:
       tags:
@@ -2813,7 +3083,15 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/SSOError'
+                allOf:
+                - $ref: '#/components/schemas/SSOError'
+                - type: object
+                  properties:
+                    credential_upgrade_required:
+                      type: boolean
+                      enum:
+                      - true
+                      description: Present when an auth text was sent for a legacy account. Sign in, upgrade the account and start the link again.
         '403':
           description: Effective password login disabled (`account_uses_sso`), account disabled, MFA enrolled during final no-proof mint (`mfa_required`), cross-site request, invalid Origin, or self-host SSO disabled.
           content:
@@ -2901,8 +3179,8 @@ paths:
                 type: string
                 format: uuid
         '400':
-          description: Invalid body, username, password, or key material (`invalid_request` / `invalid_username`
-            / `invalid_password` / `invalid_key_material`)
+          description: Invalid body, username, password, credential, or key material (`invalid_request` / `invalid_username`
+            / `invalid_password` / `invalid_credential` / `invalid_key_material`)
           content:
             application/json:
               schema:
@@ -2944,7 +3222,11 @@ paths:
         user whose account has `provider` linked (`google` or `apple`). For Google, the returned
         authorization URL sets `prompt=login` and `max_age=0`. The `X-Concord-SSO-Client-Binding`
         header must match on `/reauth/complete`. Never auto-links by email (preserving Apple
-        privaterelay rules).'
+        privaterelay rules).
+
+
+        Rate limit: 10 requests per 15 minutes per user, shared with `/reauth/complete`. The
+        limiter fails closed.'
       operationId: ssoReauthBegin
       security:
       - BearerAuth: []
@@ -2980,8 +3262,8 @@ paths:
                 purpose:
                   type: string
                   enum:
-                  - email_change
-                  - password_change
+                  - account.email_change
+                  - account.password_change
                 redirect_uri:
                   type: string
                   description: RFC 8252 loopback redirect URI
@@ -3020,20 +3302,40 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/SSOError'
+        '403':
+          description: >-
+            SSO is off on this self-hosted server (`sso_disabled_self_hosted`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SSOError'
         '404':
           description: Unknown provider (`unknown_provider`) or provider not linked to this account (`sso_provider_not_linked`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SSOError'
         '413':
           description: Request body exceeds 128 KiB (`request_too_large`)
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/SSOError'
+        '429':
+          $ref: '#/components/responses/RateLimited'
         '500':
-          description: Database or state store unavailable (`db_unavailable` / `redis_unavailable`)
+          description: Database, state store or sign-in bridge unavailable (`db_unavailable` / `redis_unavailable` / `bridge_unavailable`)
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/SSOError'
+        '503':
+          description: >-
+            The rate-limit backend is unavailable. The limiter fails closed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /auth/sso/{provider}/reauth/complete:
     post:
       tags:
@@ -3044,7 +3346,13 @@ paths:
         OIDC `id_token` signature/claims/nonce, freshness (`iat` within 5 minutes), and
         strict `(user_id, provider, provider_user_id)` ownership (never auto-linking by
         email). Mints a single-use `sso_reauth_token` proof bound to the caller, purpose,
-        login family, and credential epoch.'
+        login family, and credential epoch.
+
+
+        The server does not require an `auth_time` claim: Google sends it only for some apps
+        and Apple never does. The proof therefore confirms the change only for an account that
+        signs in without a password, and a change it confirms always counts as one from a
+        device the account does not know, so a second factor is asked for.'
       operationId: ssoReauthComplete
       security:
       - BearerAuth: []
@@ -3112,8 +3420,16 @@ paths:
                 $ref: '#/components/schemas/SSOError'
         '401':
           description: Unauthorized, invalid/mismatched state (`invalid_state`), invalid id_token (`invalid_id_token`), or stale id_token (`reauth_not_fresh`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SSOError'
         '403':
-          description: Provider reports unverified email (`oauth_email_unverified`) or identity does not match the linked account (`sso_identity_mismatch`)
+          description: Provider reports unverified email (`oauth_email_unverified`), identity does not match the linked account (`sso_identity_mismatch`), or SSO is off on this self-hosted server (`sso_disabled_self_hosted`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SSOError'
         '404':
           description: Unknown provider (`unknown_provider`)
           content:
@@ -3126,12 +3442,21 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/SSOError'
+        '429':
+          $ref: '#/components/responses/RateLimited'
         '500':
           description: Database unavailable or proof mint failed (`db_unavailable` / `reauth_proof_failed`)
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/SSOError'
+        '503':
+          description: >-
+            The rate-limit backend is unavailable. The limiter fails closed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /auth/sso/{provider}/session:
     post:
       tags:
@@ -3426,7 +3751,7 @@ paths:
         itself.
 
 
-        The password is verified through the same email-keyed lockout as
+        The password is verified through the same per-account lockout as
         `POST /auth/login` (five failures lock both, and a lock set by either
         refuses both), and a wrong password also counts toward the per-IP
         authentication-failure ban. The route carries login's ban check and
@@ -6386,6 +6711,19 @@ paths:
                     properties:
                       emailVerificationRequired:
                         type: boolean
+                      emailPolicy:
+                        type: string
+                        enum: [required, optional, disabled]
+                        description: Whether an account needs an email address. Always `required` on SaaS.
+                      agePolicy:
+                        type: string
+                        enum: [enabled, disabled]
+                        description: Whether the instance checks ages. Always `enabled` on SaaS.
+                      localRecoveryModes:
+                        type: array
+                        items:
+                          type: string
+                          enum: [email, recovery_key, trusted_device, admin_token]
                       mfaEnabled:
                         type: boolean
                       mfaMethods:
@@ -6472,6 +6810,7 @@ paths:
                     - voiceTiersSupported
                     - e2eeEnforcedEverywhere
                     - maxMembersPerServer
+                    - maxGroupDMMembers
                     - entitlementMode
                     - chunkedAttachmentUpload
                     - purgeKeepsPinned
@@ -6491,6 +6830,10 @@ paths:
                         type: boolean
                       maxMembersPerServer:
                         type: integer
+                      maxGroupDMMembers:
+                        type: integer
+                        description: Most participants one group DM may hold, the creator included. Absent on
+                          servers that predate it, which hold 10.
                       entitlementMode:
                         type: string
                         enum:
@@ -6728,6 +7071,21 @@ paths:
                           deployments (Self-Hosted#115) and `open` on SaaS.
                       emailVerificationRequired:
                         type: boolean
+                      serviceInviteRequired:
+                        type: boolean
+                      emailPolicy:
+                        type: string
+                        enum: [required, optional, disabled]
+                        description: Whether an account needs an email address. Always `required` on SaaS.
+                      agePolicy:
+                        type: string
+                        enum: [enabled, disabled]
+                        description: Whether the instance checks ages. Always `enabled` on SaaS.
+                      localRecoveryModes:
+                        type: array
+                        items:
+                          type: string
+                          enum: [email, recovery_key, trusted_device, admin_token]
                       mfaRequiredAtSignup:
                         type: boolean
                       termsUrl:
@@ -6931,7 +7289,7 @@ paths:
       tags:
       - DM
       summary: Create a group DM
-      description: 'Create a group DM conversation with 2-10 participants (including yourself).
+      description: 'Create a group DM conversation with 2-25 participants (including yourself).
 
         Rate limit: 10 requests per minute (user-based).
 
@@ -6954,7 +7312,7 @@ paths:
                     type: string
                     format: uuid
                   minItems: 1
-                  maxItems: 9
+                  maxItems: 24
                 name:
                   type: string
                   nullable: true
@@ -6969,7 +7327,7 @@ paths:
                   conversation:
                     $ref: '#/components/schemas/DMConversation'
         '400':
-          description: Missing/empty user_ids, more than 9 other participants, a non-UUID user ID, or
+          description: Missing/empty user_ids, more than 24 other participants, a non-UUID user ID, or
             including yourself in user_ids
           content:
             application/json:
@@ -7243,10 +7601,6 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
-        '429':
-          $ref: '#/components/responses/DeleteRateOrBudgetLimited'
-        '503':
-          $ref: '#/components/responses/DeleteSoftLockUnavailable'
         '404':
           description: Conversation or caller participant/authorization context not found
           content:
@@ -7280,13 +7634,23 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '429':
-          $ref: '#/components/responses/RateLimited'
+          $ref: '#/components/responses/DeleteRateOrBudgetLimited'
         '503':
-          description: A bounded backfill may leave a durable marker, or any Start commit error may return a candidate ExpirationPolicy that was not persisted, including new_only and leave_pending. Re-fetch the chat policy; resume only when the fetched policy has backfill_pending true at the matching revision.
+          description: A bounded backfill may leave a durable marker, or any Start commit error may return a candidate ExpirationPolicy that was not persisted, including new_only and leave_pending. Re-fetch the chat policy; resume only when the fetched policy has backfill_pending true at the matching revision. The step-up check adds two more 503s. Either its attempt budget is unreachable (`step_up_budget_unavailable` is true), or a backup code could not be checked yet (`verification_busy` is true, with `Retry-After` 1). The policy is unchanged for both.
+          headers:
+            Retry-After:
+              description: Seconds to wait before retrying a busy check (1). Absent on the other bodies.
+              schema:
+                type: integer
+                example: 1
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/ExpirationPolicy'
+                anyOf:
+                - $ref: '#/components/schemas/ExpirationPolicy'
+                - $ref: '#/components/schemas/StepUpBudgetUnavailableError'
+                - $ref: '#/components/schemas/VerificationBusyError'
+                - $ref: '#/components/schemas/Error'
   /dm/conversations/{id}/keys:
     get:
       tags:
@@ -7352,7 +7716,7 @@ paths:
       tags:
       - DM
       summary: Add a member to a group DM
-      description: 'Add a user to a group DM conversation (admin only, groups only, 10-member cap).
+      description: 'Add a user to a group DM conversation (admin only, groups only, 25-member cap).
 
         The target''s DM privacy settings are enforced before adding. If the conversation
 
@@ -7405,7 +7769,7 @@ paths:
                     $ref: '#/components/schemas/DMConversation'
         '400':
           description: Invalid conversation ID, request body, or user_id; target user not found; conversation
-            is not a group; or the group is at its 10-member limit
+            is not a group; or the group is at its 25-member limit
           content:
             application/json:
               schema:
@@ -8223,7 +8587,7 @@ paths:
         conversation only the creator or an admin-role participant may rotate. key_fingerprint is
         accepted and ignored for DM contexts.
 
-        Rate limit: 10 committed unfenced rotations per 24 hours per conversation, shared with
+        Rate limit: 25 committed unfenced rotations per 24 hours per conversation, shared with
         successor claims through `POST /e2ee/keys/{context_id}` (a refused request does not spend
         the budget), and 5 requests per minute per user. A fenced successor (one a
         `dm_key_revocations` row already names, such as after a member departure) is exempt and
@@ -8254,7 +8618,7 @@ paths:
               properties:
                 wrapped_keys:
                   type: object
-                  maxProperties: 10
+                  maxProperties: 25
                   description: Successor key wrapped for every participant, keyed by user id (RSA-OAEP, base64).
                   additionalProperties:
                     type: string
@@ -8268,7 +8632,7 @@ paths:
                 wrapped_key_versions:
                   type: object
                   minProperties: 1
-                  maxProperties: 10
+                  maxProperties: 25
                   description: Required. Map of user_id → the recipient public-key version the CSK was wrapped against.
                     It must name exactly the `wrapped_keys` recipients, compared on canonical UUID spelling,
                     each at version 1 or higher; otherwise the request is refused with 400
@@ -8789,7 +9153,8 @@ paths:
                     description: >-
                       The conversation's rung call while it is live. `null` confirms that
                       no rung call is live. The field is absent when the server cannot say,
-                      and the client then keeps what it has.
+                      for example while a ring is ending or may be pending in another server
+                      process, and the client then keeps what it has.
                     type: object
                     nullable: true
                     required: [message_id, created_at, call_event_payload]
@@ -9333,8 +9698,8 @@ paths:
       summary: Distribute keys for a context
       description: 'Distribute wrapped E2EE keys to members of a channel or DM conversation.
         Channel contexts accept at most 500 entries in each wrapped-key map and a
-        512 KiB request body. DM contexts accept at most 10 entries in each map and
-        a 16 KiB request body. For an issued channel rotation, the client must provide
+        512 KiB request body. DM contexts accept at most 25 entries in each map and
+        a 29 KiB request body. For an issued channel rotation, the client must provide
         the same `key_fingerprint` (base64 SHA-256 of its CSK) on every batch or later
         rewrap; DM contexts ignore this field. `wrapped_key_versions` is required on both
         context types and must name exactly the `wrapped_keys` recipients; a map that does
@@ -9383,7 +9748,7 @@ paths:
                   additionalProperties:
                     type: string
                   description: Map of user_id → base64-encoded wrapped key; limited to 500 entries
-                    for channels and 10 for DMs
+                    for channels and 25 for DMs
                 wrapped_key_versions:
                   type: object
                   minProperties: 1
@@ -9396,7 +9761,7 @@ paths:
                     each at version 1 or higher; otherwise the request is refused with 400
                     `wrapped_key_versions_invalid` before anything is written. A value that is not a JSON
                     integer is refused with the generic `Invalid request body`. Limited to 500 entries
-                    for channels and 10 for DMs.
+                    for channels and 25 for DMs.
                 key_version:
                   type: integer
                   nullable: true
@@ -9445,7 +9810,7 @@ paths:
                 - $ref: '#/components/schemas/Error'
                 - $ref: '#/components/schemas/AttestationError'
         '413':
-          description: Request body exceeds 512 KiB for a channel context or 16 KiB for a DM context
+          description: Request body exceeds 512 KiB for a channel context or 29 KiB for a DM context
           content:
             application/json:
               schema:
@@ -9869,8 +10234,10 @@ paths:
                     charged to pending allowance until publication or permanent retention.
                     Publication outcomes remain recordable after account deletion.
                     Confirmed published images
-                    remain retained. On SaaS, every submitted screenshot, including a
-                    permanently retained one, is deleted 72 hours after upload once the feedback repository holds a copy, and after 180 days without one. Unresolved publication pins become permanently retained
+                    remain retained until the limits below. On SaaS, every submitted screenshot, including a
+                    permanently retained one, is deleted 72 hours after upload once the feedback repository holds a copy, and after 180 days without one. A self-hosted instance ends access to every submitted
+                    screenshot 45 days after its submission, or at once when its owner
+                    withdraws it. Unresolved publication pins become permanently retained
                     and eligible for offload at a separate retained_at deadline, 72 hours
                     from the first unresolved pending-to-pinned transition, without
                     claiming publication success. Later pins do not extend this deadline.
@@ -9916,6 +10283,8 @@ paths:
           description: Invalid request body or screenshot attachment (including ownership, expiry, and upload state)
         '401':
           description: Missing or invalid Bearer token
+        '403':
+          description: Account disabled, email unverified, required MFA setup unfinished, or web client origin not allowed
         '413':
           description: Request body exceeds 128 KB
         '429':
@@ -9936,6 +10305,54 @@ paths:
                     enum:
                     - feedback_disabled
                     - screenshot storage unavailable
+  /feedback/screenshots/{id}:
+    delete:
+      tags:
+      - Feedback
+      summary: Withdraw your own feedback screenshot
+      operationId: withdrawFeedbackScreenshot
+      description: 'Self-hosted only; the hosted service does not register this route.
+        Ends access to a pending or submitted screenshot at once. Its bytes and stored
+        object are deleted by a following cleanup pass, normally within a minute or two.
+        A failed deletion is retried after an hour.
+        Copies that an issue tracker or an image cache already made are not affected.
+        The route also works while feedback is disabled.
+
+
+        Rate limit: 128 requests per hour.
+
+        '
+      security:
+      - BearerAuth: []
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+        description: Per-upload screenshot UUID, the last part of its media path
+      responses:
+        '204':
+          description: The screenshot is withdrawn
+        '401':
+          description: Missing or invalid Bearer token
+        '403':
+          description: Account disabled, email unverified, required MFA setup unfinished, or web client origin not allowed
+        '404':
+          description: The caller has no such screenshot
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          description: Screenshot lifecycle storage is unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /reports:
     post:
       tags:
@@ -12570,7 +12987,8 @@ paths:
         Pending images are read from PostgreSQL. Abandoned uploads expire after
         72 hours. Published or retained images remain readable from PostgreSQL
         until offload is confirmed. On SaaS, a submitted image returns 404 once
-        it is deleted, 72 hours after upload once the feedback repository holds a copy (180 days without one). Remote reads use the row''s storage_backend,
+        it is deleted, 72 hours after upload once the feedback repository holds a copy (180 days without one). On a
+        self-hosted instance it returns 404 from 45 days after its submission, or once its owner withdraws it. Remote reads use the row''s storage_backend,
         which selects the private bucket; unavailable backends return 503.
         Responses use Cache-Control: no-store, though external issue image caches
         may retain copies.
@@ -12615,7 +13033,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '404':
-          description: No screenshot stored for this ID
+          description: 'No readable screenshot for this ID: none is stored, or its access has ended'
           content:
             application/json:
               schema:
@@ -13466,7 +13884,9 @@ paths:
         after offload. On SaaS they are deleted 72 hours after upload once the feedback
         repository holds a copy, and after 180 days without one: the URL then
         answers 404, and the stored object is removed by the next daily sweep.
-        A self-hosted instance keeps them until the account is erased. The returned public URL remains the same throughout.
+        A self-hosted instance answers 404 from 45 days after the submission, or once the
+        owner withdraws the image, and then deletes the stored object. An image from before
+        submission times were recorded counts from its upload. The returned public URL remains the same throughout.
 
         Explicitly disabled feedback returns 503 feedback_disabled with Cache-Control: no-store before reading the upload body or processing images.
 
@@ -13515,7 +13935,8 @@ paths:
             can also recover after confirmed offload. Retained published images
             continue to count toward retained object and byte allowances until they
             are deleted (on SaaS, 72 hours after upload once copied to the feedback
-            repository, and after 180 days otherwise).
+            repository, and after 180 days otherwise; on a self-hosted instance,
+            after the 45-day limit or a withdrawal, once cleanup removes them).
           headers:
             Retry-After:
               description: Seconds until the route rate-limit window resets, when rate-limited
@@ -14315,31 +14736,19 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '403':
-          description: Insufficient permissions, timed out, emoji unavailable due to tier downgrade, or external emoji forbidden
+          description: Not a member of the channel's server, insufficient permissions, timed out, emoji unavailable due to tier downgrade, external emoji forbidden, NSFW access required (`nsfw_access_required`), or DM not available (`dm_unavailable`)
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
         '404':
-          description: Message or custom emoji not found
+          description: Message or custom emoji not found, or DM message not visible to the caller
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
         '401':
           description: Missing, invalid, or stale bearer token
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Error'
-        '403':
-          description: Not a member of the channel's server or insufficient permissions
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Error'
-        '404':
-          description: Message not found, or DM message not visible to the caller
           content:
             application/json:
               schema:
@@ -14622,7 +15031,8 @@ paths:
       summary: Send a secondary verification code for a risky-device account change
       description: 'Dispatches a secondary verification code (`backup_email` or `phone`)
         for an active `account_change_challenges` row issued during primary email or
-        password change on a risky device.'
+        password change on a risky device. Rate limit: 5 requests per 15 minutes per user, and 10
+        backup email codes per day.'
       security:
       - BearerAuth: []
       requestBody:
@@ -14649,7 +15059,9 @@ paths:
                   description: Required when `method` is `backup_email`
                 route:
                   type: string
-                  description: Optional phone delivery route (`sms` or `call`) when `method` is `phone`
+                  enum: [text, whatsapp]
+                  default: text
+                  description: Phone delivery route when `method` is `phone`
       responses:
         '200':
           description: Secondary verification code sent
@@ -14677,15 +15089,35 @@ paths:
                     type: string
                     format: date-time
         '400':
-          description: Invalid request, challenge ID, backup email ID, or method
+          description: Invalid request, challenge ID, backup email ID, method, or phone route
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '403':
-          description: Challenge expired, consumed, or bound to a different session/epoch
+          description: The challenge has expired, was used, does not offer this method, or belongs to a different session or credential epoch
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '404':
           description: Challenge or eligible backup email not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '429':
-          description: Challenge send limit or cooldown reached
+          description: Rate limit, challenge send limit, or the wait between two codes
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '503':
-          description: Email or phone verification delivery unavailable
+          description: Email or phone verification delivery is unavailable or failed, or the rate-limit backend is unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /users/me/email/begin:
     post:
       tags:
@@ -14694,7 +15126,20 @@ paths:
       description: 'Verifies step-up credentials (or a single-use `sso_reauth_token` for
         SSO-only accounts), enforces post-recovery cooldown and active recovery locks,
         runs risky-device secondary-MFA checks, reserves the target address for 10 minutes,
-        and emails a 6-digit verification code to the new address.'
+        and emails a 6-digit verification code to the new address.
+
+
+        A device the account has not used for at least 24 hours needs a second factor when the
+        account has one. The first request then answers 403 `secondary_mfa_required` and uses
+        up none of the proofs it carried. The client sends the same proofs again together with
+        `secondary_challenge_id` and `secondary_mfa`. A factor counts as the second one only
+        72 hours after the user added it. While the only other factor is newer than that, or
+        when the user removed one within the last 72 hours and has no other, the request
+        answers 403 `secondary_mfa_not_ready`. An account with no other factor goes on
+        without one.
+
+
+        Rate limit: 5 requests per minute per user.'
       security:
       - BearerAuth: []
       requestBody:
@@ -14713,9 +15158,10 @@ paths:
                   type: string
                 mfa_code:
                   type: string
+                  description: Required when MFA is enabled. A TOTP code, a backup code, or a WebAuthn inline token minted with purpose `account.email_change`. The purpose used for backup emails is still accepted for released apps.
                 sso_reauth_token:
                   type: string
-                  description: Single-use SSO re-authentication proof for SSO-only accounts
+                  description: Single-use SSO re-authentication proof (purpose `account.email_change`). Accepted only from an account whose password sign-in is off.
                 secondary_challenge_id:
                   type: string
                   format: uuid
@@ -14758,25 +15204,49 @@ paths:
         '401':
           description: Authentication required
         '403':
-          description: 'Step-up or policy denied: `secondary_mfa_required` (includes `secondary_challenge_id`, `secondary_methods`, `webauthn_purpose`, `backup_emails`, `phone_mfa`), `post_recovery_cooldown` (includes `cooldown_until`), `sso_reauth_required`, `sso_reauth_invalid`, `secondary_mfa_invalid`, or invalid MFA code.'
+          description: >-
+            The change was refused and nothing changed. `code` names the reason:
+            `secondary_mfa_required` (with `secondary_challenge_id`, `secondary_methods`,
+            `webauthn_purpose`, `backup_emails` and `phone_mfa`), `secondary_mfa_not_ready`,
+            `secondary_mfa_invalid`, `post_recovery_cooldown` (with `cooldown_until`),
+            `sso_reauth_required`, `sso_reauth_invalid`, or `sso_reauth_not_allowed` (the
+            account signs in with a password, so the password must confirm the change). A
+            missing or wrong password or MFA code answers with the step-up body instead.
+          content:
+            application/json:
+              schema:
+                anyOf:
+                - $ref: '#/components/schemas/StepUpError'
+                - $ref: '#/components/schemas/PolicyError'
         '409':
           description: Account recovery is in progress (`account_recovery_in_progress`) or email address is already in use
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PolicyError'
         '423':
           description: Account locked after repeated failed password attempts
         '429':
           description: Rate limit, step-up budget, or per-address issuance budget exhausted (5 requests per 15 minutes)
         '503':
-          description: Verification or phone service unavailable
+          description: The server cannot send email codes, the code could not be stored or sent, or phone verification or a budget store is unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /users/me/email/confirm:
     post:
       tags:
       - Users
       summary: Confirm primary email change and rotate credential epoch
-      description: 'Validates the 6-digit verification code, opens a 24-hour recovery window
-        with a pre-change snapshot, reserves the displaced primary address for 72 hours,
-        updates the primary email, rotates the credential epoch while revoking prior
-        sessions, sends a tokenless recovery notice, and optionally returns best-effort
-        continuation tokens.'
+      description: >-
+        Ends every session of the account, as a password change does: their refresh tokens are
+        revoked and their WebSocket connections are closed. The response carries a new token pair
+        for the caller. The pair is absent when the server could not issue it, for example because
+        the account was disabled or multi-factor authentication was turned on in the meantime. The
+        client then signs in again.
+        Before that, the server stores a snapshot of the account and opens a 24-hour recovery
+        window. It then sends a notice without a token to the addresses the account had.
       security:
       - BearerAuth: []
       requestBody:
@@ -14801,34 +15271,30 @@ paths:
           content:
             application/json:
               schema:
-                type: object
-                required:
-                - message
-                - email
-                properties:
-                  message:
-                    type: string
-                  email:
-                    type: string
-                    format: email
-                  access_token:
-                    type: string
-                    description: Optional best-effort continuation access token under the new credential epoch
-                  refresh_token:
-                    type: string
-                    description: Optional best-effort continuation refresh token under the new credential epoch
-                  session_id:
-                    type: string
-                    format: uuid
-                    description: Optional best-effort continuation session ID
+                $ref: '#/components/schemas/PrimaryEmailChangeResponse'
         '400':
-          description: Invalid request, change ID, or expired/missing verification code
+          description: The code is wrong or expired, too many wrong codes were sent for this change, or the request is malformed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '401':
-          description: Incorrect verification code or authentication required
+          description: Authentication required
         '403':
-          description: Post-recovery cooldown active (`post_recovery_cooldown`)
+          description: Post-recovery cooldown active (`post_recovery_cooldown`, with `cooldown_until`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PolicyError'
         '409':
-          description: Account recovery is in progress (`account_recovery_in_progress`) or email address is already in use
+          description: >-
+            Account recovery is in progress (`account_recovery_in_progress`), the email address is
+            in use, or multi-factor authentication was turned on after this change began. In the
+            last case nothing changed, and the client starts again from `/users/me/email/begin`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '503':
           description: Verification or credential fence unavailable
   /mfa/backup-emails:
@@ -14850,6 +15316,20 @@ paths:
       responses:
         '201':
           description: Pending backup email created
+        '403':
+          description: >-
+            Sign-in settings are locked after an account recovery (`post_recovery_cooldown`, with `cooldown_until`), or step-up was refused.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PolicyError'
+        '409':
+          description: >-
+            An account recovery is in progress (`account_recovery_in_progress`), the address is in use, or the account has two verified backup emails.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PolicyError'
   /mfa/backup-emails/{id}/verify:
     post:
       tags:
@@ -14867,6 +15347,26 @@ paths:
       responses:
         '200':
           description: Backup email verified
+        '400':
+          description: The code is wrong or expired, or the request is malformed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: >-
+            Sign-in settings are locked after an account recovery (`post_recovery_cooldown`, with `cooldown_until`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PolicyError'
+        '409':
+          description: >-
+            An account recovery is in progress (`account_recovery_in_progress`), the address is in use, or the account has two verified backup emails.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PolicyError'
   /mfa/backup-emails/{id}:
     delete:
       tags:
@@ -14884,6 +15384,20 @@ paths:
       responses:
         '200':
           description: Backup email deleted
+        '403':
+          description: >-
+            Sign-in settings are locked after an account recovery (`post_recovery_cooldown`, with `cooldown_until`), or step-up was refused.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PolicyError'
+        '409':
+          description: >-
+            An account recovery is in progress (`account_recovery_in_progress`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PolicyError'
   /mfa/email-target:
     put:
       tags:
@@ -14894,6 +15408,20 @@ paths:
       responses:
         '200':
           description: Email MFA target updated
+        '403':
+          description: >-
+            Sign-in settings are locked after an account recovery (`post_recovery_cooldown`, with `cooldown_until`), or step-up was refused.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PolicyError'
+        '409':
+          description: >-
+            An account recovery is in progress (`account_recovery_in_progress`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PolicyError'
   /mfa/backup-email:
     get:
       tags:
@@ -14987,11 +15515,21 @@ paths:
           description: Step-up required or rejected. The body sets `password_required` when
             a password is still needed, or `mfa_required` together with `methods` when a
             code is still needed; a supplied-but-wrong factor returns "Invalid password" or
-            "Invalid MFA code" instead. The stored value is unchanged in every case.
+            "Invalid MFA code" instead. After an account recovery the body is `code`
+            `post_recovery_cooldown` with `cooldown_until`. The stored value is unchanged in
+            every case.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/StepUpError'
+                anyOf:
+                - $ref: '#/components/schemas/StepUpError'
+                - $ref: '#/components/schemas/PolicyError'
+        '409':
+          description: Account recovery is in progress (`account_recovery_in_progress`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PolicyError'
         '423':
           description: The account is locked after repeated wrong passwords (`error_code` `account_locked`). A wrong password here counts toward the same lockout as `/auth/login`, and while it holds even the correct password is refused.
           content:
@@ -15013,7 +15551,9 @@ paths:
         While paired sign-in is active, turn off Hardened Mode before removing either factor.
         Omitting method removes both email and SMS MFA methods and clears them from
 
-        recovery-only settings. Idempotent. Step-up auth: requires `password` (plus
+        recovery-only settings. It also withdraws phone consent. The withdrawal and original
+        consent records, which hold the encrypted number and the IP address, stay for the
+        configured retention period, without a link to the account. Idempotent. Step-up auth: requires `password` (plus
         `mfa_code` for an account with an inline-verifiable factor — TOTP or WebAuthn),
         verified inside the write transaction under a first-statement `FOR NO KEY UPDATE`
         lock on the user row. A missing or empty body is treated as no credentials sent,
@@ -15266,8 +15806,9 @@ paths:
       summary: Retry phone MFA enrollment delivery
       description: >-
         Retries the caller's current enrollment ceremony after its cooldown.
-        A retry keeps the original destination, account, consent record, and
-        cumulative send budget. It does not create a second enrollment.
+        A retry keeps the original destination, account and cumulative send
+        budget. A retry on a newly consented route adds a consent record for
+        that route. It does not create a second enrollment.
       operationId: mfaPhoneRetry
       security:
       - BearerAuth: []
@@ -15424,9 +15965,11 @@ paths:
       summary: Remove the authenticated caller's phone MFA factor
       description: >-
         Requires the ordinary factor-removal settings step-up. It revokes pending
-        phone operations and recovery proofs, removes the routable number, and
-        retains only the configured pseudonymous consent receipt. The endpoint
-        remains available when phone delivery is disabled.
+        phone operations and recovery proofs and removes the factor and its
+        number. A withdrawal record and the original consent record, which holds
+        the encrypted number, stay for the operator's configured retention
+        period, without a link to the account. The endpoint remains available
+        when phone delivery is disabled.
       operationId: mfaPhoneDisable
       security:
       - BearerAuth: []
@@ -16642,6 +17185,473 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+  /mfa/totp:
+    patch:
+      tags:
+      - MFA
+      summary: Rename active TOTP authenticator
+      description: 'Updates the display name (`authenticator_name`, 1..64 characters, no control characters) of the caller''s active, confirmed TOTP authenticator. Rate limit: 10 requests per minute (user-based).'
+      operationId: mfaTotpRename
+      security:
+      - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+              - authenticator_name
+              properties:
+                authenticator_name:
+                  type: string
+                  minLength: 1
+                  maxLength: 64
+      responses:
+        '200':
+          description: Authenticator name updated
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  authenticator_name:
+                    type: string
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          description: >-
+            The session is missing, invalid, revoked, or no longer matches the current credential.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: >-
+            The account has no active authenticator app.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          description: >-
+            The name could not be saved. Nothing was changed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /mfa/totp/reveal:
+    post:
+      tags:
+      - MFA
+      summary: Reveal current TOTP secret
+      description: >-
+        Returns the caller's live TOTP secret and otpauth URL after it verifies the
+        password and the current 6-digit authenticator code. A backup code or an inline
+        WebAuthn token is refused. A successful reveal records a security event and emails
+        the account a notice. `code` and `mfa_code` are the same field; send one. The
+        response sets Cache-Control: no-store.
+
+
+        Rate limit: 3 requests per 15 minutes (user-based). When the limiter cannot be
+        read the request is refused with 503.
+      operationId: mfaTotpReveal
+      security:
+      - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                password:
+                  type: string
+                code:
+                  type: string
+                mfa_code:
+                  type: string
+      responses:
+        '200':
+          description: 'Current TOTP setup key (Cache-Control: no-store)'
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  secret:
+                    type: string
+                  otpauth_url:
+                    type: string
+                  authenticator_name:
+                    type: string
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          description: >-
+            The session is missing, invalid, revoked, or no longer matches the current credential.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: >-
+            The password or the current authenticator code is missing or wrong. Only when the
+            code is missing does the body set `totp_required`, `mfa_required` and
+            `methods: ["totp"]`. A wrong code, or a backup code, returns `error` alone.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StepUpError'
+        '423':
+          description: >-
+            The account is locked after repeated wrong passwords (`error_code` `account_locked`). A wrong password here counts toward the same lockout as `/auth/login`, and while it holds even the correct password is refused.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          $ref: '#/components/responses/RateOrStepUpBudgetLimited'
+        '500':
+          $ref: '#/components/responses/StepUpVerificationFailed'
+        '503':
+          $ref: '#/components/responses/StepUpBudgetUnavailable'
+  /mfa/totp/rotate/send-code:
+    post:
+      tags:
+      - MFA
+      summary: Send Email or Phone code for sole-TOTP rotation
+      description: >-
+        Checks the account password, then sends a 6-digit email or phone code that
+        `/mfa/totp/rotate/begin` accepts together with the password. It works only when the
+        authenticator app is the account's only inline factor and the chosen channel is an enabled MFA method. It is refused when
+        sign-in requires the email and phone codes together, since one of them alone is
+        not a complete factor there. A phone request repeated while an earlier one is live
+        resends on the same `challenge_id`.
+
+
+        Rate limit: 3 requests per 5 minutes (user-based). When the limiter cannot be
+        read the request is refused with 503.
+      operationId: mfaTotpRotateSendCode
+      security:
+      - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+              - method
+              properties:
+                password:
+                  type: string
+                  description: The account password. Required unless the account has no password.
+                method:
+                  type: string
+                  enum:
+                  - email
+                  - phone
+                route:
+                  type: string
+                  enum:
+                  - text
+                  - whatsapp
+                  description: Phone only. The delivery route, one the account has consented to.
+      responses:
+        '200':
+          description: Recovery verification code sent
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  challenge_id:
+                    type: string
+                  method:
+                    type: string
+                  operation_id:
+                    type: string
+                    description: Phone only.
+                  route:
+                    type: string
+                    description: Phone only.
+                  masked_phone:
+                    type: string
+                    description: Phone only.
+                  expires_in:
+                    type: integer
+                    description: Seconds until the code expires (600 for email, at most 300 for phone).
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          description: >-
+            The session is missing, invalid, revoked, or no longer matches the current credential.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: >-
+            The password is missing or wrong. When it is missing, the body sets
+            `password_required`. Nothing was sent.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StepUpError'
+        '409':
+          description: >-
+            The account has a usable passkey or security key and must use it, requires its email and phone codes together, or already has
+            another phone verification in progress.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '423':
+          description: >-
+            The account is locked after repeated wrong passwords (`error_code`
+            `account_locked`). A wrong password here counts toward the same lockout as
+            `/auth/login`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          $ref: '#/components/responses/PhoneSendRefused'
+        '429':
+          description: >-
+            Too many requests, or a code was sent moments ago. `Retry-After` gives the wait in seconds.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: >-
+            The password could not be checked, or the code could not be prepared. Nothing was
+            sent.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: >-
+            Email or phone delivery, or the limiter, is unavailable. Retry later.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /mfa/totp/rotate/begin:
+    post:
+      tags:
+      - MFA
+      summary: Begin atomic TOTP rotation
+      description: 'Stages a new sealed TOTP secret in Redis (10m TTL) without altering the active authenticator. If any usable WebAuthn key exists, strictly requires password plus a WebAuthn inline token for purpose `mfa_settings.totp_rotate`. When TOTP is the sole real MFA method, accepts password plus one of: the exact current TOTP, an enabled Email/Phone recovery code, or a backup code with `method: backup_code` (for a lost authenticator; the code is spent). A backup code sent under any other method is refused. An Email or Phone code is refused when sign-in requires both together. `code` and `mfa_code` are the same field; send one. The new secret works only from the sign-in that asked for it. Response sets Cache-Control: no-store.
+
+
+        Rate limit: 3 requests per minute (user-based). When the limiter cannot be read the request is refused with 503.'
+      operationId: mfaTotpRotateBegin
+      security:
+      - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                password:
+                  type: string
+                mfa_code:
+                  type: string
+                code:
+                  type: string
+                method:
+                  type: string
+                  enum:
+                  - webauthn
+                  - totp
+                  - email
+                  - phone
+                  - backup_code
+                challenge_id:
+                  type: string
+                  description: Required for `email` and `phone`; the value `/mfa/totp/rotate/send-code` returned.
+                authenticator_name:
+                  type: string
+      responses:
+        '200':
+          description: Pending rotated TOTP secret generated
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  rotation_id:
+                    type: string
+                  otpauth_url:
+                    type: string
+                  secret:
+                    type: string
+                  authenticator_name:
+                    type: string
+                  expires_in:
+                    type: integer
+                    description: Seconds until the pending secret expires (600).
+                    example: 600
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          description: >-
+            The session is missing, invalid, revoked, or no longer matches the current credential.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: >-
+            The password or the second factor is missing or wrong. A missing password sets
+            `password_required`. When the second factor is missing, when a security-key token is
+            invalid or already used, or when an Email or Phone code comes from an account whose
+            sign-in requires both together, the body sets `mfa_required` and `methods`, the
+            factors this account can use here:
+            `webauthn` alone, or `totp`, `backup_code` and any usable `email` and `phone`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StepUpError'
+        '409':
+          description: >-
+            The account's factors changed while the request ran, or its phone verification is
+            still being processed. No code was spent. To retry after a phone code was approved,
+            send that same code.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '423':
+          description: >-
+            The account is locked after repeated wrong passwords (`error_code` `account_locked`). A wrong password here counts toward the same lockout as `/auth/login`, and while it holds even the correct password is refused.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: >-
+            The route limiter, the step-up attempt budget (`step_up_budget_exhausted: true`), or, for a
+            phoned code, the phone verification budget, whose body is `error` alone.
+            `Retry-After` gives the wait in seconds. Nothing was changed.
+          content:
+            application/json:
+              schema:
+                anyOf:
+                - $ref: '#/components/schemas/RateLimitError'
+                - $ref: '#/components/schemas/StepUpBudgetExhaustedError'
+                - $ref: '#/components/schemas/Error'
+        '500':
+          $ref: '#/components/responses/StepUpVerificationFailed'
+        '503':
+          $ref: '#/components/responses/StepUpBudgetUnavailable'
+  /mfa/totp/rotate/finish:
+    post:
+      tags:
+      - MFA
+      summary: Commit atomic TOTP rotation
+      description: >-
+        Verifies a 6-digit code from the pending secret and replaces the active one in one
+        transaction. Existing backup codes keep working and other sessions stay signed in.
+        The old authenticator works until this succeeds. A 5xx does not say whether the
+        change was saved, so read `/mfa/status` before retrying.
+
+
+        Once the change commits, every connected client of the account receives a
+        `permissions_changed` WebSocket event (`data` is `{}`), and the account gets an
+        email notice that names the factor that approved the change.
+
+
+        Rate limit: 5 requests per minute (user-based). When the limiter cannot be read
+        the request is refused with 503.
+      operationId: mfaTotpRotateFinish
+      security:
+      - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+              - rotation_id
+              - code
+              properties:
+                rotation_id:
+                  type: string
+                code:
+                  type: string
+                authenticator_name:
+                  type: string
+      responses:
+        '200':
+          description: Authenticator app rotated successfully
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  message:
+                    type: string
+                  authenticator_name:
+                    type: string
+                  backup_codes_preserved:
+                    type: boolean
+        '400':
+          description: >-
+            The request is malformed, or the rotation expired or belongs to another sign-in. Start again.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: >-
+            The session is missing, invalid, revoked, or no longer matches the current credential.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Invalid verification code
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: After the rotation began, the authenticator app was changed, a passkey or security key was added or removed, the email or phone method that approved it was turned off, or sign-in began to require the email and phone codes together for a rotation that one of them approved. Start again.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: >-
+            Too many requests, or too many wrong codes for this account.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: >-
+            The change could not be saved, or its outcome is unknown.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: >-
+            The pending secret or the limiter could not be read. Retry shortly.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /mfa/totp/confirm-setup:
     post:
       tags:
@@ -16737,11 +17747,10 @@ paths:
                 $ref: '#/components/schemas/Error'
         '409':
           description: >-
-            Refused — this account has email or SMS MFA enabled and this is the
-            only remaining inline-verifiable factor (TOTP or WebAuthn). Email and
-            SMS have no inline verifier, so disabling this factor first would
-            leave the account's step-up unable to check anything. Turn off
-            email/SMS first, or leave this factor in place. Also returned when
+            Refused — this is the account's only authenticator app or security
+            key, and an account that has one always keeps one. Add another
+            factor first. This rule never refuses to clear a setup that was not
+            confirmed. Also returned when
             TOTP enrollment appears during the request; retry before verifying. Also
             returned, without `inline_factor_required`, when paired email and
             phone sign-in is on and every remaining authenticator app and
@@ -16751,7 +17760,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/StepUpError'
               example:
-                error: Turn off email and text-message codes before removing your last authenticator app or security key.
+                error: Your account needs at least one authenticator app or security key. Add another one before you remove this one.
                 inline_factor_required: true
         '423':
           description: The account is locked after repeated wrong passwords (`error_code` `account_locked`). A wrong password here counts toward the same lockout as `/auth/login`, and while it holds even the correct password is refused.
@@ -16833,7 +17842,7 @@ paths:
         '503':
           $ref: '#/components/responses/StepUpBudgetUnavailable'
         '409':
-          description: TOTP is already enabled (disable it first to re-enroll), or another MFA method was added while this request ran (start setup again)
+          description: TOTP is already enabled (use `/mfa/totp/rotate/begin` to replace the current authenticator; no credential is checked or spent), or another MFA method was added while this request ran (start setup again)
           content:
             application/json:
               schema:
@@ -17124,10 +18133,11 @@ paths:
       tags:
       - MFA
       summary: Delete a WebAuthn credential
-      description: 'Removes a registered security key. Requires fresh password confirmation
+      description: 'Removes a registered passkey or security key. Requires fresh password confirmation
         and a valid enrolled MFA proof when MFA is enabled.
 
         Returns the remaining credential IDs so the client can update the authenticator.
+        The account gets an email notice.
 
         Once the change commits, every connected client of the account receives
         a `permissions_changed` WebSocket event (`data` is `{}`). It is the same
@@ -17200,10 +18210,9 @@ paths:
                 $ref: '#/components/schemas/Error'
         '409':
           description: >-
-            Refused — deleting this credential would leave zero WebAuthn
-            credentials while email or SMS MFA is enabled, and email/SMS have
-            no inline verifier for step-up. Turn off email/SMS first, or keep
-            this credential. Also
+            Refused — this is the account's only authenticator app or security
+            key, and an account that has one always keeps one. Add another
+            factor first. Also
             returned, without `inline_factor_required`, when paired email and
             phone sign-in is on and every remaining authenticator app and
             security key is reserved for recovery.
@@ -17212,7 +18221,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/StepUpError'
               example:
-                error: Turn off email and text-message codes before removing your last authenticator app or security key.
+                error: Your account needs at least one authenticator app or security key. Add another one before you remove this one.
                 inline_factor_required: true
         '423':
           description: The account is locked after repeated wrong passwords (`error_code` `account_locked`). A wrong password here counts toward the same lockout as `/auth/login`, and while it holds even the correct password is refused.
@@ -17271,6 +18280,9 @@ paths:
                   - platform
                   - passkey
                   description: 'Authenticator attachment or passkey role (default: hardware)'
+                allow_passkey_login:
+                  type: boolean
+                  description: 'When supplied, true requests a discoverable user-verified passkey (no attachment filter) and false requests a second-step-only security key.'
       responses:
         '200':
           description: WebAuthn credential creation options (CredentialCreation)
@@ -17308,6 +18320,77 @@ paths:
           $ref: '#/components/responses/StepUpBudgetUnavailable'
         '409':
           description: Maximum of 10 WebAuthn credentials reached
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /mfa/webauthn/register/fallback:
+    post:
+      tags:
+      - MFA
+      summary: Continue a passkey registration as a security key
+      description: >-
+        Replaces the caller's passkey registration in progress with security key creation
+        options, without asking for the password and factor again. Instead, the caller
+        sends the challenge that `/mfa/webauthn/register/begin` returned. It works once per
+        registration and only from the sign-in that began it, and it keeps the original
+        5-minute expiry.
+
+
+        Rate limit: 5 requests per minute (user-based).
+      operationId: mfaWebauthnRegisterFallback
+      security:
+      - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+              - challenge
+              properties:
+                challenge:
+                  type: string
+                  description: >-
+                    `publicKey.challenge` exactly as `/mfa/webauthn/register/begin` returned it.
+      responses:
+        '200':
+          description: Security Key credential creation options (CredentialCreation)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  publicKey:
+                    type: object
+                    additionalProperties: true
+        '400':
+          description: >-
+            No registration is in progress, it belongs to another sign-in, or the challenge
+            is missing or not the one of this registration.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: >-
+            The session is missing, invalid, revoked, or no longer matches the current credential.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: The fallback was already used, or the registration in progress is not for a passkey.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          description: >-
+            The security key options could not be prepared.
           content:
             application/json:
               schema:
@@ -17354,6 +18437,15 @@ paths:
                     type: string
                   credential_type:
                     type: string
+                  is_passkey:
+                    type: boolean
+                  downgraded_from_passkey:
+                    type: boolean
+                    description: True when the registration began as a passkey and the fallback turned it into a security key.
+                  backup_eligible:
+                    type: boolean
+                  backup_state:
+                    type: boolean
         '400':
           description: No registration in progress, session expired, or attestation verification failed
           content:
@@ -17404,6 +18496,7 @@ paths:
                   description: The step-up consumer route the token will be spent on (server enum `stepup.Purpose`, one value per route).
                   enum:
                   - mfa_settings.totp_setup
+                  - mfa_settings.totp_rotate
                   - mfa_settings.totp_disable
                   - mfa_settings.webauthn_register
                   - mfa_settings.webauthn_delete
@@ -17426,6 +18519,7 @@ paths:
                   - account.email_change
                   - account.email_change_secondary
                   - account.e2ee_key_reset
+                  - account.credential_upgrade
                   - privacy.purge_fence_disable
                   - privacy.account_erase
                   - account.sso_unlink
@@ -17801,12 +18895,16 @@ paths:
         acknowledgement of the exact protected owned-server IDs. Before email
         verification, a successful first request emails a one-use confirmation
         link valid for 15 minutes and returns 202; retry with its request ID
-        and token to erase.
+        and token to erase. An account without an email address, and any
+        account on an instance that sends no email, needs no confirmation.
         The confirmation is bound to the login family, credential epoch, and
         owned-server set. In the same transaction the account leaves every
         server it belongs to but does not own, and each such server's channel
         key epochs advance; the request is refused with 500, and nothing is
         erased, when the server cannot fence those keys.
+        Phone consent records, which hold the encrypted number and the IP
+        address, stay for the operator's configured retention period, without
+        a link to the account.
         Rate limit: 3 requests per 24 hours (user-based).
       security:
       - BearerAuth: []
@@ -18120,7 +19218,7 @@ paths:
               history_action: keep_eligible
               review_revision: "review-v1"
               context_decisions: []
-              password: "current-password"
+              password: "current-password"  # pragma: allowlist secret
       responses:
         '204':
           description: Account and active content effects completed
@@ -18161,7 +19259,7 @@ paths:
               $ref: '#/components/schemas/ErasureHistoryStatusRequest'
             example:
               operation_id: "00000000-0000-0000-0000-000000000001"
-              status_secret: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+              status_secret: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"  # pragma: allowlist secret
       responses:
         '200':
           description: Minimal status with no identity, content, hold, or login data
@@ -24596,6 +25694,85 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/UserEmojiListResponse'
+  /users/me/credential-upgrade/ticket:
+    post:
+      tags:
+      - Users
+      summary: Get a credential upgrade ticket for the signed-in account
+      description: |-
+        Give a signed-in legacy account the same `credential_upgrade` as a sign-in by legacy
+        proof. The nonce comes from /auth/credential-settings for the account's email address, or
+        for its username when the account has no address or the server accepts none.
+        A wrong proof counts toward the same lockout as /auth/login.
+
+        Guarded like `POST /auth/step-up/password`.
+      security:
+      - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+              - legacy_proof
+              - nonce
+              properties:
+                legacy_proof:
+                  type: string
+                  description: Base64-encoded 32-byte legacy proof
+                nonce:
+                  type: string
+                mfa_code:
+                  type: string
+                  description: Required when MFA is enabled. A TOTP code, a backup code, or a WebAuthn inline token minted with purpose `account.credential_upgrade`; a token minted for any other purpose is refused as an invalid code.
+      responses:
+        '200':
+          description: The upgrade ticket and the data to upgrade. Never cached.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CredentialUpgradeOffer'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          description: Missing, invalid or stale bearer token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: The legacy proof is wrong (`code` is `invalid_current_password`), or MFA is required or its code is wrong
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: The account is already upgraded (`code` is `not_legacy`), its encryption key cannot be used (`account_key_unusable`), or MFA changed during the request (no `code`; retry)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '423':
+          description: The account is locked after repeated wrong passwords
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          $ref: '#/components/responses/RateOrStepUpBudgetLimited'
+        '500':
+          description: The ticket could not be issued
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: A dependency of the step-up is unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /users/me/keys:
     get:
       tags:
@@ -24603,7 +25780,7 @@ paths:
       summary: Get E2EE keys
       description: 'Retrieve wrapped private key and derivation salt for the current user.
 
-        Only an access token minted by a primary sign-in (password, SSO, registration confirm or password-verified continuation), carrying `auth_time` within the 15-minute access-token lifetime, may read it. A token renewed by refresh rotation gets 403 `recent_auth_required`; mid-session callers use `POST /users/me/keys/reveal` with the current password instead.
+        Only an access token minted by a primary sign-in (password, SSO, registration confirm, password-verified continuation or primary email change continuation), carrying `auth_time` within the 15-minute access-token lifetime, may read it. A token renewed by refresh rotation gets 403 `recent_auth_required`; mid-session callers use `POST /users/me/keys/reveal` with the current password instead.
 
         Rate limit: 5 requests per minute.
 
@@ -24617,7 +25794,12 @@ paths:
             application/json:
               schema:
                 type: object
+                required:
+                - credential
+                - e2ee_keys
                 properties:
+                  credential:
+                    $ref: '#/components/schemas/CredentialState'
                   e2ee_keys:
                     $ref: '#/components/schemas/E2EEKeys'
         '403':
@@ -24639,7 +25821,7 @@ paths:
       summary: Replace E2EE keys
       description: 'Destructively replace the wrapped private key, derivation salt, and public key after
         current-password step-up (plus MFA when enabled) and explicit data-loss acknowledgement. The atomic
-        reset deletes wrapped channel/DM keys, forces Custom Status Off, and deletes the encrypted exception
+        reset deletes wrapped channel/DM keys and the recovery key, forces Custom Status Off, and deletes the encrypted exception
         preference plus materialized exclusions. After commit (or an ambiguous commit result), connected
         clients receive a privacy clear and every WebSocket of the superseded login families is closed
         before the response is written (the asynchronous epoch evictor remains the backstop).
@@ -24709,7 +25891,7 @@ paths:
             The key is enrolled with the account authority (`code` is `authority_key_bound`). The
             account's key binding is `pending`, `active` or `blocked`, so the key cannot be replaced
             yet. Nothing is changed, and no MFA attempt is spent when the refusal is certain before
-            the MFA check.
+            the MFA check. The other codes are the ones of `CredentialConflict`; nothing is changed either.
           content:
             application/json:
               schema:
@@ -24724,6 +25906,9 @@ paths:
                     type: string
                     enum:
                     - authority_key_bound
+                    - credential_changed
+                    - credential_upgrade_required
+                    - client_update_required
         '423':
           description: The account is locked after repeated wrong passwords. A wrong `current_password` here counts toward the same lockout as `/auth/login`.
           content:
@@ -24999,7 +26184,12 @@ paths:
             application/json:
               schema:
                 type: object
+                required:
+                - credential
+                - e2ee_keys
                 properties:
+                  credential:
+                    $ref: '#/components/schemas/CredentialState'
                   e2ee_keys:
                     $ref: '#/components/schemas/E2EEKeys'
         '400':
@@ -25068,6 +26258,26 @@ paths:
         Supports optional `forgot_password` / `e2ee_reset` modes with `supplemental_mfa`
         and risky-device secondary MFA (`secondary_challenge_id` + `secondary_mfa`).
 
+
+        A device the account has not used for at least 24 hours needs a second factor when the
+        account has one. The first request then answers 403 `secondary_mfa_required` and uses
+        up none of the proofs it carried. The client sends the same proofs again together with
+        the second factor. A factor counts as the second one only 72 hours after the user added
+        it. While the only other factor is newer than that, or when the user removed one
+        within the last 72 hours and has no other, the request answers 403
+        `secondary_mfa_not_ready`. An account with no other factor goes on without one.
+
+
+        With `forgot_password`, the account also owes every factor that signed-out account
+        recovery demands from it, on any device. One such factor is asked for as the second
+        factor. More than one answers 403 `account_recovery_required`. An account that
+        account recovery refuses answers 503.
+
+
+        `e2ee_reset` replaces the keys. Messages encrypted to the old keys and the synced
+        settings encrypted under the old password cannot be read afterwards, also not by a
+        later account recovery.
+
         Rate limit: 5 requests per minute.
 
         '
@@ -25095,11 +26305,20 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '403':
-          description: 'Additional verification or recovery policy denied: `secondary_mfa_required` (includes `secondary_challenge_id` and `secondary_methods`), `post_recovery_cooldown` (includes `cooldown_until`), `mfa_required`, or invalid MFA/supplemental/secondary proof. When all available secondary factors were already consumed in primary/supplemental verification, the endpoint emits `risky_device_secondary_mfa_exhausted` and fails open.'
+          description: >-
+            The change was refused and nothing changed. `code` names the reason:
+            `secondary_mfa_required` (with `secondary_challenge_id`, `secondary_methods`,
+            `webauthn_purpose`, `backup_emails` and `phone_mfa`), `secondary_mfa_not_ready`,
+            `post_recovery_cooldown` (with `cooldown_until`), `account_recovery_required`, or
+            `sso_reauth_not_allowed` (the account signs in with a password, so an SSO proof
+            cannot replace it). A missing MFA code sets `mfa_required`. A wrong MFA, supplemental or second-factor proof has only
+            an `error`.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Error'
+                anyOf:
+                - $ref: '#/components/schemas/Error'
+                - $ref: '#/components/schemas/PolicyError'
         '423':
           description: The account is locked after repeated wrong passwords (here, at `/auth/login`, the step-up mint or key reveal). No change is made, even for the correct password.
           content:
@@ -25107,14 +26326,16 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '409':
-          description: Account recovery is in progress (`account_recovery_in_progress`), the E2EE key is authority-bound (`authority_key_bound`), or a password-derived domain version conflict occurred (presence exception, sync domain, or `client_update_required`); the whole password/key transaction is rolled back and nothing changed
+          description: Account recovery is in progress (`account_recovery_in_progress`), the E2EE key is authority-bound (`authority_key_bound`), or a credential conflict or a password-derived domain version conflict occurred (presence exception, sync domain, or `client_update_required`); the whole password/key transaction is rolled back and nothing changed
           content:
             application/json:
               schema:
-                oneOf:
+                anyOf:
                 - $ref: '#/components/schemas/PresenceOverrideConflict'
                 - $ref: '#/components/schemas/SyncDomainVersionConflict'
                 - $ref: '#/components/schemas/LinkPreviewPolicyClientUpdateRequired'
+                - $ref: '#/components/schemas/CredentialConflict'
+                - $ref: '#/components/schemas/PolicyError'
         '429':
           $ref: '#/components/responses/RateOrStepUpBudgetLimited'
         '503':
@@ -25132,8 +26353,8 @@ paths:
       summary: Send a 6-digit email OTP for the inline forgot-password flow
       description: 'Creates a `password_forgot_email` challenge bound to the caller,
         credential epoch, and login family, then emails a 6-digit verification code to
-        the account primary email address (outside the SQL transaction). Budget: 5 sends
-        per 15 minutes per user (fail-closed).'
+        the account primary email address (outside the SQL transaction). Budget: 3 sends
+        per 15 minutes and 10 per day for each user (fail-closed).'
       security:
       - BearerAuth: []
       responses:
@@ -25158,16 +26379,36 @@ paths:
                     format: date-time
         '400':
           description: No primary email address configured on this account
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '401':
           description: Unauthorized
         '403':
-          description: Post-recovery cooldown active (`post_recovery_cooldown`)
+          description: Post-recovery cooldown active (`post_recovery_cooldown`, with `cooldown_until`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PolicyError'
         '409':
           description: Account recovery is in progress (`account_recovery_in_progress`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PolicyError'
         '429':
-          description: Per-user forgot-password email budget exhausted (5 requests per 15 minutes)
+          description: Per-user forgot-password email budget exhausted (3 per 15 minutes, 10 per day)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '503':
-          description: Budget store or email service unavailable
+          description: The server cannot send email codes, the code could not be sent, or the budget store is unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /users/me/friend-organization:
     get:
       tags:
@@ -26602,9 +27843,9 @@ paths:
         authoritative and answers 409 for an existing member regardless.
 
 
-        Rate limit: 30 requests per minute. One picker open fans out over the
-        conversation's recipients and a group DM holds up to ten participants,
-        so a single open can legitimately cost nine requests.
+        Rate limit: 75 requests per minute. One picker open fans out over the
+        conversation's recipients and a group DM holds up to 25 participants,
+        so a single open can legitimately cost 24 requests.
       security:
       - BearerAuth: []
       parameters:
@@ -26636,7 +27877,7 @@ paths:
         '429':
           description: >-
             Rate limit exceeded. Reachable in ordinary use, not only under
-            abuse: the 30/min budget above is consumed nine at a time by one
+            abuse: the 75/min budget above is consumed up to 24 at a time by one
             group-DM picker open, so roughly three cold opens a minute reach
             it. Clients degrade open — grey nothing and retry on the next open
             — rather than treating it as "no shared servers".
@@ -26771,7 +28012,9 @@ paths:
       summary: Get user's public key
       description: 'Retrieve a user''s RSA public key for E2EE key wrapping.
 
-        Rate limit: 30 requests per minute.
+        Rate limit: 75 requests per minute (user-based), which covers three full group
+
+        DMs: re-keying one reads one key per participant.
 
         '
       security:
@@ -26943,7 +28186,7 @@ paths:
 
         | `dm_voice_state_update` | `conversation_id`, `action`, `user_id`, `username`, `display_name`, `call_id`, optional v2 fields (`avatar_url`, mute/video/screen flags, `joined_at`, `connection_state`, `disconnected_at`, `disconnect_expires_at`, `reclaimed`, `event_ts_us`) | DM voice call state delta; `action: "soft_disconnected"` is delivered only to `?voice_roster_v2=1` connections |
 
-        | `dm_call_event` | `conversation_id`, `message_id`, `created_at`, `call_event_payload` | One DM call''s timeline entry. `message_id` is the call ID and stays the same for the whole call. `call_event_payload.status` is `started` or `answered` while a rung call is live; all participants receive these states, and they are never stored. A terminal status (`completed`, `missed`, `declined`, `canceled`, `failed`) is sent only after that row is stored, and only to participants who can see it. Clients that do not know this event ignore it |
+        | `dm_call_event` | `conversation_id`, `message_id`, `created_at`, `call_event_payload`, `expires_at` (`null` for a live state or without message expiration) | One DM call''s timeline entry. `message_id` is the call ID and stays the same for the whole call. `call_event_payload.status` is `started` or `answered` while a rung call is live; all participants receive these states, and they are never stored. A terminal status (`completed`, `missed`, `declined`, `canceled`, `failed`) is sent only after that row is stored, and only to participants who can see it. Clients that do not know this event ignore it |
 
         | `unread_notify` | `channel_id`, `server_id` | Unread notification |
 
@@ -27184,7 +28427,7 @@ components:
         type: string
         maxLength: 32
         pattern: '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
-      description: Untrusted compatibility declaration. Exact stable ASCII X.Y.Z; never signed attestation or auth evidence.
+      description: Untrusted compatibility declaration. Exact stable ASCII X.Y.Z; never signed attestation or auth evidence. Phone consent and withdrawal records also store this claim.
     ClientVersionQuery:
       name: client_version
       in: query
@@ -27203,7 +28446,7 @@ components:
         enum:
         - ios
         - android
-      description: Selects the mobile version floor (CLIENT_MIN_VERSION_IOS / CLIENT_MIN_VERSION_ANDROID). Absent means desktop; any other value is refused with 400.
+      description: Selects the mobile version floor (CLIENT_MIN_VERSION_IOS / CLIENT_MIN_VERSION_ANDROID). Absent means desktop; any other value is refused with 400. Phone consent and withdrawal records also store this claim.
     ClientPlatformQuery:
       name: client_platform
       in: query
@@ -27431,7 +28674,10 @@ components:
         send frees the number. A refused retry keeps the earlier code and its
         reservation. The attempt counts against the send budget. `code` names what the caller
         can do next: use another number, use another route, try later, or
-        reply START to the sender after an opt-out.
+        reply START to the sender after an opt-out. When someone adds a phone,
+        the server itself can also return `phone_number_unsupported` if the
+        operator accepts only United States numbers. It then stores and sends
+        nothing and does not charge the send budget.
       content:
         application/json:
           schema:
@@ -29053,6 +30299,10 @@ components:
           enum: [recovery_circle_paused]
     ErasureHistoryAction:
       type: string
+      description: >-
+        Staged choice names for the disabled v2 contract. Their presence in this
+        schema does not advertise availability, authorize a legacy request, or
+        establish an independent recovery witness.
       enum:
       - keep_eligible
       - purge_authored
@@ -29260,6 +30510,19 @@ components:
       properties:
         error:
           type: string
+      required:
+      - error
+    PolicyError:
+      type: object
+      properties:
+        error:
+          type: string
+        code:
+          type: string
+          description: Machine-readable reason, when the refusal has one.
+        error_code:
+          type: string
+          description: Machine-readable reason on routes that use this older name.
       required:
       - error
     BillingInvoiceDue:
@@ -30289,12 +31552,8 @@ components:
     RegisterRequest:
       type: object
       required:
-      - email
       - username
       - password
-      - age_confirmation
-      - terms_accepted
-      - privacy_accepted
       - public_key
       - wrapped_private_key
       - key_derivation_salt
@@ -30302,6 +31561,7 @@ components:
         email:
           type: string
           format: email
+          description: Required when the instance's `emailPolicy` is `required`, optional when it is `optional`, and refused when it is `disabled`.
         username:
           type: string
           minLength: 3
@@ -30309,16 +31569,22 @@ components:
         password:
           type: string
           minLength: 12
-          description: Must include uppercase, lowercase, digit, and special character
+          description: Must include uppercase, lowercase, digit, and special character. Beside a credential_descriptor, the auth text for it.
         age_confirmation:
           type: boolean
-          description: Must be true (user confirms they are 16+)
+          description: Must be true when the instance's `agePolicy` is `enabled` (user confirms they are 16+)
+        age_acknowledged:
+          type: boolean
+          description: Recorded for an account without an email address when `agePolicy` is `disabled`. Optional.
+        service_invite_code:
+          type: string
+          description: One-time service admission invite. Required on self-hosted instances.
         terms_accepted:
           type: boolean
-          description: Must be true (user accepts Terms of Service)
+          description: Must be true on SaaS (user accepts Terms of Service)
         privacy_accepted:
           type: boolean
-          description: Must be true (user accepts Privacy Policy)
+          description: Must be true on SaaS (user accepts Privacy Policy)
         public_key:
           type: string
           description: Base64-encoded SPKI RSA-4096 public key in canonical DER, with an odd modulus and exponent 65537; at most 1 KiB decoded
@@ -30330,20 +31596,54 @@ components:
           type: string
           maxLength: 88
           description: Base64-encoded key-derivation salt; at most 64 bytes decoded
+        key_derivation_alg:
+          type: string
+          enum:
+          - argon2id
+          - split-auth-wrap-v1
+          default: argon2id
+          description: argon2id, or split-auth-wrap-v1 beside a credential_descriptor
+        credential_descriptor:
+          $ref: '#/components/schemas/CredentialDescriptor'
+        pending_auth:
+          type: string
+          description: The auth text for the descriptor of the pending registration that this one repeats. Sent beside a credential_descriptor when /auth/credential-settings returned one.
     LoginRequest:
       type: object
-      required:
-      - email
-      - password
+      description: Either the password, or auth, legacy_proof and nonce together, beside `identifier`, `email`, or both with the same value.
+      anyOf:
+      - required:
+        - email
+      - required:
+        - identifier
+      oneOf:
+      - required:
+        - password
+      - required:
+        - auth
+        - legacy_proof
+        - nonce
       properties:
+        identifier:
+          type: string
+          description: Email address, or a username on a self-hosted instance.
         email:
           type: string
-          format: email
+          description: Older name for `identifier`.
         password:
           type: string
         passkey_token:
           type: string
           description: Single-use token from /auth/passkey/finish acting as possession factor
+        auth:
+          type: string
+          description: The auth text for the descriptor of /auth/credential-settings
+        legacy_proof:
+          type: string
+          description: Base64-encoded 32-byte legacy proof. A client that knows the account is split sends 32 random bytes instead.
+        nonce:
+          type: string
+          description: The nonce of /auth/credential-settings. Valid once.
         remember_me:
           type: boolean
           description: 'Default: true. When false, session uses browser-session cookie.'
@@ -30406,6 +31706,7 @@ components:
         new_password:
           type: string
           minLength: 12
+          description: The new password, or the auth text beside a credential_descriptor
         wrapped_private_key:
           type: string
           description: Re-wrapped with the selected password-derived key
@@ -30415,9 +31716,16 @@ components:
         key_derivation_alg:
           type: string
           enum:
-          - pbkdf2
           - argon2id
+          - split-auth-wrap-v1
           default: argon2id
+          description: argon2id, or split-auth-wrap-v1 beside a credential_descriptor
+        credential_descriptor:
+          $ref: '#/components/schemas/CredentialDescriptor'
+        account_key_generation:
+          type: integer
+          format: int64
+          description: The value read in `credential.account_key_generation`. Required beside a credential_descriptor.
         mfa_code:
           type: string
           description: Required when MFA is enabled. A TOTP code, a backup code, or a WebAuthn inline token minted with purpose `account.password_change`; a token minted for any other purpose is refused as an invalid code.
@@ -30446,9 +31754,9 @@ components:
               - email_code
               - totp
               - webauthn
-              - phone
             code:
               type: string
+              description: The email, TOTP or backup code, or a WebAuthn inline token minted with purpose `account.password_forgot_supplemental`.
             challenge_id:
               type: string
               format: uuid
@@ -30595,23 +31903,49 @@ components:
         encrypted_data:
           type: string
           maxLength: 65536
-          description: Base64-encoded exception document encrypted with the new preferences key
+          description: Base64-encoded exception document encrypted with the new preferences key. Empty keeps a stored document that the client cannot decrypt.
         expected_version:
           type: integer
           minimum: 0
-          description: Currently applied exception version; zero requires that no row exists
+          description: Currently applied exception version. Zero requires that no row exists, and encrypted_data is then not stored.
+    PrimaryEmailChangeResponse:
+      type: object
+      required:
+      - message
+      - email
+      properties:
+        message:
+          type: string
+        email:
+          type: string
+          format: email
+        access_token:
+          type: string
+          description: >-
+            Continuation access token minted under the new credential epoch that this change
+            established. The change ends the access tokens of the earlier epoch, including the
+            caller's. The server sends all three continuation fields or none. If they are
+            absent, the email change still committed, and the client MUST re-authenticate and
+            MUST NOT retry the request.
+        refresh_token:
+          type: string
+          description: Continuation refresh token. Present only with access_token and session_id.
+        session_id:
+          type: string
+          description: >-
+            Identifier of the continuation session. This is a new session, so it carries no
+            previous_session_id. Present only with access_token and refresh_token.
     ChangePasswordResponse:
       type: object
       required:
       - message
-      - presence_override_version
       properties:
         message:
           type: string
         presence_override_version:
           type: integer
           minimum: 0
-          description: Rotated exception version, or zero when no preference row exists
+          description: Rotated exception version, or zero when no preference row exists. Absent when `e2ee_reset` was true.
         access_token:
           type: string
           description: >-
@@ -30701,6 +32035,240 @@ components:
         error:
           type: string
           description: Instructs the client to update before changing the password
+    CredentialDescriptor:
+      type: string
+      maxLength: 256
+      description: The split-auth-wrap-v1 descriptor (ADR-0051) in its canonical encoding. It holds the server id, the subject, the generation and the salt. The salt must equal key_derivation_salt.
+    CredentialSettings:
+      type: object
+      required:
+      - credential_descriptor
+      - legacy_salt
+      - legacy_kdf
+      - nonce
+      properties:
+        credential_descriptor:
+          $ref: '#/components/schemas/CredentialDescriptor'
+        legacy_salt:
+          type: string
+          description: Base64-encoded 16-byte salt of the legacy password verifier
+        legacy_kdf:
+          type: object
+          description: The one legacy setting. A client refuses any other values.
+          required:
+          - alg
+          - memory_kib
+          - iterations
+          - parallelism
+          properties:
+            alg:
+              type: string
+              enum:
+              - argon2id
+            memory_kib:
+              type: integer
+              enum:
+              - 65536
+            iterations:
+              type: integer
+              enum:
+              - 3
+            parallelism:
+              type: integer
+              enum:
+              - 4
+        nonce:
+          type: string
+          description: Base64-encoded 32 random bytes
+    CredentialUpgradeStoredBlob:
+      type: object
+      required:
+      - version
+      - encrypted_data
+      properties:
+        version:
+          type: string
+          description: Decimal version. 0 when nothing is stored.
+        encrypted_data:
+          type: string
+    CredentialUpgradeBlob:
+      type: object
+      required:
+      - expected_version
+      - encrypted_data
+      properties:
+        expected_version:
+          type: string
+          description: The version read in the offer, as a decimal string
+        encrypted_data:
+          type: string
+          description: The document encrypted with the new keys. Empty keeps the stored state.
+    CredentialUpgradeOffer:
+      type: object
+      description: What a client needs to upgrade a legacy account (ADR-0051). It holds no session.
+      required:
+      - credential_upgrade
+      properties:
+        credential_upgrade:
+          type: object
+          required:
+          - ticket
+          - challenge
+          - account_id
+          - public_key
+          - wrapped_private_key
+          - key_derivation_salt
+          - key_derivation_alg
+          - credential_realm
+          - next_generation
+          - preferences
+          - saved_gifs
+          - friend_organization
+          - link_preview_policy
+          - presence_overrides
+          properties:
+            ticket:
+              type: string
+              description: Base64-encoded single-use ticket
+            challenge:
+              type: string
+              description: Base64-encoded challenge encrypted to the account's public key
+            account_id:
+              type: string
+              format: uuid
+            public_key:
+              type: string
+            wrapped_private_key:
+              type: string
+            key_derivation_salt:
+              type: string
+            key_derivation_alg:
+              type: string
+              enum:
+              - pbkdf2
+              - argon2id
+            credential_realm:
+              type: string
+              description: The server id
+            next_generation:
+              type: integer
+              format: int64
+            preferences:
+              $ref: '#/components/schemas/CredentialUpgradeStoredBlob'
+            saved_gifs:
+              $ref: '#/components/schemas/CredentialUpgradeStoredBlob'
+            friend_organization:
+              $ref: '#/components/schemas/CredentialUpgradeStoredBlob'
+            link_preview_policy:
+              $ref: '#/components/schemas/CredentialUpgradeStoredBlob'
+            presence_overrides:
+              $ref: '#/components/schemas/CredentialUpgradeStoredBlob'
+    CredentialUpgradeRequest:
+      type: object
+      required:
+      - ticket
+      - account_id
+      - credential_descriptor
+      - auth
+      - wrapped_private_key
+      - preferences
+      - saved_gifs
+      - friend_organization
+      - link_preview_policy
+      - presence_overrides
+      - upgrade_proof
+      properties:
+        ticket:
+          type: string
+        account_id:
+          type: string
+          format: uuid
+        credential_descriptor:
+          $ref: '#/components/schemas/CredentialDescriptor'
+        auth:
+          type: string
+          description: The auth text for the descriptor
+        wrapped_private_key:
+          type: string
+          description: Base64-encoded private key wrapped with the split wrapping key
+        preferences:
+          $ref: '#/components/schemas/CredentialUpgradeBlob'
+        saved_gifs:
+          $ref: '#/components/schemas/CredentialUpgradeBlob'
+        friend_organization:
+          $ref: '#/components/schemas/CredentialUpgradeBlob'
+        link_preview_policy:
+          $ref: '#/components/schemas/CredentialUpgradeBlob'
+        presence_overrides:
+          $ref: '#/components/schemas/CredentialUpgradeBlob'
+        upgrade_proof:
+          type: string
+          description: Base64-encoded proof made with the decrypted challenge over the whole submission
+    CredentialUpgradeConflict:
+      type: object
+      required:
+      - code
+      - error
+      properties:
+        code:
+          type: string
+          enum:
+          - upgrade_conflict
+          - not_legacy
+          - key_enrollment_pending
+          - credential_changed
+          description: >-
+            `upgrade_conflict`: the ticket already completed another submission. `not_legacy`: the account is
+            already upgraded. `key_enrollment_pending`: an E2EE key enrollment is in progress; try again later.
+            `credential_changed`: the credential or the account key changed; start again.
+        error:
+          type: string
+    CredentialState:
+      type: object
+      description: What a client needs to build the account's next credential
+      required:
+      - protocol
+      - next_generation
+      - account_key_generation
+      - realm
+      properties:
+        protocol:
+          type: string
+          enum:
+          - legacy
+          - split-auth-wrap-v1
+        descriptor:
+          type: string
+          description: The current descriptor. Absent for a legacy account.
+        realm:
+          type: string
+          description: The server id that a new descriptor must name
+        next_generation:
+          type: integer
+          format: int64
+        account_key_generation:
+          type: integer
+          format: int64
+          description: 0 when the account does not have exactly one public key. No descriptor can then be written.
+    CredentialConflict:
+      type: object
+      required:
+      - code
+      - error
+      properties:
+        code:
+          type: string
+          enum:
+          - credential_changed
+          - credential_upgrade_required
+          - client_update_required
+          description: >-
+            `credential_changed`: the credential or the account key changed after the client read them; read them
+            again. `credential_upgrade_required`: a legacy account sent a descriptor before its upgrade.
+            `client_update_required`: a split account got a request without a descriptor. A malformed value or
+            descriptor gets a 400 with the code `invalid_credential` instead.
+        error:
+          type: string
     ReplaceKeysRequest:
       type: object
       required:
@@ -30721,9 +32289,19 @@ components:
         key_derivation_alg:
           type: string
           enum:
-          - pbkdf2
           - argon2id
+          - split-auth-wrap-v1
           default: argon2id
+          description: argon2id, or split-auth-wrap-v1 beside a credential_descriptor
+        new_password:
+          type: string
+          description: The new sign-in value (auth text). Sent exactly beside a credential_descriptor.
+        credential_descriptor:
+          $ref: '#/components/schemas/CredentialDescriptor'
+        account_key_generation:
+          type: integer
+          format: int64
+          description: The value read in `credential.account_key_generation`. Required beside a credential_descriptor.
         public_key:
           type: string
           format: byte
@@ -31394,9 +32972,16 @@ components:
           description: Base64-encoded AES-GCM encrypted RSA private key
         key_derivation_salt:
           type: string
-          description: Base64-encoded PBKDF2 salt
+          description: Base64-encoded key-derivation salt
         key_version:
           type: integer
+        key_derivation_alg:
+          type: string
+          enum:
+          - pbkdf2
+          - argon2id
+          - split-auth-wrap-v1
+          description: Only an old account still has pbkdf2, and no request may send it.
     AudioQualityTier:
       type: string
       enum:
@@ -32777,16 +34362,6 @@ components:
           description: Present only when the message has file attachments
           items:
             $ref: '#/components/schemas/AttachmentSummary'
-        reactions:
-          type: array
-          description: Legacy inline summaries, or bounded identity summaries when `reaction_summary=v1`.
-          items:
-            oneOf:
-            - $ref: '#/components/schemas/ReactionSummary'
-            - $ref: '#/components/schemas/ReactionSummaryV1'
-        reactions_next_cursor:
-          $ref: '#/components/schemas/CollectionNextCursor'
-          description: Present only for a `reaction_summary=v1` message whose reaction identities overflow the first 20.
         call_event_payload:
           type: object
           nullable: true
@@ -33330,14 +34905,20 @@ components:
             client can name the prompt.
           items:
             type: string
+        totp_required:
+          type: boolean
+          description: >-
+            Present and true only from `/mfa/totp/reveal`, which accepts nothing but the
+            current authenticator code. `/mfa/totp/rotate/begin` is the other exception to
+            the rule above: when the account has no passkey or security key, its `methods`
+            can also name "backup_code", "email" and "phone".
         inline_factor_required:
           type: boolean
           description: >-
             Present and true only on the 409 returned by disabling TOTP or
-            deleting a WebAuthn credential when it would leave email/SMS as
-            the account's only second factor. Email and SMS have no inline
-            verifier, so this refusal keeps at least one factor the server can
-            check without a round trip through email or a text message.
+            deleting a WebAuthn credential when it would leave the account
+            with no authenticator app and no security key. Email and SMS do
+            not count, because they have no inline verifier.
       required:
       - error
     PrivacySettingsUpdateRequest:
@@ -33506,6 +35087,7 @@ components:
         new_password:
           type: string
           minLength: 12
+          description: The new password, or the auth text beside a credential_descriptor
         wrapped_private_key:
           type: string
           format: byte
@@ -33514,7 +35096,16 @@ components:
           format: byte
         key_derivation_alg:
           type: string
-          example: argon2id
+          enum:
+          - argon2id
+          - split-auth-wrap-v1
+          description: argon2id, or split-auth-wrap-v1 beside a credential_descriptor
+        credential_descriptor:
+          $ref: '#/components/schemas/CredentialDescriptor'
+        account_key_generation:
+          type: integer
+          format: int64
+          description: The value read in `credential.account_key_generation`. Required beside a credential_descriptor.
         recovery_wrapped_private_key:
           type: string
           format: byte
@@ -33545,6 +35136,7 @@ components:
         new_password:
           type: string
           minLength: 12
+          description: The new password, or the auth text beside a credential_descriptor
         wrapped_private_key:
           type: string
           format: byte
@@ -33553,7 +35145,16 @@ components:
           format: byte
         key_derivation_alg:
           type: string
-          example: argon2id
+          enum:
+          - argon2id
+          - split-auth-wrap-v1
+          description: argon2id, or split-auth-wrap-v1 beside a credential_descriptor
+        credential_descriptor:
+          $ref: '#/components/schemas/CredentialDescriptor'
+        account_key_generation:
+          type: integer
+          format: int64
+          description: The value read in `credential.account_key_generation`. Required beside a credential_descriptor.
         public_key:
           type: string
           format: byte
@@ -33597,6 +35198,7 @@ components:
           type: string
           minLength: 12
           maxLength: 128
+          description: The passphrase, or the auth text beside a credential_descriptor
         wrapped_private_key:
           type: string
           format: byte
@@ -33613,6 +35215,15 @@ components:
           type: boolean
         privacy_accepted:
           type: boolean
+        key_derivation_alg:
+          type: string
+          enum:
+          - argon2id
+          - split-auth-wrap-v1
+          default: argon2id
+          description: argon2id, or split-auth-wrap-v1 beside a credential_descriptor
+        credential_descriptor:
+          $ref: '#/components/schemas/CredentialDescriptor'
     SSOCompleteLinkRequest:
       type: object
       required:
@@ -33624,7 +35235,7 @@ components:
           description: Single-use token from the account-link callback branch
         password:
           type: string
-          description: Existing account password (shares the /auth/login lockout counter)
+          description: Existing account password, or the auth text of a split-auth-wrap-v1 account (shares the /auth/login lockout counter)
     CollectionLimitError:
       type: object
       required: [error, code, collection, limit]
@@ -34088,6 +35699,10 @@ components:
         mfa_code:
           type: string
           description: Required when MFA is already active (TOTP, backup code, or inline WebAuthn token)
+        authenticator_name:
+          type: string
+          maxLength: 64
+          description: Optional display name for the authenticator app. Read by TOTP setup only.
     StepUpRequirements:
       type: object
       description: The caller's step-up factors (GET /mfa/step-up). Carries no timestamps, credential names or
@@ -34190,7 +35805,7 @@ components:
         code:
           type: string
           enum: [phone_number_unsupported, phone_route_unavailable, phone_temporarily_blocked, phone_opted_out, phone_rate_limited]
-          description: Present when the provider refused the send. `phone_rate_limited` is returned only with 429, and the others only with 422.
+          description: Present when the provider refused the send, or when the server refused a number outside the United States during setup. `phone_rate_limited` is returned only with 429, and the others only with 422.
     PhoneMFAEnrollmentUnavailable:
       allOf:
       - $ref: '#/components/schemas/Error'
@@ -34240,6 +35855,20 @@ components:
           type: boolean
         totp_confirmed:
           type: boolean
+        authenticator_name:
+          type: string
+          description: Absent when no authenticator app is stored, like the three times below.
+        totp_created_at:
+          type: string
+          format: date-time
+        totp_confirmed_at:
+          type: string
+          format: date-time
+          nullable: true
+        totp_last_used_at:
+          type: string
+          format: date-time
+          nullable: true
         webauthn_credentials:
           type: integer
           description: Number of registered WebAuthn credentials
@@ -34283,6 +35912,14 @@ components:
           enum:
           - hardware
           - platform
+          - passkey
+        is_passkey:
+          type: boolean
+          description: True when the credential can sign in on its own.
+        backup_eligible:
+          type: boolean
+        backup_state:
+          type: boolean
         created_at:
           type: string
           format: date-time
@@ -34373,8 +36010,16 @@ components:
       properties:
         minVersion:
           type: string
-          description: Minimum desktop client version allowed to connect (`CLIENT_MIN_VERSION`). The iOS and Android floors are not reported here.
+          description: Minimum desktop client version allowed to connect (`CLIENT_MIN_VERSION`).
           example: 0.1.50
+        minVersionIos:
+          type: string
+          description: Minimum iOS app version (`CLIENT_MIN_VERSION_IOS`); empty means no minimum. The app reads it before it sends a password.
+          example: 0.1.3
+        minVersionAndroid:
+          type: string
+          description: Minimum Android app version (`CLIENT_MIN_VERSION_ANDROID`); empty means no minimum. The app reads it before it sends a password.
+          example: 0.1.3
         featureFlags:
           type: object
           properties:
@@ -34402,6 +36047,8 @@ components:
           description: Minimum IPC contract version required by the selected remote SPA; absent/zero means no remote SPA. Read together with spaUrl from the same response.
       required:
       - minVersion
+      - minVersionIos
+      - minVersionAndroid
       - featureFlags
       - mediaPlaneUrl
       - turn

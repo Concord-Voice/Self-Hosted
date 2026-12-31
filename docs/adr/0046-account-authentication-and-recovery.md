@@ -41,7 +41,7 @@ atomically under the user lock, and simple-mode revocation authorization windows
 are keyed per logical login family and versioned by `session_revoke_auth_gen`.
 
 **Implementation note (2026-12-29, account email and password updates, risky-device secondary MFA, 24-hour recovery window, and SSO re-auth):**
-migrations `000287` (`account_recovery_window`) and `000288`
+migrations `000296` (`account_recovery_window`) and `000297`
 (`validate_phone_mfa_secondary_purpose`) introduce the schema backing
 `internal/accountrecovery`, `account_change_challenges`, `sso_reauth_proofs`,
 and the append-only recovery snapshot tables. Primary email changes
@@ -49,9 +49,11 @@ and the append-only recovery snapshot tables. Primary email changes
 (`/users/me/password`, including inline `forgot_password` and `e2ee_reset`
 modes) share a single risky-device secondary-MFA gate
 (`/users/me/account-change/secondary-mfa/send`) requiring a distinct factor
-family when the device signal is risky; when an email-change caller has no
-unused secondary factor left, the server emits a degraded
-`risky_device_secondary_mfa_exhausted` event and fails open (accepted harm-reduction residual). Committed email and password
+family when the device signal is risky; a factor counts only 72 hours after it was added. When a caller
+has no other secondary factor, for either change, the server emits a degraded
+`risky_device_secondary_mfa_exhausted` event and fails open (accepted harm-reduction residual).
+When the only other factor is newer than 72 hours, or the user removed one within that
+time (`account_factor_removals`), the server refuses the change. Committed email and password
 changes capture an append-only pre-change snapshot and transition the account to
 `recovery_eligible` for 24 hours, followed by a 72-hour `post_recovery`
 cooldown once recovered; sessionless T2b backup-email self-removal

@@ -369,7 +369,7 @@ func TestReauthBegin_UnlinkedProviderReturns404(t *testing.T) {
 
 	var resp map[string]any
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
-	assert.Equal(t, "sso_provider_not_linked", resp["code"])
+	assert.Equal(t, "sso_provider_not_linked", resp["error_code"])
 }
 
 func TestReauthBegin_MissingClientBindingRejected(t *testing.T) {
@@ -487,7 +487,7 @@ func TestReauthComplete_RejectsStaleIssuedAt(t *testing.T) {
 
 	var resp map[string]any
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
-	assert.Equal(t, "reauth_not_fresh", resp["code"])
+	assert.Equal(t, "reauth_not_fresh", resp["error_code"])
 }
 
 func TestReauthComplete_RejectsMismatchedClientBinding(t *testing.T) {
@@ -576,7 +576,7 @@ func TestReauthComplete_RejectsSubMismatchAndPreservesApplePrivateRelay(t *testi
 	require.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
 	var resp map[string]any
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
-	assert.Equal(t, "sso_identity_mismatch", resp["code"])
+	assert.Equal(t, "sso_identity_mismatch", resp["error_code"])
 
 	// Now verify exact (user_id, "apple", sub) with privaterelay succeeds.
 	beginRec2 := doReauthBegin(t, h, setCaller, "apple", uid, familyID, epoch, binding, map[string]any{

@@ -173,10 +173,10 @@ func TestPrimaryEmailHardened_RiskyDeviceSecondaryMFABackupEmailFlow(t *testing.
 	require.Equal(t, http.StatusForbidden, w.Code, w.Body.String())
 
 	var chalResp struct {
-		Code                 string `json:"code"`
-		SecondaryChallengeID string `json:"secondary_challenge_id"`
+		Code                 string   `json:"code"`
+		SecondaryChallengeID string   `json:"secondary_challenge_id"`
 		SecondaryMethods     []string `json:"secondary_methods"`
-		WebAuthnPurpose      string `json:"webauthn_purpose"`
+		WebAuthnPurpose      string   `json:"webauthn_purpose"`
 		BackupEmails         []struct {
 			ID          string `json:"id"`
 			MaskedEmail string `json:"masked_email"`
@@ -227,6 +227,9 @@ func TestPrimaryEmailHardened_RiskyDeviceSecondaryMFABackupEmailFlow(t *testing.
 			newPrimary, testhelpers.TestAuthPlaintext, chalResp.SecondaryChallengeID))
 	require.Equal(t, http.StatusForbidden, wrongW.Code, wrongW.Body.String())
 	assert.Contains(t, wrongW.Body.String(), "secondary_mfa_invalid")
+	var failed int
+	require.NoError(t, ts.DB.QueryRow(`SELECT failed_attempts FROM account_change_challenges WHERE id = $1`, chalResp.SecondaryChallengeID).Scan(&failed))
+	assert.Equal(t, 1, failed, "a refused code must stay counted")
 
 	// Valid secondary backup-email code succeeds (200).
 	okW := doAuthedJSONReq(t, ts, http.MethodPost, "/api/v1/users/me/email/begin", user.AccessToken,

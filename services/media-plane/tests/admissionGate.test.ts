@@ -484,7 +484,8 @@ describe('createAdmissionGate', () => {
       for (let n = 0; n < HANDSHAKE_BURST; n += 1) gate(req(headers), noop);
     }
     expect(gate.trackedCount()).toBeLessThanOrEqual(HARD_MAX_TRACKED_IPS);
-  });
+    // 600k calls took 10.6 s on a loaded CI runner; the default limit is 10 s.
+  }, 60_000);
 
   it('warns, at most once a minute and without an address, when a trusted proxy forwards no client address', () => {
     const clock = makeClock();

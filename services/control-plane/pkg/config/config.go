@@ -31,7 +31,7 @@ import (
 const devJWTSecret = "dev_jwt_secret_change_in_production"                              // #nosec G101 -- Not a real secret, just the default placeholder
 const devMFAEncKey = "0000000000000000000000000000000000000000000000000000000000000000" // #nosec G101 -- 32-byte zero key, dev only
 const devMinIOSecretKey = "concord_dev_minio"                                           // #nosec G101 -- dev default, guarded by validate()
-const devTURNSecret = "concord_dev_turn_secret"                                         // #nosec G101 -- dev default, guarded by validate()
+const devTURNSecret = "concord_dev_turn_secret"                                         // #nosec G101 -- dev default, guarded by validate() // pragma: allowlist secret
 const httpsPrefix = "https://"
 
 const (
@@ -783,10 +783,10 @@ func Load() (*Config, error) {
 			AccessKeyID:     getEnv("CLOUDFLARE_R2_PILOT_ID", ""),
 			SecretAccessKey: getEnv("CLOUDFLARE_R2_PILOT_ID_KEY", ""), // #nosec G101 -- env var name, not a secret
 		},
-		PurgeMaxBatch:      getEnvInt("PURGE_MAX_BATCH", 5000),
-		PurgeRateLimit:     getEnvInt("PURGE_RATE_LIMIT", 5),
-		PurgeRateWindowSec: getEnvInt("PURGE_RATE_WINDOW_SEC", 3600),
-		KlipyAPIKey:        getEnv("KLIPY_API_KEY", ""),
+		PurgeMaxBatch:        getEnvInt("PURGE_MAX_BATCH", 5000),
+		PurgeRateLimit:       getEnvInt("PURGE_RATE_LIMIT", 5),
+		PurgeRateWindowSec:   getEnvInt("PURGE_RATE_WINDOW_SEC", 3600),
+		KlipyAPIKey:          getEnv("KLIPY_API_KEY", ""),
 		KlipyCustomerIDKey:   getEnv("KLIPY_CUSTOMER_ID_KEY", ""),
 		AgeLevel2VerifierURL: strings.TrimSpace(getEnv("AGE_LEVEL2_VERIFIER_URL", "")),
 		GitHubFeedback: GitHubFeedbackConfig{

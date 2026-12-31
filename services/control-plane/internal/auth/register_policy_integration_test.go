@@ -9,6 +9,8 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -19,6 +21,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/database"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/securityevent"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/serviceinvites"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/splitcredential"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/config"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
@@ -29,7 +32,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-const testDirectPassword = "Str0ng!Passphrase#2026" // #nosec G101 -- synthetic test fixture
+const testDirectPassword = "Str0ng!Passphrase#2026" // pragma: allowlist secret; #nosec G101 -- synthetic test fixture
 
 type policyRecoveryMFAStub struct {
 	MFAChecker
@@ -67,6 +70,15 @@ func (s *policyRecoveryMFAStub) ValidateRecoveryToken(context.Context, string) (
 	return nil, nil
 }
 func (s *policyRecoveryMFAStub) ValidateRecoveryClaimsTx(context.Context, *sql.Tx, *RecoveryClaims) error {
+	return nil
+}
+
+// VerifyPasskeyLoginToken accepts one fixed token, as MFA would after a finished
+// passkey ceremony.
+func (s *policyRecoveryMFAStub) VerifyPasskeyLoginToken(_ context.Context, rawToken, _, _ string) error {
+	if rawToken != "finished-passkey" {
+		return errors.New("invalid passkey token")
+	}
 	return nil
 }
 
@@ -111,6 +123,7 @@ func TestDirectNoEmailRegistration_WithInviteRaceAndLocalRecovery(t *testing.T) 
 	r := gin.New()
 	r.POST("/api/v1/auth/register", h.Register)
 	r.POST("/api/v1/auth/login", h.Login)
+	r.POST("/api/v1/auth/refresh", h.Refresh)
 	r.POST("/api/v1/auth/recovery/verify-local", h.RecoveryVerifyLocal)
 
 	pubB64, wrappedB64, saltB64 := testRegisterKeyMaterial(t)
@@ -182,7 +195,7 @@ func TestDirectNoEmailRegistration_WithInviteRaceAndLocalRecovery(t *testing.T) 
 	// Verify JWT carries has_email: false.
 	accessToken, ok := resp["access_token"].(string)
 	require.True(t, ok)
-	claims, err := ValidateAccessToken(accessToken, "0123456789abcdef0123456789abcdef")
+	claims, err := ValidateAccessToken(accessToken, "0123456789abcdef0123456789abcdef") // gitleaks:allow -- synthetic test value
 	require.NoError(t, err)
 	require.NotNil(t, claims.HasEmail)
 	assert.False(t, *claims.HasEmail)
@@ -209,10 +222,25 @@ func TestDirectNoEmailRegistration_WithInviteRaceAndLocalRecovery(t *testing.T) 
 	wReplay := doVerify(tok.Token)
 	require.Equal(t, http.StatusUnauthorized, wReplay.Code)
 
+	// A token works only for the username it was issued for, and only until it expires.
+	for name, tc := range map[string]struct{ setup, username string }{
+		"another username": {"", "someone_else"},
+		"expired":          {`UPDATE local_recovery_tokens SET created_at = NOW() - interval '2 hours', expires_at = NOW() - interval '1 hour' WHERE user_id = $1 AND consumed_at IS NULL`, winnerName},
+	} {
+		bound, err := IssueLocalRecoveryToken(context.Background(), db, winnerName, "cli", 15*time.Minute)
+		require.NoError(t, err)
+		if tc.setup != "" {
+			_, err = db.Exec(tc.setup, winnerID)
+			require.NoError(t, err)
+		}
+		_, _, err = ConsumeLocalRecoveryToken(context.Background(), db, tc.username, bound.Token)
+		require.ErrorIs(t, err, ErrLocalRecoveryTokenInvalid, name)
+	}
+
 	// Credential-epoch rotation invalidates an unconsumed token.
 	tok2, err := IssueLocalRecoveryToken(context.Background(), db, strings.ToUpper(winnerName), "cli", 15*time.Minute)
 	require.NoError(t, err)
-	_, err = db.Exec(`UPDATE users SET credential_epoch = '0123456789abcdef0123456789abcdef' WHERE id = $1`, winnerID)
+	_, err = db.Exec(`UPDATE users SET credential_epoch = '0123456789abcdef0123456789abcdef' WHERE id = $1`, winnerID) // gitleaks:allow -- synthetic test value
 	require.NoError(t, err)
 	wStale := doVerify(tok2.Token)
 	require.Equal(t, http.StatusUnauthorized, wStale.Code)
@@ -262,6 +290,33 @@ func TestDirectNoEmailRegistration_WithInviteRaceAndLocalRecovery(t *testing.T) 
 	require.NoError(t, json.Unmarshal(wLogin.Body.Bytes(), &loginResp))
 	assert.NotEmpty(t, loginResp["access_token"])
 
+	// A refresh keeps has_email=false, or the account loses its verified routes.
+	wRefresh := httptest.NewRecorder()
+	refreshReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/refresh", nil)
+	refreshReq.Header.Set("X-Refresh-Token", fmt.Sprint(loginResp["refresh_token"]))
+	r.ServeHTTP(wRefresh, refreshReq)
+	require.Equal(t, http.StatusOK, wRefresh.Code, "body=%s", wRefresh.Body.String())
+	var refreshResp map[string]any
+	require.NoError(t, json.Unmarshal(wRefresh.Body.Bytes(), &refreshResp))
+	refreshed, err := ValidateAccessToken(fmt.Sprint(refreshResp["access_token"]), "0123456789abcdef0123456789abcdef") // gitleaks:allow -- synthetic test value
+	require.NoError(t, err)
+	require.NotNil(t, refreshed.HasEmail)
+	assert.False(t, *refreshed.HasEmail)
+
+	// A finished passkey ceremony satisfies MFA at sign-in; any other token does not.
+	mfaStub.methods = []string{"totp"}
+	for token, wantMFA := range map[string]bool{"finished-passkey": false, "forged": true} {
+		body, mErr := json.Marshal(map[string]string{"identifier": winnerName, "password": testDirectPassword, "passkey_token": token})
+		require.NoError(t, mErr)
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		r.ServeHTTP(w, req)
+		require.Equal(t, http.StatusOK, w.Code, "body=%s", w.Body.String())
+		assert.Equal(t, wantMFA, strings.Contains(w.Body.String(), `"mfa_required":true`), "token=%s body=%s", token, w.Body.String())
+	}
+	mfaStub.methods = nil
+
 	// Duplicate username on direct no-email registration returns 409 Conflict.
 	dupInvite, err := inviteSvc.Issue(context.Background(), serviceinvites.IssueRequest{
 		Kind:  serviceinvites.KindMember,
@@ -287,4 +342,61 @@ func TestDirectNoEmailRegistration_WithInviteRaceAndLocalRecovery(t *testing.T) 
 	dupReq.Header.Set("Content-Type", "application/json")
 	r.ServeHTTP(wDup, dupReq)
 	require.Equal(t, http.StatusConflict, wDup.Code, "body=%s", wDup.Body.String())
+}
+
+// An account without an email address starts with a split credential, and signs
+// in with its username.
+func TestDirectNoEmailRegistration_SplitCredential(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	db, cleanup := testdb.SetupTestDB(t)
+	t.Cleanup(cleanup)
+	_, err := database.EnsureServerIdentity(context.Background(), db, "")
+	require.NoError(t, err)
+	rdb := redis.NewClient(&redis.Options{Addr: miniredis.RunT(t).Addr()})
+	t.Cleanup(func() { _ = rdb.Close() })
+	h := NewHandlerForInstance(db, rdb, logger.New("test"), "0123456789abcdef0123456789abcdef", nil, config.InstanceTypeSelfHosted)
+	h.SetRegistrationPolicy(config.EmailPolicyDisabled, config.AgePolicyDisabled)
+	r := gin.New()
+	r.POST("/register", h.Register)
+	r.POST("/settings", h.CredentialSettings)
+	r.POST("/login", h.Login)
+	post := func(path string, body map[string]any) *httptest.ResponseRecorder {
+		b, err := json.Marshal(body)
+		require.NoError(t, err)
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, httptest.NewRequest(http.MethodPost, path, bytes.NewReader(b)))
+		return w
+	}
+
+	d := splitcredential.Descriptor{Generation: 1}
+	require.NoError(t, db.QueryRow(`SELECT credential_realm FROM server_identity`).Scan(&d.Realm))
+	copy(d.Subject[:], bytes.Repeat([]byte{1}, 32))
+	copy(d.Salt[:], bytes.Repeat([]byte{2}, 16))
+	authText := base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{3}, 32))
+	pub, wrapped, _ := testRegisterKeyMaterial(t)
+	w := post("/register", map[string]any{
+		"username": "carol103", "password": authText, "age_acknowledged": true,
+		"public_key": pub, "wrapped_private_key": wrapped,
+		"key_derivation_salt": base64.StdEncoding.EncodeToString(d.Salt[:]), "key_derivation_alg": splitcredential.Protocol,
+		"credential_descriptor": d.String(),
+	})
+	require.Equal(t, http.StatusCreated, w.Code, w.Body.String())
+
+	w = post("/settings", map[string]any{"email": "carol@example.invalid"})
+	require.Equal(t, http.StatusBadRequest, w.Code)
+	require.Contains(t, w.Body.String(), errCodeEmailLoginDisabled)
+	w = post("/settings", map[string]any{"identifier": "carol103"})
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	var settings struct {
+		Descriptor string `json:"credential_descriptor"`
+		Nonce      string `json:"nonce"`
+	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &settings))
+	require.Equal(t, d.String(), settings.Descriptor)
+	w = post("/login", map[string]any{
+		"identifier": "carol103", "auth": authText, "nonce": settings.Nonce,
+		"legacy_proof": base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{4}, 32)),
+	})
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	require.Contains(t, w.Body.String(), "access_token")
 }

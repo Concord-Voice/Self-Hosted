@@ -8,6 +8,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/auth"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/erasurehistory"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/loginfamily"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/erasureproof"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/redistest"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/users"
@@ -50,7 +51,8 @@ func TestHistoryAuthority_AdmissionUsesRealProofAndDoesNotQueueLegacyErasure(t *
 	require.True(t, account.AudienceFenceWired(), "HistoryAuthority must refuse an unwired admission")
 
 	service := &erasurehistory.Service{
-		DB: db,
+		DB:      db,
+		Journal: erasureproof.FencedJournal(t, db),
 		Contract: erasurehistory.Contract{
 			Realm: "authority-integration", Operator: "test operator", PolicyURL: "https://policy.example.test",
 			CapabilityVersion: "2", DisclosureVersion: "2026-12-26", Key: make([]byte, 32),

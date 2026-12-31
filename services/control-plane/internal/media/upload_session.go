@@ -155,50 +155,6 @@ func attachIngressKey(sessionID string) string {
 	return attachSessionPrefix + sessionID + ":ingress"
 }
 
-// orphanedObjectsKey holds storage keys of COMPLETED objects whose metadata
-// write failed and whose delete then also failed.
-//
-// Nothing else can find them. The session sweeper's work queue is
-// ListMultipartUploads, which by definition cannot see a completed object, and
-// the bucket lifecycle rule only aborts INCOMPLETE uploads. Without this list a
-// failed delete strands up to a whole file (4 GiB at most) permanently, with no database row
-// pointing at it and no process that will ever look.
-const orphanedObjectsKey = "attach_orphaned_objects"
-
-// orphanedObjectEntry encodes one queue entry as the PAIR that identifies the
-// object, not the bare key.
-//
-// A bare key is unambiguous only while exactly one backend exists. After the
-// Wave C write-default flip it names an object in an unstated bucket, and the
-// failure mode is silent: an S3 DELETE of a key that is absent from the target
-// bucket returns SUCCESS, so whoever eventually drains this list would record
-// a reclamation that never happened and leave the real blob behind forever.
-// This queue is the record of LAST resort -- no sweep can see a completed
-// object -- so an ambiguous entry defeats its whole purpose.
-//
-// Encoding is deliberately backward-compatible rather than versioned: the
-// legacy backend emits the bare key, byte-identical to every entry this queue
-// has ever held, because legacy is the only backend that has ever been written
-// to. Only a non-legacy backend -- impossible before the flip -- adds a
-// "<backend>\t" prefix. So no existing entry is orphaned and no migration is
-// needed; a reader splits on the first tab and treats a tab-less entry as
-// legacy, which is exactly what it is.
-func orphanedObjectEntry(backend, storageKey string) string {
-	if backend == "" {
-		return storageKey
-	}
-	return backend + "\t" + storageKey
-}
-
-// parseOrphanedObjectEntry is the inverse. Exported behaviour is pinned by
-// tests so a future drainer cannot quietly disagree with the writer.
-func parseOrphanedObjectEntry(entry string) (backend, storageKey string) {
-	if tab := strings.IndexByte(entry, '\t'); tab >= 0 {
-		return entry[:tab], entry[tab+1:]
-	}
-	return "", entry
-}
-
 // attachmentPartSize returns the exact on-the-wire length of upload part
 // `index` (0-based), derived purely from the arithmetic in
 // upload_session_sizing.go -- never from anything the client sent in-band.
@@ -1060,7 +1016,7 @@ func reserveUploadBudget(ctx context.Context, rdb *redis.Client, userID string, 
 // request context was CANCELLED -- the user closed the composer, navigated away,
 // or the link dropped. A refund on that same context then fails for the same
 // reason, dropping the compensation exactly when it is most needed. This file
-// already applies the discipline twice (discardSession, abandonCommittedObject);
+// already applies the discipline twice (discardSession, CommitUploadSession);
 // the refund path had forgotten it.
 func compensationCtx(c *gin.Context) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.WithoutCancel(c.Request.Context()), 5*time.Second)
@@ -1429,26 +1385,29 @@ func (h *Handler) CommitUploadSession(c *gin.Context) {
 		return
 	}
 
-	if err := createAttachmentRecord(h, c, attachmentParams{
+	recordErr := createAttachmentRecord(h, c, attachmentParams{
 		fileID: sess.fileID, userID: userID, fileType: sess.fileType, mimeType: sess.mimeType,
 		storageKey: sess.storageKey, fileSize: sess.ciphertextBytes, keyVersion: sess.keyVersion,
 		channelID: sess.channelID, conversationID: sess.conversationID,
 		storageBackend: sess.backend,
-	}); err != nil {
-		h.abandonCommittedObject(c, rdb, sess)
-		if errors.Is(err, credepoch.ErrEpochMismatch) || errors.Is(err, credepoch.ErrBlocked) {
-			c.JSON(http.StatusUnauthorized, gin.H{"error": "Authentication required"})
-			return
-		}
-		h.log.Error("Failed to record attachment metadata", "error", err, "user_id", userID)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to record file metadata"})
-		return
-	}
-
-	// The object is live and recorded; the session has nothing left to protect.
+	})
+	// The session is over either way. The keys are dropped on a detached context
+	// because the request may already be canceled.
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(c.Request.Context()), 10*time.Second)
 	h.dropSessionKeys(cleanupCtx, rdb, sess)
 	cancel()
+	if recordErr != nil {
+		// Never delete the object here. A retried commit shares its key and may
+		// already have recorded it, or may be about to. OrphanReaper reclaims it
+		// after 24 hours if no row exists.
+		if errors.Is(recordErr, credepoch.ErrEpochMismatch) || errors.Is(recordErr, credepoch.ErrBlocked) {
+			c.JSON(http.StatusUnauthorized, gin.H{"error": "Authentication required"})
+			return
+		}
+		h.log.Error("Failed to record attachment metadata", "error", recordErr, "user_id", userID, "file_id", sess.fileID)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to record file metadata"})
+		return
+	}
 
 	h.log.Info("Attachment uploaded", "file_id", sess.fileID, "user_id", userID,
 		"size", sess.ciphertextBytes, "type", sess.fileType)
@@ -1489,43 +1448,6 @@ func reconcileParts(stored []storage.ObjectPartInfo, sess *uploadSession) ([]sto
 		complete = append(complete, part)
 	}
 	return complete, missing
-}
-
-// abandonCommittedObject deletes the just-completed object after the metadata
-// write failed. The delete is detached because the metadata write can fail
-// precisely BECAUSE the request context was cancelled, and a cleanup on that
-// same context would strand an orphaned blob no reaper can find (#2201).
-func (h *Handler) abandonCommittedObject(c *gin.Context, rdb *redis.Client, sess *uploadSession) {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(c.Request.Context()), 10*time.Second)
-	defer cancel()
-	store, err := h.storeForRow(sess.backendPtr())
-	if err != nil {
-		// Unresolvable backend: the object cannot be deleted here at all, so go
-		// straight to the durable queue rather than losing the record.
-		h.log.Error("Orphaned attachment object could not be deleted; queued for retry",
-			"error", err, "storage_key", sess.storageKey)
-		if qErr := rdb.RPush(ctx, orphanedObjectsKey, orphanedObjectEntry(sess.backend, sess.storageKey)).Err(); qErr != nil {
-			h.log.Error("Orphaned attachment object is UNRECLAIMABLE: neither deleted nor queued",
-				"error", qErr, "storage_key", sess.storageKey)
-		}
-		h.dropSessionKeys(ctx, rdb, sess)
-		return
-	}
-	if err := store.DeleteObject(ctx, sess.storageKey); err != nil {
-		// A log line cannot be the whole remediation for an UNRECOVERABLE leak.
-		// No sweep covers a completed object, so without a durable record this
-		// blob is unreclaimable forever -- and the user, having received a 500,
-		// will retry and make a second one.
-		h.log.Error("Orphaned attachment object could not be deleted; queued for retry",
-			"error", err, "storage_key", sess.storageKey)
-		if qErr := rdb.RPush(ctx, orphanedObjectsKey, orphanedObjectEntry(sess.backend, sess.storageKey)).Err(); qErr != nil {
-			// Distinct, alertable message: "delete failed, queued" and
-			// "unreclaimable" are different operational events.
-			h.log.Error("Orphaned attachment object is UNRECLAIMABLE: neither deleted nor queued",
-				"error", qErr, "storage_key", sess.storageKey)
-		}
-	}
-	h.dropSessionKeys(ctx, rdb, sess)
 }
 
 // --- cancel ---------------------------------------------------------------

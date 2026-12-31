@@ -174,8 +174,18 @@ func (p *PhoneOperations) activeGenerationReadTx(ctx context.Context, tx *sql.Tx
 // phone proof only inside the final session transaction. It is never a direct
 // provider approval path.
 func (p *PhoneOperations) ValidateProofTx(ctx context.Context, tx *sql.Tx, proof PhoneProof) error {
+	if proof.Purpose != PhonePurposeLogin {
+		return ErrPhoneMFAInvalid
+	}
+	return p.consumeProofTx(ctx, tx, proof, "")
+}
+
+// consumeProofTx spends the approval of a sign-in or an app rotation.
+// authSession is the login family a rotation is bound to, "" for a sign-in. A
+// phone kept for recovery only may approve a rotation, never a sign-in.
+func (p *PhoneOperations) consumeProofTx(ctx context.Context, tx *sql.Tx, proof PhoneProof, authSession string) error {
 	if tx == nil || proof.UserID == "" || proof.OperationID == "" || proof.ChallengeJTI == "" ||
-		proof.FactorID == "" || proof.FactorRevision == "" || proof.Purpose != PhonePurposeLogin {
+		proof.FactorID == "" || proof.FactorRevision == "" {
 		return ErrPhoneMFAInvalid
 	}
 	if err := p.activeGenerationReadTx(ctx, tx); err != nil {
@@ -200,8 +210,9 @@ func (p *PhoneOperations) ValidateProofTx(ctx context.Context, tx *sql.Tx, proof
 		JOIN phone_mfa_challenges c ON c.operation_id = o.operation_id AND c.provider_state = 'approved'
 		WHERE o.operation_id = $1::uuid AND o.user_id = $2 AND o.state = 'approved'
 			AND o.expires_at > clock_timestamp() AND o.dispatch_state = 'completed'
-			AND NOT ('sms' = ANY(COALESCE(u.recovery_only_methods, '{}')))
-		FOR UPDATE OF o, f, c`, proof.OperationID, proof.UserID,
+			AND COALESCE(o.auth_session_id, '') = $3
+			AND (o.purpose = 'mfa_upgrade' OR NOT ('sms' = ANY(COALESCE(u.recovery_only_methods, '{}'))))
+		FOR UPDATE OF o, f, c`, proof.OperationID, proof.UserID, authSession,
 	).Scan(&factor.ID, &factor.Revision, &factor.DestinationDigest, &factor.ConsentVersion, &factor.Enabled,
 		pq.Array(&routes), &operationID, &factorID, &factorRevision, &generationID, &purpose, &challengeJTI, &epoch, &route, &currentEpoch)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -214,7 +225,7 @@ func (p *PhoneOperations) ValidateProofTx(ctx context.Context, tx *sql.Tx, proof
 	if !p.factorEligible(factor) || !slices.Contains(factor.Routes, route) ||
 		!phoneStringsEqual(operationID, proof.OperationID) || !phoneStringsEqual(factorID, proof.FactorID) ||
 		!phoneStringsEqual(factorRevision, proof.FactorRevision) || !phoneStringsEqual(generationID, p.generationID) ||
-		!phoneStringsEqual(purpose, string(PhonePurposeLogin)) || !phoneStringsEqual(challengeJTI, proof.ChallengeJTI) ||
+		!phoneStringsEqual(purpose, string(proof.Purpose)) || !phoneStringsEqual(challengeJTI, proof.ChallengeJTI) ||
 		!phoneStringsEqual(epoch, proof.CredentialEpoch) || !phoneStringsEqual(currentEpoch, proof.CredentialEpoch) {
 		return ErrPhoneMFAInvalid
 	}
@@ -233,6 +244,34 @@ func (p *PhoneOperations) ValidateProofTx(ctx context.Context, tx *sql.Tx, proof
 		return ErrPhoneMFAInvalid
 	}
 	return p.releaseConsumedDestinationTx(ctx, tx, proof.OperationID, factor.DestinationDigest)
+}
+
+// consumeSecondaryTx spends the approval that CheckChallenge left for one
+// secondary_mfa challenge and releases its destination, so the number can
+// receive the next code. It reports false when there is no approval to spend.
+// The caller holds the users row and commits.
+func (p *PhoneOperations) consumeSecondaryTx(ctx context.Context, tx *sql.Tx, userID, challengeID, credEpoch string) (bool, error) {
+	if err := p.generationActiveTx(ctx, tx); err != nil {
+		return false, err
+	}
+	var operationID, digest string
+	err := tx.QueryRowContext(ctx, `UPDATE phone_mfa_operations o
+		SET state = 'consumed', consumed_at = clock_timestamp(), updated_at = clock_timestamp()
+		FROM user_mfa_phone_factors f
+		WHERE o.user_id = $1 AND o.challenge_jti = $2 AND COALESCE(o.credential_epoch, '') = $3
+			AND o.purpose = 'secondary_mfa' AND o.state = 'approved' AND o.dispatch_state = 'completed'
+			AND o.provider_generation = $4::uuid AND o.expires_at > clock_timestamp()
+			AND f.factor_id = o.factor_id AND f.factor_revision = o.factor_revision
+			AND f.user_id = o.user_id AND f.enabled
+		RETURNING o.operation_id::text, o.destination_digest`,
+		userID, challengeID, credEpoch, p.generationID).Scan(&operationID, &digest)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("consume secondary phone approval: %w", err)
+	}
+	return true, p.releaseConsumedDestinationTx(ctx, tx, operationID, digest)
 }
 
 // releaseConsumedDestinationTx shortens a destination fence only after an

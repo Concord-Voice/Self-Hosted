@@ -12,9 +12,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/redis/go-redis/v9"
-
-	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/securityevent"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 )
 
@@ -81,65 +78,16 @@ func (e *PostRecoveryCooldownError) Error() string {
 	return fmt.Sprintf("account changes are temporarily blocked until %s", e.Until.UTC().Format(time.RFC3339))
 }
 
-// Service bundles shared dependencies for account recovery operations.
+// Service sends the notices that a recovery window has opened.
 type Service struct {
-	db        *sql.DB
-	redis     *redis.Client
 	mailer    RecoveryMailer
 	portalURL string
-	events    securityevent.Emitter
 	log       *logger.Logger
 }
 
 // NewService constructs an accountrecovery Service.
-func NewService(
-	db *sql.DB,
-	rdb *redis.Client,
-	mailer RecoveryMailer,
-	portalURL string,
-	events securityevent.Emitter,
-	log *logger.Logger,
-) *Service {
-	return &Service{
-		db:        db,
-		redis:     rdb,
-		mailer:    mailer,
-		portalURL: strings.TrimSpace(portalURL),
-		events:    events,
-		log:       log,
-	}
-}
-
-// PortalURL returns the configured static recovery portal URL (may be empty).
-func (s *Service) PortalURL() string {
-	if s == nil {
-		return ""
-	}
-	return s.portalURL
-}
-
-// DB returns the underlying database handle.
-func (s *Service) DB() *sql.DB {
-	if s == nil {
-		return nil
-	}
-	return s.db
-}
-
-// Events returns the security event emitter (may be nil).
-func (s *Service) Events() securityevent.Emitter {
-	if s == nil {
-		return nil
-	}
-	return s.events
-}
-
-// Logger returns the structured logger (may be nil).
-func (s *Service) Logger() *logger.Logger {
-	if s == nil {
-		return nil
-	}
-	return s.log
+func NewService(mailer RecoveryMailer, portalURL string, log *logger.Logger) *Service {
+	return &Service{mailer: mailer, portalURL: strings.TrimSpace(portalURL), log: log}
 }
 
 // EnforceChangeAllowedTx checks account_recovery_states under the caller's
@@ -209,8 +157,6 @@ type OpenWindowInput struct {
 	TriggerKind         TriggerKind
 	NewPrimaryEmail     string
 	NewPrimaryEmailNorm string
-	NewPasswordHash     string
-	NewUsername         string
 }
 
 // OpenWindowResult returns the committed snapshot ID, the active window
@@ -220,6 +166,10 @@ type OpenWindowResult struct {
 	EligibleExpiresAt time.Time
 	NoticeRecipients  []string
 }
+
+// maxSnapshotAge caps how long repeated changes can keep one snapshot of the
+// user's old credentials and phone number.
+const maxSnapshotAge = 7 * 24 * time.Hour
 
 // OpenRecoveryWindowTx captures a pre-change credential/factor snapshot,
 // appends it to account_recovery_snapshots (24-hour TTL), upserts
@@ -241,10 +191,6 @@ func OpenRecoveryWindowTx(ctx context.Context, tx *sql.Tx, in OpenWindowInput) (
 		return OpenWindowResult{}, err
 	}
 
-	newUsername := in.NewUsername
-	if newUsername == "" {
-		newUsername = snap.OldUsername
-	}
 	newEmail := in.NewPrimaryEmail
 	if newEmail == "" {
 		newEmail = snap.OldPrimaryEmail
@@ -253,12 +199,8 @@ func OpenRecoveryWindowTx(ctx context.Context, tx *sql.Tx, in OpenWindowInput) (
 	if newEmailNorm == "" {
 		newEmailNorm = strings.ToLower(strings.TrimSpace(newEmail))
 	}
-	newPasswordHash := in.NewPasswordHash
-	if newPasswordHash == "" {
-		newPasswordHash = snap.OldPasswordHash
-	}
 
-	snapID, err := insertSnapshotTx(ctx, tx, snap, newUsername, newEmail, newEmailNorm, newPasswordHash)
+	snapID, err := insertSnapshotTx(ctx, tx, snap, newEmail, newEmailNorm)
 	if err != nil {
 		return OpenWindowResult{}, err
 	}
@@ -294,6 +236,18 @@ func OpenRecoveryWindowTx(ctx context.Context, tx *sql.Tx, in OpenWindowInput) (
 	).Scan(&eligibleExpiresAt)
 	if err != nil {
 		return OpenWindowResult{}, fmt.Errorf("accountrecovery: upsert recovery state: %w", err)
+	}
+
+	// A second change inside the window extends it. The earlier snapshots hold the
+	// state the user may need to return to, so they stay as long as the window
+	// does, up to maxSnapshotAge.
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE account_recovery_snapshots
+		SET expires_at = GREATEST(expires_at, LEAST($2::timestamptz, created_at + $3 * interval '1 second'))
+		WHERE user_id = $1 AND consumed_at IS NULL AND expires_at > clock_timestamp()`,
+		in.UserID, eligibleExpiresAt, int64(maxSnapshotAge/time.Second),
+	); err != nil {
+		return OpenWindowResult{}, fmt.Errorf("accountrecovery: extend earlier snapshots: %w", err)
 	}
 
 	rawRecipients := make([]string, 0, 1+len(snap.BackupEmails))

@@ -1,4 +1,4 @@
--- 000287_account_recovery_window.up.sql
+-- 000296_account_recovery_window.up.sql
 -- Account recovery window state, credential snapshots, secondary-factor
 -- account-change challenges, single-use SSO reauth proofs, and widened
 -- phone MFA operation purpose CHECK for secondary MFA checks.
@@ -64,7 +64,15 @@ CREATE TABLE account_recovery_snapshots (
     old_primary_email_norm        VARCHAR(255) NOT NULL,
     new_primary_email_norm        VARCHAR(255) NOT NULL,
     old_password_hash             TEXT         NOT NULL,
-    new_password_hash             TEXT         NOT NULL,
+    -- NULL for a legacy credential. A split credential's hash is of a value that
+    -- the client derives from this descriptor, so neither works without the other.
+    old_credential_descriptor     TEXT,
+    -- The E2EE key pair as the old password wraps it. NULL for an account that
+    -- has no keys yet. Without it the old password would open nothing.
+    old_wrapped_private_key       BYTEA,
+    old_key_derivation_salt       BYTEA,
+    old_key_derivation_alg        TEXT,
+    old_public_key                BYTEA,
     backup_emails_snapshot        JSONB        NOT NULL DEFAULT '[]'::jsonb,
     mfa_methods_snapshot          TEXT[]       NOT NULL DEFAULT '{}',
     totp_secret_enc               BYTEA,
@@ -100,6 +108,11 @@ CREATE TABLE account_recovery_snapshots (
         CHECK (jsonb_typeof(webauthn_credentials_snapshot) = 'array'),
     CONSTRAINT account_recovery_snapshots_sso_array_check
         CHECK (jsonb_typeof(sso_identities_snapshot) = 'array'),
+    CONSTRAINT account_recovery_snapshots_key_pair_check
+        CHECK (
+            num_nulls(old_wrapped_private_key, old_key_derivation_salt, old_public_key) IN (0, 3)
+            AND (old_wrapped_private_key IS NOT NULL OR old_key_derivation_alg IS NULL)
+        ),
     CONSTRAINT account_recovery_snapshots_totp_tuple_check
         CHECK (
             (
@@ -138,6 +151,8 @@ CREATE TABLE account_recovery_snapshots (
                 AND phone_selected_route IN ('text', 'whatsapp')
             )
         ),
+    CONSTRAINT account_recovery_snapshots_descriptor_len_check
+        CHECK (old_credential_descriptor IS NULL OR octet_length(old_credential_descriptor) BETWEEN 1 AND 256),
     CONSTRAINT account_recovery_snapshots_deadline_check
         CHECK (expires_at > created_at)
 );
@@ -157,6 +172,11 @@ ALTER TABLE account_recovery_states
     FOREIGN KEY (active_snapshot_id)
     REFERENCES account_recovery_snapshots(id)
     ON DELETE SET NULL;
+
+-- Deleting a snapshot looks up the state row that points at it.
+CREATE INDEX idx_account_recovery_states_active_snapshot
+    ON account_recovery_states (active_snapshot_id)
+    WHERE active_snapshot_id IS NOT NULL;
 
 CREATE TABLE account_change_challenges (
     id                        UUID         PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -202,8 +222,7 @@ CREATE TABLE account_change_challenges (
 );
 
 CREATE INDEX idx_account_change_challenges_user_action_exp
-    ON account_change_challenges (user_id, action_kind, expires_at)
-    WHERE consumed_at IS NULL;
+    ON account_change_challenges (user_id, action_kind, expires_at);
 
 CREATE INDEX idx_account_change_challenges_expires_at
     ON account_change_challenges (expires_at);
@@ -235,8 +254,56 @@ CREATE INDEX idx_sso_reauth_proofs_user_expires
 CREATE INDEX idx_sso_reauth_proofs_expires_at
     ON sso_reauth_proofs (expires_at);
 
+-- When a user last lost a factor that can answer a secondary challenge. A device
+-- that owes a second factor must not get past it by removing that factor. The
+-- triggers cover every writer, and write nothing while the account is erased.
+CREATE TABLE account_factor_removals (
+    user_id    UUID        PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    removed_at TIMESTAMPTZ NOT NULL
+);
+
+CREATE INDEX idx_account_factor_removals_removed_at
+    ON account_factor_removals (removed_at);
+
+CREATE FUNCTION account_factor_removed() RETURNS trigger
+    LANGUAGE plpgsql AS $$
+BEGIN
+    INSERT INTO account_factor_removals (user_id, removed_at)
+    SELECT id, clock_timestamp() FROM users WHERE id = OLD.user_id
+    ON CONFLICT (user_id) DO UPDATE SET removed_at = EXCLUDED.removed_at;
+    RETURN NULL;
+END;
+$$;
+
+CREATE TRIGGER account_factor_removed
+    AFTER DELETE ON user_mfa_totp
+    FOR EACH ROW WHEN (OLD.enabled AND OLD.confirmed)
+    EXECUTE FUNCTION account_factor_removed();
+CREATE TRIGGER account_factor_switched_off
+    AFTER UPDATE OF enabled, confirmed ON user_mfa_totp
+    FOR EACH ROW WHEN (OLD.enabled AND OLD.confirmed AND NOT (NEW.enabled AND NEW.confirmed))
+    EXECUTE FUNCTION account_factor_removed();
+CREATE TRIGGER account_factor_removed
+    AFTER DELETE ON user_mfa_webauthn
+    FOR EACH ROW EXECUTE FUNCTION account_factor_removed();
+CREATE TRIGGER account_factor_removed
+    AFTER DELETE ON user_mfa_phone_factors
+    FOR EACH ROW WHEN (OLD.enabled)
+    EXECUTE FUNCTION account_factor_removed();
+CREATE TRIGGER account_factor_removed
+    AFTER DELETE ON user_backup_emails
+    FOR EACH ROW WHEN (OLD.verified_at IS NOT NULL)
+    EXECUTE FUNCTION account_factor_removed();
+
+-- Fire under session_replication_role = replica too, as migration 000189 does.
+ALTER TABLE user_mfa_totp ENABLE ALWAYS TRIGGER account_factor_removed;
+ALTER TABLE user_mfa_totp ENABLE ALWAYS TRIGGER account_factor_switched_off;
+ALTER TABLE user_mfa_webauthn ENABLE ALWAYS TRIGGER account_factor_removed;
+ALTER TABLE user_mfa_phone_factors ENABLE ALWAYS TRIGGER account_factor_removed;
+ALTER TABLE user_backup_emails ENABLE ALWAYS TRIGGER account_factor_removed;
+
 -- Widen phone_mfa_operations_purpose_check without scanning under ACCESS EXCLUSIVE;
--- 000288 validates the constraint in a separate transaction.
+-- 000297 validates the constraint in a separate transaction.
 ALTER TABLE phone_mfa_operations
     ADD CONSTRAINT phone_mfa_operations_purpose_check_v2
         CHECK (

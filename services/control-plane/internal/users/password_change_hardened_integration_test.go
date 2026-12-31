@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -15,10 +16,12 @@ import (
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/accountrecovery"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/auth"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/credepoch"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/keystatus"
-	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/loginfamily"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/middleware"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/presencehistory"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/securityevent"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/splitcredential"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/stepup"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/users"
@@ -32,7 +35,7 @@ import (
 
 const (
 	urlUsersMePasswordForgotSendCode = "/api/v1/users/me/password/forgot/send-code" //nolint:gosec // G101 false positive: URL path constant
-	hardenedNewPassword              = "HardenedNewPass123!"                       //nolint:gosec // G101 false positive: test credential
+	hardenedNewPassword              = "HardenedNewPass123!"                        //nolint:gosec // G101 false positive: test credential // pragma: allowlist secret
 )
 
 type recordingMailer struct {
@@ -99,10 +102,23 @@ func (e *recordingEventEmitter) hasReason(reason securityevent.ReasonCode) bool 
 	return false
 }
 
+// stubSecondaryMFA stands in for the MFA handler on both of its seams: the
+// inline verifier and the phone checker.
 type stubSecondaryMFA struct {
-	verifyFn func(ctx context.Context, tx *sql.Tx, userID string, purpose stepup.Purpose, code string) (bool, string, error)
-	phoneFn  func(ctx context.Context, userID, challengeID, credEpoch, code string) (bool, error)
-	offerFn  func(ctx context.Context, userID string) (*auth.PhoneMFAOffer, error)
+	recoveryMethods []string
+	recoveryErr     error
+	testhelpers.FakeMFAVerifier
+	verifyFn  func(ctx context.Context, tx *sql.Tx, userID string, purpose stepup.Purpose, code string) (bool, string, error)
+	phoneFn   func(ctx context.Context, userID, challengeID, credEpoch, code string) (bool, error)
+	consumeFn func(ctx context.Context, tx *sql.Tx, userID, challengeID, credEpoch string) (bool, error)
+	offerFn   func(ctx context.Context, userID string) (*auth.PhoneMFAOffer, error)
+	noEmail   bool
+}
+
+func (s *stubSecondaryMFA) IsEnabled(context.Context, string) bool { return s.verifyFn != nil }
+
+func (s *stubSecondaryMFA) VerifyCode(context.Context, string, stepup.Purpose, string) (bool, error) {
+	return false, nil
 }
 
 func (s *stubSecondaryMFA) VerifyCodeWithMethodTx(ctx context.Context, tx *sql.Tx, userID string, purpose stepup.Purpose, code string) (bool, string, error) {
@@ -119,11 +135,26 @@ func (s *stubSecondaryMFA) CheckPhoneSecondaryMFA(ctx context.Context, userID, c
 	return false, nil
 }
 
+func (s *stubSecondaryMFA) ConsumePhoneSecondaryTx(ctx context.Context, tx *sql.Tx, userID, challengeID, credEpoch string) (bool, error) {
+	if s.consumeFn != nil {
+		return s.consumeFn(ctx, tx, userID, challengeID, credEpoch)
+	}
+	return false, nil
+}
+
 func (s *stubSecondaryMFA) PhoneSecondaryOffer(ctx context.Context, userID string) (*auth.PhoneMFAOffer, error) {
 	if s.offerFn != nil {
 		return s.offerFn(ctx, userID)
 	}
 	return nil, nil
+}
+
+func (s *stubSecondaryMFA) SecondaryFactorAvailability() accountrecovery.FactorAvailability {
+	return accountrecovery.FactorAvailability{Email: !s.noEmail, Phone: true}
+}
+
+func (s *stubSecondaryMFA) RecoveryPolicyTx(context.Context, *sql.Tx, string) ([]string, error) {
+	return s.recoveryMethods, s.recoveryErr
 }
 
 type stubTokenPairIssuer struct{}
@@ -145,18 +176,24 @@ type hardenedFixture struct {
 func newHardenedFixture(t *testing.T) *hardenedFixture {
 	t.Helper()
 	ts := setupTS(t)
+	return hardenedFixtureOn(t, ts, ts.DB)
+}
+
+// hardenedFixtureOn gives the handler db, and everything around it ts.DB.
+func hardenedFixtureOn(t *testing.T, ts *testhelpers.TestServer, db *sql.DB) *hardenedFixture {
+	t.Helper()
 	log := logger.NewWithWriter(io.Discard)
 	mailer := &recordingMailer{}
 	events := &recordingEventEmitter{}
 	secMFA := &stubSecondaryMFA{}
 	observer := &keyResetFailClosedObserver{}
 
-	phSvc := presencehistory.NewService(ts.DB, presencehistory.DisclosureState{}, false)
+	phSvc := presencehistory.NewService(db, presencehistory.DisclosureState{}, false)
 	require.NoError(t, phSvc.BindDelivery(observer))
 
-	acctRec := accountrecovery.NewService(ts.DB, ts.Redis, mailer, "https://recovery.example.test", events, log)
+	acctRec := accountrecovery.NewService(mailer, "https://recovery.example.test", log)
 
-	h := users.NewHandler(ts.DB, log, nil, nil, nil, testCredFence(t, ts.DB), stubTokenPairIssuer{})
+	h := users.NewHandler(db, log, nil, secMFA, nil, testCredFence(t, ts.DB), stubTokenPairIssuer{})
 	h.SetRedis(ts.Redis)
 	h.SetPasswordVerifier(testhelpers.HashVerifier{DB: ts.DB})
 	h.SetAccountRecovery(acctRec)
@@ -168,27 +205,7 @@ func newHardenedFixture(t *testing.T) *hardenedFixture {
 
 	gin.SetMode(gin.TestMode)
 	r := gin.New()
-	r.Use(func(c *gin.Context) {
-		if authHeader := c.GetHeader("Authorization"); len(authHeader) > 7 {
-			token := authHeader[7:]
-			if claims, err := auth.ValidateAccessToken(token, testhelpers.TestJWTSecret); err == nil {
-				c.Set("user_id", claims.UserID)
-				c.Set("session_id", claims.SessionID)
-				if sid, err := uuid.Parse(claims.SessionID); err == nil {
-					var fam string
-					_ = ts.DB.QueryRow(`SELECT family_id FROM login_family_sids WHERE sid=$1 AND user_id=$2`, sid, claims.UserID).Scan(&fam)
-					if fam != "" {
-						c.Set("login_family_id", fam)
-					}
-					ctx := loginfamily.WithAccessIdentity(c.Request.Context(), loginfamily.AccessIdentity{
-						SID: sid,
-					})
-					c.Request = c.Request.WithContext(ctx)
-				}
-			}
-		}
-		c.Next()
-	})
+	r.Use(middleware.AuthRequired(testhelpers.TestJWTSecret, ts.Redis, ts.DB, credepoch.New(ts.DB, ts.Redis, log)))
 	r.POST(urlUsersMePassword, h.ChangePassword)
 	r.POST(urlUsersMePasswordForgotSendCode, h.SendForgotPasswordEmailCode)
 
@@ -264,6 +281,16 @@ func seedRecoveryState(t *testing.T, db *sql.DB, userID, state string, postUntil
 	require.NoError(t, err)
 }
 
+// disablePassword leaves single sign-on as the user's only way to sign in, the
+// one case in which a re-authentication proof replaces the password.
+func disablePassword(t *testing.T, db *sql.DB, userIDs ...string) {
+	t.Helper()
+	for _, id := range userIDs {
+		_, err := db.Exec(`UPDATE users SET password_login_disabled = TRUE WHERE id = $1`, id)
+		require.NoError(t, err)
+	}
+}
+
 func readCredentialEpoch(t *testing.T, db *sql.DB, userID string) string {
 	t.Helper()
 	var epoch string
@@ -302,7 +329,7 @@ func TestPasswordChangeHardenedIntegrationStandardHappyPath(t *testing.T) {
 	assert.Equal(t, string(accountrecovery.TriggerPasswordChange), trigger)
 	assert.True(t, snapshotID.Valid)
 	assert.True(t, f.events.hasReason(securityevent.ReasonRecoveryEligibleOpened))
-	assert.GreaterOrEqual(t, f.mailer.noticeCount(), 1)
+	require.Eventually(t, func() bool { return f.mailer.noticeCount() >= 1 }, 5*time.Second, 10*time.Millisecond)
 }
 
 func TestPasswordChangeHardenedIntegrationRiskyDeviceSecondaryBackupEmail(t *testing.T) {
@@ -341,6 +368,7 @@ func TestPasswordChangeHardenedIntegrationRiskyDeviceSecondaryBackupEmail(t *tes
 	reqBody["secondary_mfa"] = map[string]interface{}{"method": "backup_email", "code": "000000"}
 	wWrong := f.doJSON(t, http.MethodPost, urlUsersMePassword, reqBody, user)
 	assert.Equal(t, http.StatusForbidden, wWrong.Code, wWrong.Body.String())
+	assert.Equal(t, 1, challengeFailedAttempts(t, f.ts.DB, chID), "a refused code must stay counted")
 
 	// Valid code succeeds.
 	reqBody["secondary_mfa"] = map[string]interface{}{"method": "backup_email", "code": validCode}
@@ -360,6 +388,52 @@ func TestPasswordChangeHardenedIntegrationRiskyDeviceSecondaryBackupEmail(t *tes
 		"secondary_mfa":          map[string]interface{}{"method": "backup_email", "code": validCode},
 	}, user2)
 	assert.Equal(t, http.StatusForbidden, wExpired.Code, wExpired.Body.String())
+}
+
+func challengeFailedAttempts(t *testing.T, db *sql.DB, challengeID string) int {
+	t.Helper()
+	var n int
+	require.NoError(t, db.QueryRow(`SELECT failed_attempts FROM account_change_challenges WHERE id = $1`, challengeID).Scan(&n))
+	return n
+}
+
+func TestPasswordChangeHardenedIntegrationSecondaryCodeAttemptsAreBounded(t *testing.T) {
+	f := newHardenedFixture(t)
+	user := securityUser(t, f.ts, "attemptcap")
+	makeDeviceRisky(t, f.ts.DB, user.ID)
+	seedMaturedBackupEmail(t, f.ts.DB, user.ID, "backup-attemptcap@example.test")
+	epoch := readCredentialEpoch(t, f.ts.DB, user.ID)
+
+	_, wrapped, salt := testhelpers.E2EETestKeys()
+	reqBody := map[string]interface{}{
+		keyCurrentPassword:   user.Password,
+		keyNewPassword:       hardenedNewPassword,
+		keyWrappedPrivateKey: wrapped,
+		keyKeyDerivationSalt: salt,
+	}
+	w := f.doJSON(t, http.MethodPost, urlUsersMePassword, reqBody, user)
+	require.Equal(t, http.StatusForbidden, w.Code, w.Body.String())
+	var resp map[string]interface{}
+	testhelpers.ParseJSON(t, w, &resp)
+	chID, ok := resp["secondary_challenge_id"].(string)
+	require.True(t, ok)
+	sum := sha256.Sum256([]byte("135790"))
+	_, err := f.ts.DB.Exec(`UPDATE account_change_challenges SET code_hash = $1 WHERE id = $2`, sum[:], chID)
+	require.NoError(t, err)
+
+	reqBody["secondary_challenge_id"] = chID
+	reqBody["secondary_mfa"] = map[string]interface{}{"method": "backup_email", "code": "000000"}
+	for i := 1; i <= accountrecovery.MaxChallengeFailedAttempts; i++ {
+		w = f.doJSON(t, http.MethodPost, urlUsersMePassword, reqBody, user)
+		require.Equal(t, http.StatusForbidden, w.Code, w.Body.String())
+		require.Equal(t, i, challengeFailedAttempts(t, f.ts.DB, chID))
+	}
+
+	// The right code no longer works once the attempts are spent.
+	reqBody["secondary_mfa"] = map[string]interface{}{"method": "backup_email", "code": "135790"}
+	w = f.doJSON(t, http.MethodPost, urlUsersMePassword, reqBody, user)
+	require.Equal(t, http.StatusForbidden, w.Code, w.Body.String())
+	assert.Equal(t, epoch, readCredentialEpoch(t, f.ts.DB, user.ID), "a refusal must not rotate the credential epoch")
 }
 
 func TestPasswordChangeHardenedIntegrationRiskyDeviceExhaustedFailsOpen(t *testing.T) {
@@ -439,8 +513,8 @@ func TestPasswordChangeHardenedIntegrationForgotSendCode(t *testing.T) {
 	assert.NotEmpty(t, sendResp["masked_email"])
 	assert.NotEmpty(t, sendResp["expires_at"])
 
-	// Rate limit: 4 more succeed (total 5), 6th returns 429.
-	for i := 0; i < 4; i++ {
+	// Two more succeed (three in total), and the fourth is refused.
+	for i := range 2 {
 		w := f.doJSON(t, http.MethodPost, urlUsersMePasswordForgotSendCode, nil, user)
 		require.Equal(t, http.StatusOK, w.Code, "attempt %d: %s", i+2, w.Body.String())
 	}
@@ -498,6 +572,7 @@ func TestPasswordChangeHardenedIntegrationMode2EmailCode(t *testing.T) {
 		},
 	}, user)
 	assert.Equal(t, http.StatusForbidden, wWrong.Code, wWrong.Body.String())
+	assert.Equal(t, 1, challengeFailedAttempts(t, f.ts.DB, chID), "a refused code must stay counted")
 
 	// Invalid challenge ID rejected.
 	wBadCh := f.doJSON(t, http.MethodPost, urlUsersMePassword, map[string]interface{}{
@@ -610,6 +685,7 @@ func TestPasswordChangeHardenedIntegrationMode3E2EEReset(t *testing.T) {
 	assert.Equal(t, http.StatusBadRequest, wInvalid.Code, wInvalid.Body.String())
 
 	// Happy path with SSO reauth proof.
+	disablePassword(t, f.ts.DB, user.ID)
 	token, err := accountrecovery.MintSSOReauthProof(context.Background(), f.ts.DB, accountrecovery.MintSSOReauthInput{
 		UserID:          user.ID,
 		Provider:        "google",
@@ -692,6 +768,12 @@ func TestPasswordChangeHardenedIntegrationSSOReauthProofSingleUse(t *testing.T) 
 		},
 	}
 
+	// An account that still signs in with a password has no use for the proof.
+	wPassword := f.doJSON(t, http.MethodPost, urlUsersMePassword, req, user)
+	require.Equal(t, http.StatusForbidden, wPassword.Code, wPassword.Body.String())
+	assert.Contains(t, wPassword.Body.String(), "sso_reauth_not_allowed")
+	disablePassword(t, f.ts.DB, user.ID)
+
 	// First use succeeds.
 	wOK := f.doJSON(t, http.MethodPost, urlUsersMePassword, req, user)
 	require.Equal(t, http.StatusOK, wOK.Code, wOK.Body.String())
@@ -700,6 +782,63 @@ func TestPasswordChangeHardenedIntegrationSSOReauthProofSingleUse(t *testing.T) 
 	user2 := securityUser(t, f.ts, "ssoreauth2")
 	fam2 := securityFamily(t, f.ts, user2)
 	ageLoginFamily(t, f.ts.DB, fam2)
+	disablePassword(t, f.ts.DB, user2.ID)
 	wReplay := f.doJSON(t, http.MethodPost, urlUsersMePassword, req, user2)
 	assert.Equal(t, http.StatusForbidden, wReplay.Code, wReplay.Body.String())
+}
+
+// A split account keeps its credential rules on the forgot-password paths: an
+// old app is refused before the code is spent, and the snapshot keeps the
+// descriptor without which the old hash is of no use.
+func TestPasswordChangeHardenedIntegrationForgotSplitAccount(t *testing.T) {
+	for name, reset := range map[string]bool{"rewrap": false, "e2ee reset": true} {
+		t.Run(name, func(t *testing.T) {
+			f := newHardenedFixture(t)
+			user := securityUser(t, f.ts, "forgotsplit")
+			ageLoginFamily(t, f.ts.DB, securityFamily(t, f.ts, user))
+			old := f.ts.NewSplitCredential(t, 1)
+			f.ts.SplitAccount(t, user.ID, old)
+
+			wSend := f.doJSON(t, http.MethodPost, urlUsersMePasswordForgotSendCode, nil, user)
+			require.Equal(t, http.StatusOK, wSend.Code, wSend.Body.String())
+			var sent struct {
+				ChallengeID string `json:"challenge_id"`
+			}
+			testhelpers.ParseJSON(t, wSend, &sent)
+
+			pubKey, wrapped, salt := testhelpers.E2EETestKeys()
+			body := map[string]interface{}{
+				keyNewPassword:       hardenedNewPassword,
+				keyWrappedPrivateKey: wrapped,
+				keyKeyDerivationSalt: salt,
+				"forgot_password":    true,
+				"supplemental_mfa": map[string]interface{}{
+					"method": "email_code", "challenge_id": sent.ChallengeID, "code": f.mailer.lastCode(),
+				},
+			}
+			if reset {
+				body["e2ee_reset"], body["acknowledge_data_loss"], body["public_key"] = true, true, pubKey
+			}
+			w := f.doJSON(t, http.MethodPost, urlUsersMePassword, body, user)
+			require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+			assert.Contains(t, w.Body.String(), "client_update_required")
+			assert.Equal(t, old.String(), f.ts.CredentialState(t, user.ID).Descriptor)
+
+			next := f.ts.NewSplitCredential(t, 2)
+			body[keyNewPassword] = next.Auth // pragma: allowlist secret
+			body[keyKeyDerivationSalt] = base64.StdEncoding.EncodeToString(next.Salt[:])
+			body["key_derivation_alg"] = splitcredential.Protocol
+			body["credential_descriptor"] = next.String()
+			body["account_key_generation"] = f.ts.CredentialState(t, user.ID).AccountKeyGeneration
+			w = f.doJSON(t, http.MethodPost, urlUsersMePassword, body, user)
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+			assert.Equal(t, next.String(), f.ts.CredentialState(t, user.ID).Descriptor)
+			assert.True(t, f.ts.PasswordMatches(t, user.ID, next.Auth))
+
+			var kept string
+			require.NoError(t, f.ts.DB.QueryRow(
+				`SELECT old_credential_descriptor FROM account_recovery_snapshots WHERE user_id = $1`, user.ID).Scan(&kept))
+			assert.Equal(t, old.String(), kept)
+		})
+	}
 }

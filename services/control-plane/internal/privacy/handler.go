@@ -33,6 +33,7 @@ type Handler struct {
 	redis              *redis.Client
 	log                *logger.Logger
 	erasureEmailSender ErasureEmailSender
+	emailDisabled      bool
 	erasureHistory     erasureHistoryService
 }
 
@@ -61,6 +62,11 @@ func NewHandler(account users.AccountDeleter, redisClient *redis.Client, log *lo
 
 // SetErasureEmailSender wires delivery for unverified-email erasure intents.
 func (h *Handler) SetErasureEmailSender(sender ErasureEmailSender) { h.erasureEmailSender = sender }
+
+// SetEmailDisabled marks a deployment that sends no email. Account erasure then
+// needs no email confirmation, because none could ever arrive; the password and
+// MFA proof still apply.
+func (h *Handler) SetEmailDisabled(disabled bool) { h.emailDisabled = disabled }
 
 // SetOwnedServersDB wires the read-only erasure acknowledgement preview.
 func (h *Handler) SetOwnedServersDB(db *sql.DB) { h.ownedServersDB = db }
@@ -317,7 +323,7 @@ func (h *Handler) admitEmailErasure(
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "email confirmation status unavailable"})
 		return nil, false
 	}
-	if verifiedEmail {
+	if verifiedEmail || h.emailDisabled {
 		if confirmation != nil {
 			h.writeErasurePreparationError(c, users.ErrErasureEmailAlreadyVerified)
 			return nil, false

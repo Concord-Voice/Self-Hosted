@@ -39,9 +39,9 @@ func DeduplicateRecipients(raw []string) []string {
 	return out
 }
 
-// NotifyRecoveryWindowOpened dispatches the tokenless "Verification and Recovery"
-// notice email on a detached 10-second context. Failures are logged with a fixed
-// failure_class only (never recipient addresses or error strings containing PII).
+// NotifyRecoveryWindowOpened sends the tokenless "Verification and Recovery"
+// notice email in the background, so a slow mail server never delays the
+// response. It has 10 seconds and outlives the request.
 func (s *Service) NotifyRecoveryWindowOpened(ctx context.Context, in NoticeInput) {
 	if s == nil || s.mailer == nil {
 		return
@@ -50,11 +50,16 @@ func (s *Service) NotifyRecoveryWindowOpened(ctx context.Context, in NoticeInput
 	if len(recipients) == 0 {
 		return
 	}
+	go func() {
+		noticeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		s.sendRecoveryNotices(noticeCtx, recipients, in.ChangeKind)
+	}()
+}
 
-	noticeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-	defer cancel()
-
-	changeKind := normalizeNoticeChangeKind(in.ChangeKind)
+// sendRecoveryNotices logs a failure with a fixed failure_class only, never a
+// recipient address or an error string.
+func (s *Service) sendRecoveryNotices(noticeCtx context.Context, recipients []string, changeKind string) {
 	for _, to := range recipients {
 		if noticeCtx.Err() != nil {
 			if s.log != nil {
@@ -67,16 +72,5 @@ func (s *Service) NotifyRecoveryWindowOpened(ctx context.Context, in NoticeInput
 				s.log.Warn("account recovery notice send failed", slog.String("failure_class", "recovery_notice_send_failed"))
 			}
 		}
-	}
-}
-
-func normalizeNoticeChangeKind(raw string) string {
-	switch strings.TrimSpace(raw) {
-	case string(TriggerEmailChange), "email":
-		return "email"
-	case string(TriggerPasswordChange), string(TriggerForgotPasswordChange), string(TriggerForgotPasswordReset), "password":
-		return "password"
-	default:
-		return strings.TrimSpace(raw)
 	}
 }

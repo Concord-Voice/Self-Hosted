@@ -17,6 +17,7 @@ import (
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/credepoch"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dm"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dmlimits"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/erasureclear"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/keyrotation"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/loginfamily"
@@ -85,7 +86,10 @@ type EmailErasureConfirmation struct {
 	OwnedServerIDs  []string
 }
 
-const maxErasurePrivateCallSubjects = 16
+// maxErasurePrivateCallSubjects bounds the other people in active calls of the
+// conversations an erased account created, all of them together. It holds two
+// full group DMs, and activepresence.maxActiveSubjects must not be lower.
+const maxErasurePrivateCallSubjects = 2 * dmlimits.MaxGroupParticipants
 
 type erasureCandidateQuerier interface {
 	QueryContext(context.Context, string, ...interface{}) (*sql.Rows, error)
@@ -357,11 +361,12 @@ func (s *AccountService) refundBusyErasure(ctx context.Context, err error, charg
 	}
 }
 
-// EmailVerified is an advisory branch selector. The authoritative unverified
-// preparation re-reads the value inside its proof transaction.
+// EmailVerified reports whether erasure needs no email confirmation: the address
+// is verified, or the account has none. It is an advisory branch selector. The
+// authoritative unverified preparation re-reads the value inside its proof transaction.
 func (s *AccountService) EmailVerified(ctx context.Context, userID string) (bool, error) {
 	var verified bool
-	if err := s.db.QueryRowContext(ctx, `SELECT email_verified FROM users WHERE id = $1`, userID).Scan(&verified); err != nil {
+	if err := s.db.QueryRowContext(ctx, `SELECT email_verified OR email IS NULL FROM users WHERE id = $1`, userID).Scan(&verified); err != nil {
 		return false, fmt.Errorf("read erasure email verification: %w", err)
 	}
 	return verified, nil
@@ -1116,19 +1121,8 @@ func (s *AccountService) deleteAccountTx(
 		return nil, nil, plan, drainedObligation{}, erasedMedia{}, err
 	}
 
-	if _, err := tx.ExecContext(
-		ctx,
-		insertTier1ErasureObligationsQuery,
-		pq.Array(media.ErasableTier1Keys(lockedUserID)),
-	); err != nil {
-		return nil, nil, plan, drainedObligation{}, erasedMedia{},
-			fmt.Errorf("delete account: insert tier1 erasure obligations: %w", err)
-	}
-	for _, profileSlot := range []string{media.ProfileSlotAvatar, media.ProfileSlotBanner} {
-		if err := media.TerminalizeProfileSlot(ctx, tx, lockedUserID, profileSlot); err != nil {
-			return nil, nil, plan, drainedObligation{}, erasedMedia{},
-				fmt.Errorf("delete account: terminalize %s profile slot: %w", profileSlot, err)
-		}
+	if err := retireErasureProfileTx(ctx, tx, lockedUserID); err != nil {
+		return nil, nil, plan, drainedObligation{}, erasedMedia{}, err
 	}
 
 	// Capture the object-storage half under the user-row lock, and BEFORE the
@@ -1154,16 +1148,10 @@ func (s *AccountService) deleteAccountTx(
 		return nil, nil, plan, drainedObligation{}, erasedMedia{},
 			fmt.Errorf("delete account: capture media: %w", mediaErr)
 	}
-	// Clear staged plaintext before the user's FK is nulled; a later worker
-	// must not offload bytes after account erasure.
-	if _, err := tx.ExecContext(ctx, `UPDATE feedback_screenshot_uploads
-		SET state='deleted',user_id=NULL,staged_data=NULL,content_type=NULL,
-			published=FALSE,retained=FALSE,pin_attempts=0,pin_tokens='{}',
-			retained_at=NULL,retry_at=NULL,updated_at=NOW()
-		WHERE user_id=$1`, lockedUserID); err != nil {
-		return nil, nil, plan, drainedObligation{}, erasedMedia{},
-			fmt.Errorf("delete account: clear staged screenshots: %w", err)
+	if err := clearErasureFeedbackTx(ctx, tx, lockedUserID); err != nil {
+		return nil, nil, plan, drainedObligation{}, erasedMedia{}, err
 	}
+
 	// Erasure is a global revocation: advance the key epoch of every channel
 	// the account could read in a server it does not own, before the users
 	// delete. After the presence capture above, which has read the audience the
@@ -1189,11 +1177,63 @@ func (s *AccountService) deleteAccountTx(
 	// longer finish; announce it with the erasure's own deletions.
 	channelIDs, serverIDs = appendFenceDeletedChannels(channelIDs, serverIDs, out.serverFences)
 	out.channelViewers = mergeFenceDeletedChannelViewers(channelViewers, out.serverFences)
+	if err := recordErasureObligationsTx(ctx, tx, lockedUserID); err != nil {
+		return nil, nil, plan, drainedObligation{}, erasedMedia{}, err
+	}
+
+	if out.seats, err = captureErasedSeats(ctx, tx, lockedUserID, squadronSurvivors); err != nil {
+		return nil, nil, plan, drainedObligation{}, erasedMedia{}, err
+	}
+	if out.boostSlots, err = detachErasedBoostSlotsTx(ctx, tx, lockedUserID, ownedServerIDs); err != nil {
+		return nil, nil, plan, drainedObligation{}, erasedMedia{}, err
+	}
+	if err = cleanupErasedUserAfterburnerTx(ctx, tx, lockedUserID, ownedServerIDs); err != nil {
+		return nil, nil, plan, drainedObligation{}, erasedMedia{}, err
+	}
+
+	if err := removeErasureSubjectTx(ctx, tx, lockedUserID); err != nil {
+		return nil, nil, plan, drainedObligation{}, erasedMedia{}, err
+	}
+
+	return channelIDs, serverIDs, plan, drained, stranded, nil
+}
+
+// Shared account-only cleanup. Neither path delegates conversation or file
+// ownership decisions to these helpers.
+func retireErasureProfileTx(ctx context.Context, tx *sql.Tx, lockedUserID string) error {
+	if _, err := tx.ExecContext(
+		ctx,
+		insertTier1ErasureObligationsQuery,
+		pq.Array(media.ErasableTier1Keys(lockedUserID)),
+	); err != nil {
+		return fmt.Errorf("delete account: insert tier1 erasure obligations: %w", err)
+	}
+	for _, profileSlot := range []string{media.ProfileSlotAvatar, media.ProfileSlotBanner} {
+		if err := media.TerminalizeProfileSlot(ctx, tx, lockedUserID, profileSlot); err != nil {
+			return fmt.Errorf("delete account: terminalize %s profile slot: %w", profileSlot, err)
+		}
+	}
+	return nil
+}
+
+func clearErasureFeedbackTx(ctx context.Context, tx *sql.Tx, lockedUserID string) error {
+	// Clear staged plaintext before the user's FK is nulled; a later worker
+	// must not offload bytes after account erasure.
+	if _, err := tx.ExecContext(ctx, `UPDATE feedback_screenshot_uploads
+		SET state='deleted',user_id=NULL,staged_data=NULL,content_type=NULL,
+			published=FALSE,retained=FALSE,pin_attempts=0,pin_tokens='{}',
+			retained_at=NULL,retry_at=NULL,updated_at=NOW()
+		WHERE user_id=$1`, lockedUserID); err != nil {
+		return fmt.Errorf("delete account: clear staged screenshots: %w", err)
+	}
+	return nil
+}
+
+func recordErasureObligationsTx(ctx context.Context, tx *sql.Tx, lockedUserID string) error {
 	if _, err := tx.ExecContext(ctx, `
 		DELETE FROM dm_block_reconciliations
 		WHERE user_a_id = $1 OR user_b_id = $1`, lockedUserID); err != nil {
-		return nil, nil, plan, drainedObligation{}, erasedMedia{},
-			fmt.Errorf("delete account: drain DM block reconciliation: %w", err)
+		return fmt.Errorf("delete account: drain DM block reconciliation: %w", err)
 	}
 
 	// #2033 spec §10 step 1: record the Stripe Customer's erasure obligation
@@ -1212,8 +1252,7 @@ func (s *AccountService) deleteAccountTx(
 		SELECT stripe_customer_id FROM stripe_customers WHERE user_id = $1
 		FOR UPDATE
 		ON CONFLICT (stripe_customer_id) DO NOTHING`, lockedUserID); err != nil {
-		return nil, nil, plan, drainedObligation{}, erasedMedia{},
-			fmt.Errorf("delete account: enqueue billing erasure: %w", err)
+		return fmt.Errorf("delete account: enqueue billing erasure: %w", err)
 	}
 	// The mapping is not the only record of a Customer: Reconcile can write a
 	// user's Stripe row for a subscription on a Customer the mapping does not
@@ -1230,8 +1269,7 @@ func (s *AccountService) deleteAccountTx(
 		WHERE user_id = $1 AND source = 'stripe' AND stripe_customer_id IS NOT NULL
 		FOR UPDATE
 		ON CONFLICT (stripe_customer_id) DO NOTHING`, lockedUserID); err != nil {
-		return nil, nil, plan, drainedObligation{}, erasedMedia{},
-			fmt.Errorf("delete account: enqueue billing erasure of subscription customers: %w", err)
+		return fmt.Errorf("delete account: enqueue billing erasure of subscription customers: %w", err)
 	}
 	// A server subscription (000231) names its payer's Customer too. Its
 	// payer_user_id is SET NULL by the cascade, so queue the Customer now or the
@@ -1245,8 +1283,7 @@ func (s *AccountService) deleteAccountTx(
 		WHERE payer_user_id = $1 AND source = 'stripe' AND stripe_customer_id IS NOT NULL
 		FOR UPDATE
 		ON CONFLICT (stripe_customer_id) DO NOTHING`, lockedUserID); err != nil {
-		return nil, nil, plan, drainedObligation{}, erasedMedia{},
-			fmt.Errorf("delete account: enqueue billing erasure of server subscription customers: %w", err)
+		return fmt.Errorf("delete account: enqueue billing erasure of server subscription customers: %w", err)
 	}
 
 	// A linked chat override receipt (000210) copies the override row, so a
@@ -1256,41 +1293,33 @@ func (s *AccountService) deleteAccountTx(
 	if _, err := tx.ExecContext(ctx, `
 		DELETE FROM linked_chat_override_receipts
 		WHERE target_type = 'user' AND target_id = $1`, lockedUserID); err != nil {
-		return nil, nil, plan, drainedObligation{}, erasedMedia{},
-			fmt.Errorf("delete account: scrub linked chat override receipts: %w", err)
+		return fmt.Errorf("delete account: scrub linked chat override receipts: %w", err)
 	}
+	return nil
+}
 
-	if out.seats, err = captureErasedSeats(ctx, tx, lockedUserID, squadronSurvivors); err != nil {
-		return nil, nil, plan, drainedObligation{}, erasedMedia{}, err
-	}
-	if out.boostSlots, err = detachErasedBoostSlotsTx(ctx, tx, lockedUserID, ownedServerIDs); err != nil {
-		return nil, nil, plan, drainedObligation{}, erasedMedia{}, err
-	}
-	if err = cleanupErasedUserAfterburnerTx(ctx, tx, lockedUserID, ownedServerIDs); err != nil {
-		return nil, nil, plan, drainedObligation{}, erasedMedia{}, err
-	}
-
+func removeErasureSubjectTx(ctx context.Context, tx *sql.Tx, lockedUserID string) error {
 	result, err := tx.ExecContext(ctx,
 		`DELETE FROM users WHERE id = $1`,
 		lockedUserID,
 	)
 	if err != nil {
-		return nil, nil, plan, drainedObligation{}, erasedMedia{}, fmt.Errorf("delete account: delete user: %w", err)
+		return fmt.Errorf("delete account: delete user: %w", err)
 	}
 	affected, err := result.RowsAffected()
 	if err != nil {
-		return nil, nil, plan, drainedObligation{}, erasedMedia{}, fmt.Errorf("delete account: rows affected: %w", err)
+		return fmt.Errorf("delete account: rows affected: %w", err)
 	}
 	if affected == 0 {
-		return nil, nil, plan, drainedObligation{}, erasedMedia{}, ErrUserNotFound
+		return ErrUserNotFound
 	}
 
 	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO account_deletions (user_id) VALUES (NULL)`,
 	); err != nil {
-		return nil, nil, plan, drainedObligation{}, erasedMedia{}, fmt.Errorf("delete account: insert audit: %w", err)
+		return fmt.Errorf("delete account: insert audit: %w", err)
 	}
-	return channelIDs, serverIDs, plan, drained, stranded, nil
+	return nil
 }
 
 // guardErasureActorTx revalidates the requesting login under the users lock.
@@ -1495,7 +1524,7 @@ func lockErasureSubjects(ctx context.Context, tx *sql.Tx, userID string, candida
 
 func lockErasureConversations(ctx context.Context, tx *sql.Tx, creatorID uuid.UUID) (participated []string, returnErr error) {
 	rows, err := tx.QueryContext(ctx,
-		`SELECT id, created_by = $1 FROM dm_conversations
+		`SELECT id, COALESCE(created_by = $1, FALSE) FROM dm_conversations
 		 WHERE created_by = $1 OR id IN (SELECT conversation_id FROM dm_participants WHERE user_id = $1)
 		 ORDER BY id FOR UPDATE`, creatorID)
 	if err != nil {

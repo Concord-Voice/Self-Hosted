@@ -61,8 +61,8 @@ type adminCtlDeps struct {
 	db           *sql.DB
 	instanceType string
 	repo         *AdminRepo
-	audit  *AuditLog
-	enroll *EnrollmentStore
+	audit        *AuditLog
+	enroll       *EnrollmentStore
 	// lockout is the sign-in lockout the unlock verb clears.
 	lockout *Lockout
 	// redis backs user_disabled:<id> denylist cleanup on reenable-age-account.

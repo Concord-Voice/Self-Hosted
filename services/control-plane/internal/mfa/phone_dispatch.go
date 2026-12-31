@@ -35,14 +35,27 @@ type phoneSendRequest struct {
 	purpose                                                        PhoneOperationPurpose
 }
 
+// enrollmentNumber normalizes raw and refuses a number this server does not
+// serve. Verify's own country block does not cover WhatsApp.
+func (p *PhoneOperations) enrollmentNumber(raw string) (string, error) {
+	number, err := phoneNormalizeE164(raw)
+	if err != nil {
+		return "", ErrPhoneMFAInvalid
+	}
+	if p.phone.USNumbersOnly && !phoneverify.IsUSNumber(number) {
+		return "", &phoneverify.Rejection{Reason: phoneverify.ReasonNumberUnsupported}
+	}
+	return number, nil
+}
+
 // StartEnrollment records consent before sending the first verification.
 func (p *PhoneOperations) StartEnrollment(ctx context.Context, r PhoneStartRequest) (PhoneOperation, error) {
 	if r.Purpose != PhonePurposeEnrollment || r.SessionID == "" || r.ConsentVersion != p.phone.ConsentVersion {
 		return PhoneOperation{}, ErrPhoneMFAInvalid
 	}
-	number, err := phoneNormalizeE164(r.Phone)
+	number, err := p.enrollmentNumber(r.Phone)
 	if err != nil {
-		return PhoneOperation{}, ErrPhoneMFAInvalid
+		return PhoneOperation{}, err
 	}
 	return p.send(ctx, phoneSendRequest{userID: r.UserID, sessionID: r.SessionID, epoch: r.CredentialEpoch,
 		candidate: number, consent: r.ConsentVersion, purpose: PhonePurposeEnrollment, route: r.Route})
@@ -67,6 +80,24 @@ func (p *PhoneOperations) StartChallenge(ctx context.Context, r PhoneChallengeSt
 		return PhoneOperation{}, ErrPhoneMFAInvalid
 	}
 	return p.send(ctx, phoneSendRequest{userID: r.UserID, jti: r.ChallengeJTI, epoch: r.CredentialEpoch, purpose: r.Purpose, route: r.Route})
+}
+
+// StartTOTPRotate sends a verification code to the user's enrolled, consented
+// phone factor for sole-TOTP rotation recovery, bound to their login family.
+// Accepts recovery-only phone factors because rotating a sole TOTP app is a
+// recovery effort.
+func (p *PhoneOperations) StartTOTPRotate(ctx context.Context, r PhoneTOTPRotateStart) (PhoneOperation, error) {
+	if r.UserID == "" || r.LoginFamily == "" || r.ChallengeJTI == "" {
+		return PhoneOperation{}, ErrPhoneMFAInvalid
+	}
+	return p.send(ctx, phoneSendRequest{
+		userID:    r.UserID,
+		sessionID: r.LoginFamily,
+		jti:       r.ChallengeJTI,
+		epoch:     r.CredentialEpoch,
+		purpose:   PhonePurposeTOTPRotate,
+		route:     r.Route,
+	})
 }
 
 // phoneConsentID links a temporary grant to its exact enrollment and route.
@@ -105,8 +136,10 @@ func (p *PhoneOperations) send(ctx context.Context, r phoneSendRequest) (PhoneOp
 // dispatchReserved owns one committed permit. Only this worker knows whether
 // Start was invoked. Once invoked, even a context error can mean delivery.
 func (p *PhoneOperations) dispatchReserved(ctx context.Context, d phoneDispatch, channel phoneverify.Channel) (PhoneOperation, error) {
-	netCtx, cancel := context.WithDeadline(ctx, d.deadline)
-	started := netCtx.Err() == nil
+	// Bounded by the deadline alone: cut short by a client that leaves, the
+	// outcome is unknown and holds the number for a day.
+	netCtx, cancel := context.WithDeadline(context.WithoutCancel(ctx), d.deadline)
+	started := ctx.Err() == nil && netCtx.Err() == nil
 	var result phoneverify.Verification
 	var sendErr error
 	if started {
@@ -231,11 +264,15 @@ func phoneLookupErr(err error) error {
 }
 
 // Settings requests carry the signed access identity from auth middleware.
-// Reserve provider work only while that exact login family is still live.
+// Reserve provider work only while that exact login family is still live. An
+// enrollment is also bound to the sid. A rotation stores the family itself, so
+// here GuardFamilyTx alone decides.
 func lockPhoneOwner(ctx context.Context, tx *sql.Tx, userID string, purpose PhoneOperationPurpose, sessionID string) (string, error) {
-	if purpose == PhonePurposeEnrollment {
+	sessionBound := purpose == PhonePurposeEnrollment || purpose == PhonePurposeTOTPRotate
+	if sessionBound {
 		identity, ok := loginfamily.AccessIdentityFromContext(ctx)
-		if !ok || identity.SID.String() != sessionID || identity.UserID.String() != userID {
+		if !ok || identity.UserID.String() != userID ||
+			(purpose == PhonePurposeEnrollment && identity.SID.String() != sessionID) {
 			return "", ErrPhoneMFAInvalid
 		}
 		if err := loginfamily.EnsureWriterBarrierTx(ctx, tx); err != nil {
@@ -247,7 +284,7 @@ func lockPhoneOwner(ctx context.Context, tx *sql.Tx, userID string, purpose Phon
 		WHERE id=$1 AND NOT disabled FOR NO KEY UPDATE`, userID).Scan(&epoch); err != nil {
 		return "", phoneLookupErr(err)
 	}
-	if purpose == PhonePurposeEnrollment {
+	if sessionBound {
 		if err := credepoch.GuardFamilyTx(ctx, tx, userID, epoch); err != nil {
 			if errors.Is(err, credepoch.ErrEpochMismatch) {
 				return "", ErrPhoneMFAInvalid
@@ -275,6 +312,7 @@ func (p *PhoneOperations) challengeContactTx(ctx context.Context, tx *sql.Tx, r 
 			AND c.user_id=f.user_id AND c.action='grant' AND c.route=$3 AND c.consent_version=$2
 			AND c.retained_until IS NULL)
 		AND (($4='login' AND NOT ('sms'=ANY(COALESCE(u.recovery_only_methods,'{}'))))
+			OR ($4='mfa_upgrade')
 			OR ($4='recovery_challenge' AND EXISTS (SELECT 1 FROM mfa_recovery_phone_proofs e
 				WHERE e.user_id=f.user_id AND e.recovery_jti=$5 AND e.factor_id=f.factor_id
 				AND e.factor_revision=f.factor_revision AND e.email_proved_at IS NOT NULL
@@ -342,11 +380,20 @@ func (p *PhoneOperations) reserveFirstSendTx(ctx context.Context, tx *sql.Tx, r 
 }
 
 func (p *PhoneOperations) recordEnrollmentConsentTx(ctx context.Context, tx *sql.Tx, d *phoneDispatch) error {
-	_, err := tx.ExecContext(ctx, `INSERT INTO phone_mfa_consent_events
-		(consent_id,user_id,destination_digest,action,route,consent_version,terms_url,privacy_url,retained_until,retention_days)
-		VALUES ($1,$2,$3,'grant',$4,$5,$6,$7,$8::timestamptz+$9*interval '1 day',$9)
-		ON CONFLICT(consent_id) DO NOTHING`, phoneConsentID(d.id, d.route), d.userID, d.digest, d.route, p.phone.ConsentVersion,
-		p.phone.TermsURL, p.phone.PrivacyURL, d.expires, p.phone.ConsentRetentionDays)
+	consentID := phoneConsentID(d.id, d.route)
+	ciphertext, nonce, version, err := p.keyring.sealConsentPhone(consentID, d.phone)
+	if err != nil {
+		return err
+	}
+	source := phoneSourceFrom(ctx)
+	_, err = tx.ExecContext(ctx, `INSERT INTO phone_mfa_consent_events
+		(consent_id,user_id,destination_digest,action,route,consent_version,terms_url,privacy_url,retained_until,retention_days,
+			phone_ciphertext,phone_nonce,encryption_key_version,ip_address,client_application,client_version)
+		VALUES ($1,$2,$3,'grant',$4,$5,$6,$7,$8::timestamptz+$9*interval '1 day',$9,
+			$10,$11,$12,NULLIF($13,'')::inet,NULLIF($14,''),NULLIF($15,''))
+		ON CONFLICT(consent_id) DO NOTHING`, consentID, d.userID, d.digest, d.route, p.phone.ConsentVersion,
+		p.phone.TermsURL, p.phone.PrivacyURL, d.expires, p.phone.ConsentRetentionDays,
+		ciphertext, nonce, version, source.address(), source.application, source.version)
 	return err
 }
 
@@ -420,8 +467,14 @@ func (p *PhoneOperations) openRetryPhoneTx(ctx context.Context, tx *sql.Tx, r ph
 		}
 		return p.keyring.openPhone(r.userID, f.id, false, current.ciphertext, current.nonce, current.version)
 	}
+	number, err := p.keyring.openPhone(r.userID, d.id, true, f.ciphertext, f.nonce, f.version)
+	if err != nil {
+		return "", err
+	}
+	// The consent record stores the number, so open it first.
+	d.phone = number
 	var consented bool
-	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM phone_mfa_consent_events WHERE consent_id=$1 AND user_id=$2
+	err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM phone_mfa_consent_events WHERE consent_id=$1 AND user_id=$2
 		AND action='grant' AND route=$3 AND consent_version=$4)`, phoneConsentID(d.id, r.route), r.userID, r.route, p.phone.ConsentVersion).Scan(&consented)
 	if err != nil {
 		return "", err
@@ -434,7 +487,7 @@ func (p *PhoneOperations) openRetryPhoneTx(ctx context.Context, tx *sql.Tx, r ph
 			return "", err
 		}
 	}
-	return p.keyring.openPhone(r.userID, d.id, true, f.ciphertext, f.nonce, f.version)
+	return number, nil
 }
 
 func (p *PhoneOperations) recordSend(ctx context.Context, d phoneDispatch, channel phoneverify.Channel, v phoneverify.Verification, sendErr error) (PhoneOperation, error) {
@@ -511,6 +564,12 @@ func (p *PhoneOperations) releaseSend(ctx context.Context, d phoneDispatch, reje
 		return unrecorded(err)
 	}
 	defer rollbackPhone(tx)
+	// Take the user row before the operation and its consent record, like
+	// withdrawal, so an account erasure cannot deadlock with this release. An
+	// account that is already gone has no row to lock.
+	if _, err = tx.ExecContext(ctx, `SELECT 1 FROM users WHERE id=$1 FOR KEY SHARE`, d.userID); err != nil {
+		return unrecorded(err)
+	}
 	retry := d.priorReuse != nil
 	result, err := tx.ExecContext(ctx, `UPDATE phone_mfa_operations SET
 		state=CASE WHEN $4 THEN 'pending' ELSE 'canceled' END,
@@ -541,6 +600,14 @@ func (p *PhoneOperations) releaseSend(ctx context.Context, d phoneDispatch, reje
 		phoneServiceNamespace, d.digest, d.id, p.generationID, d.priorReuse, matched == 1)
 	if err != nil {
 		return unrecorded(err)
+	}
+	if !retry {
+		// Nothing was sent, and the number can be a typo that belongs to
+		// someone else, so its consent record must not outlive the attempt.
+		if _, err = tx.ExecContext(ctx, `DELETE FROM phone_mfa_consent_events
+			WHERE consent_id=$1 AND action='grant' AND factor_id IS NULL`, phoneConsentID(d.id, d.route)); err != nil {
+			return unrecorded(err)
+		}
 	}
 	if err = tx.Commit(); err != nil {
 		return unrecorded(err)

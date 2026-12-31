@@ -531,6 +531,7 @@ func TestChangePasswordMFAReauthenticationUsesLockedTransactionConnection(t *tes
 	c, _ := gin.CreateTestContext(w)
 	c.Request = req
 	c.Set("user_id", user.ID)
+	testhelpers.AttachAccessIdentity(t, c, user)
 	handler.ChangePassword(c)
 
 	require.Equal(t, http.StatusOK, w.Code, "%s\n%s", w.Body.String(), requestLogs.String())
@@ -792,4 +793,30 @@ func invokeReplaceMyKeysForPresenceGate(t *testing.T, handler *users.Handler, se
 	c.Request.Header.Set("Content-Type", "application/json")
 	handler.ReplaceMyKeys(c)
 	return response
+}
+
+// A client that cannot decrypt its presence override keeps the row by sending
+// the version without a ciphertext, as it can for the sync domains.
+func TestChangePasswordKeepsUnreadablePresenceOverride(t *testing.T) {
+	ts := setupTS(t)
+	user := ts.CreateTestUser(t, "keeppresence")
+	target := ts.CreateTestUser(t, "keeppresencetarget")
+	seedPresenceOverrideStateForKeyRotation(t, ts, user.ID, target.ID)
+
+	body := changePasswordBody(user, nil)
+	body["presence_override"] = map[string]interface{}{"encrypted_data": "", "expected_version": 3}
+	w := ts.DoRequest("POST", urlUsersMePassword, body, testhelpers.AuthHeaders(user.AccessToken))
+	require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+
+	body["presence_override"] = map[string]interface{}{"encrypted_data": "", "expected_version": 4}
+	w = ts.DoRequest("POST", urlUsersMePassword, body, testhelpers.AuthHeaders(user.AccessToken))
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+
+	var ciphertext string
+	var version int
+	require.NoError(t, ts.DB.QueryRow(
+		`SELECT encrypted_data, version FROM presence_override_preferences WHERE user_id = $1`, user.ID,
+	).Scan(&ciphertext, &version))
+	assert.Equal(t, "old-preference-key-ciphertext", ciphertext)
+	assert.Equal(t, 4, version)
 }

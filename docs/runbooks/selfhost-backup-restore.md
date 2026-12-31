@@ -1,6 +1,16 @@
 # Self-host backup and restore
 
-`concord-selfhost backup` and `concord-selfhost restore` save and recover one self-hosted instance. Run both from the repository root. Run `backup` as the user who runs `concord-selfhost up`. Run `restore` as root, for example `sudo ./infrastructure/deploy/concord-selfhost restore ARCHIVE --confirm`, for every archive, including one taken before an update. Restore reads the database owner password from its root-only secret file under `/etc/concord-db/secrets` itself; the password is never on the command line and never printed. A `restore` that does not run as root changes nothing and prints the exact `sudo` line to run. Restore starts the stack again with `up` and `health` as the owner of `infrastructure/deploy`, not as root, so files they create stay owned by that user. That owner must be the user who runs `concord-selfhost up`. If the directory is owned by root, or its owner has no user account, restore refuses before it changes anything; give the directory to that user and run restore again.
+`concord-selfhost backup` saves one self-hosted instance. `concord-selfhost restore` recovers one instance. Run both commands from the repository root.
+
+For a standalone checkout, run `backup` as the deployment user. For a root-owned Host Agent installation, use the console to create the backup. Run a command-line restore as root.
+
+```bash
+sudo ./infrastructure/deploy/concord-selfhost restore ARCHIVE --confirm
+```
+
+Restore reads the database owner password from its root-only secret file. The password is not on the command line. The command does not print the password. A non-root restore changes nothing. It prints the required `sudo` command.
+
+> **Root-owned Host Agent installations:** Configure the deployment user before the first restore. Root runs privileged restore steps. It runs `up` and `health` as the configured deployment user. Do not transfer ownership of the wrapper or release files to fix a restore refusal.
 
 ## What a backup holds
 
@@ -60,6 +70,48 @@ persists admission before it creates the job. One admission is allowed per
 rolling hour, including when the prior backup later fails or the agent
 restarts. A second request receives 429 `backup_rate_limited`.
 
+### Staged #862 recovery boundary
+
+The wrapper checks PostgreSQL before capture, before replacing the database,
+after import and before control-plane startup. It checks for admissions even
+on releases that predate the journal. Scoped mutations, admitted operations,
+retained audience limits or media reclaim records stop the legacy path.
+A backup or a start that finds them also writes the permanent quarantine.
+An unknown schema or a failed query stops the check. The guarded controller
+uses its normal network, database and migration sequence. It checks the
+marker before migration and the live tables before starting the control
+plane. The standalone binary checks the tables before workers or listeners.
+It cannot see a marker outside its filesystem.
+
+Restore writes `.concord-erasure-recovery-quarantine` in the project root
+before stopping the stack. It blocks normal startup and backup. If a legacy
+restore is interrupted, keep traffic and workers stopped. Correct the failure
+and rerun restore with the same archive or with another verified backup of
+this release. The wrapper verifies every part, writes the digest of that
+archive's manifest into the pending marker, and repeats the database checks and
+authorization cleanup. Only the marker of the running restore can be removed
+after successful teardown. Scoped history replaces it with
+a quarantine that no retry and no other archive can clear. If the wrapper still refuses, preserve
+the artifacts and involve the operator. Never remove a marker by hand.
+An absent marker cannot prove that an older snapshot is complete.
+
+The staged replay verifier requires an independent journal, a sealed cutoff,
+a new writer generation, durable positions and verified consumer results.
+The wrapper has no production witness or release adapter. It cannot reopen a
+scoped restore. Do not use a successful legacy restore, local transaction
+receipt or archive manifest as a substitute for that evidence.
+
+Before a future recovery release may open traffic, the operator must establish
+lineage for every local, off-site, repacked and provider copy, including its
+capture position, component versions, retained object generations, earliest
+deadline and disposal result. A restore stays quarantined when an interior or
+final replay segment is missing, a reservation or outcome is unresolved, a
+hold has no scoped basis, a generation cannot be witnessed, or a legacy binary
+cannot enforce the restored restrictions. Keep inbound traffic, workers and
+external effects closed while reconciling. A failed cleanup remains an
+obligation with its original deadline. Moving or restoring a copy never renews
+that deadline.
+
 ## Restore
 
 Run restore in an exclusive maintenance window. Wait for it to finish before running another lifecycle or restore command against this project.
@@ -71,22 +123,48 @@ Run restore in an exclusive maintenance window. Wait for it to finish before run
 - Its release differs from this install. The release is the git commit in a git checkout, or the content of `VERSION` in an install without git.
 - Its storage mode differs from this install.
 - Its `env` differs from the current `.env` outside `JWT_SECRET`, or either copy has anything other than one `JWT_SECRET=` entry. A backup taken before the database-roles update is the one exception; see [Migrations 000229-000230](#migrations-000229-000230-database-roles).
+- A permanent recovery quarantine is present. A pending marker from an interrupted restore does not block another verified archive. See the [staged recovery boundary](#staged-862-recovery-boundary).
 
 When every check passes, the command:
 
-1. Stops the stack.
+1. Writes the pending recovery marker, then stops the stack.
 2. Replaces `JWT_SECRET` with a new random value while preserving every other `.env` byte.
 3. Starts Redis and Postgres alone.
-4. Runs `pg_restore --clean --if-exists --single-transaction`.
+4. Runs `pg_restore --clean --if-exists --single-transaction`. It checks for scoped account-erasure state before and after this step and stops if there is any.
 5. Revokes every restored active refresh token with a timestamp one hour in the past, so the 30-second grace-recovery path cannot revive it.
 6. Deletes old opaque admin sessions, enrollment and login challenges, step-up grants, WebSocket tickets, recovery-code markers, email verification tokens, and SSO continuation tokens from Redis, plus the cached credential epochs, then verifies none remain. Other Redis state is preserved.
 7. In bundled mode, unpacks the archived MinIO copy into the volume, then replaces the old objects with it.
-8. Removes the selected Compose project's containers and networks while preserving its named volumes.
-9. Runs `concord-selfhost up`, then `concord-selfhost health`, as the owner of `infrastructure/deploy` (not as root).
+8. Removes the selected Compose project's containers and networks while preserving its named volumes, then clears the matching pending marker.
+9. Runs `concord-selfhost up`, then `concord-selfhost health`, as the configured deployment user.
+
+### Configure a root-owned Host Agent installation
+
+Use this procedure only when the Host Agent runs a root-owned wrapper. Do this after setup and before the first restore. Do not run another Host Agent write or `concord-selfhost` command during this procedure.
+
+1. Use a local, non-root deployment user. The user must have a usable home directory and Docker access.
+2. Confirm that the wrapper and its release files match the installed release. Package upgrades leave `/opt/concord` unchanged.
+3. Run this command from the installation root as root:
+
+   ```bash
+   sudo ./infrastructure/deploy/concord-selfhost configure-restore-user USER
+   ```
+
+4. The command records the installation path, user name, and user ID in `/etc/concord-voice/restore-user`.
+5. The command prepares the deployment lock and restart-association state under `/var/lib/concord`.
+6. Check that root or the deployment user owns the installation environment file and that its mode is 0600. Restore stages the new file for the deployment user.
+7. Run `sudo ./infrastructure/deploy/concord-selfhost restore ARCHIVE --confirm` only after this command succeeds.
+
+The command is an offline adoption step. It refuses an unsafe wrapper, invalid user, unsafe state path, or active deployment state. Before it stops the stack, restore also checks the message broker credentials and that Activity History is disabled. Fix the reported condition and run the command again.
+
+For a package upgrade, install the matching package first. Then apply the matching release scripts to `/opt/concord` with the supported release procedure. Run `configure-restore-user` again before a restore. The package updates the agent and release archive. It does not replace `/opt/concord` or its environment file.
+
+To return to a source checkout, stop the Host Agent and use a checkout owned by the deployment user. Run backup, restore, `up`, and `health` from that checkout. Use a matching release and coordinated recovery set for a release rollback. This configuration command does not make an in-place rollback safe.
 
 The new signing secret invalidates every pre-restore signed access, challenge, and recovery token; restored refresh tokens are revoked and old opaque Redis authorization state is cleared too. Sign in again after a successful restore. This prevents a recovery token consumed after the backup was made from becoming valid when the restored system has no Redis replay marker, and prevents an old refresh token or admin session from regaining access. Both application planes start together with the same new secret.
 
 Expect refresh failures after startup as each client presents a token that restore revoked. Unbound clients emit high-severity refresh-replay security events, and key-bound clients log a "no live successor" warning. Both are the replay defence working as intended.
+
+The server is down for most of a restore. On a small public test server the whole command took about 11 minutes, because it stops and starts every service.
 
 ### What a restore rolls back
 
@@ -112,15 +190,20 @@ After a successful restore, re-apply each such change that you know of, starting
    If the media-plane start times out, [check Docker state and media readiness](selfhost-quickstart.md#check-media-startup) before you retry. Keep the recovery checkpoint until all checks pass.
 
 6. Verify the recovered schema is clean and matches the expected release. Check the restored database records and object readback, healthy control and media planes, and TURN TLS. Verify that the restored voice transport matches the captured receipt and that an unexpired former access token and its refresh token are rejected. Verify a fresh sign-in separately.
+7. If you set up an account-key authority after this backup was made, record its realm before you run `authority init` or `authority upgrade` again. The new authority has other keys, and apps would read the old realm with new keys as an attack. Use the realm that the setup printed: `docker compose … exec -T postgres psql -U concord -d concord -c "INSERT INTO authority_realms (realm_id) VALUES ('REALM') ON CONFLICT DO NOTHING"`. `concord-selfhost up` records it for you only while the finished authority is still in its directory on this host. If you removed that directory, or moved to a new host, run the command yourself.
 
-A restore on an existing host also needs the broker state that matches the database snapshot. For a migration-bearing downgrade, restore into a fresh database with the matched role and broker setup above. A successful in-place import can leave newer schema objects behind, and a newer dependency can make `pg_restore --clean` fail.
+A restore on an existing host also needs step 7 if you removed the authority's directory, and the broker state that matches the database snapshot. For a migration-bearing downgrade, restore into a fresh database with the matched role and broker setup above. A successful in-place import can leave newer schema objects behind, and a newer dependency can make `pg_restore --clean` fail.
 
 ### When restore fails partway
 
-- **The stop or the signing-secret install fails:** nothing was restored and `.env` is unchanged. Fix the failure, then either re-run restore or run `concord-selfhost up` to resume the prior state.
-- **Redis or Postgres startup, `pg_restore`, refresh-token revocation, or Redis cleanup fails:** The stack stays stopped. Even if `pg_restore --single-transaction` left the database unchanged, authorization invalidation is incomplete. Fix the failure and re-run restore; do not run `concord-selfhost up` first.
+- **If stopping the stack or installing the signing secret fails**, the prior data remains in place, and restore clears the marker it wrote. Correct the failure and repeat the restore, or run `concord-selfhost up` to keep the current data. If an earlier restore was already interrupted, its marker stays and normal startup stays blocked.
+- **Redis or Postgres startup, `pg_restore`, refresh-token revocation, or Redis cleanup fails:** The applications stay stopped. Redis and Postgres may be running. Even if `pg_restore --single-transaction` left the database unchanged, authorization invalidation is incomplete. Fix the failure and re-run restore with the same archive or another verified backup of this release; do not run `concord-selfhost up` first.
 - **The MinIO step fails:** the archive is unpacked beside the live objects and swapped in only after it unpacks fully, so a bad stream leaves the old objects in place. The database has already been restored by then. Fix the failure and re-run the same restore before starting the stack.
 - **Compose teardown fails:** restore exits without starting the application. Backing services may still be running. Fix the teardown failure and re-run the same restore before starting the stack.
+- **The account-erasure check finds scoped state:** the applications stay stopped and the marker becomes a quarantine that no retry clears. Keep the artifacts and involve the operator.
+- **The account-erasure check cannot read the database or does not recognize the schema:** the pending marker stays. Fix the cause and re-run restore. If it still refuses, keep the artifacts and involve the operator.
+
+While a restore is pending, `up` and `backup` stop with `an interrupted restore is pending; run restore again with the same archive or another verified backup of this release`. If one archive cannot be restored, use another one. After a permanent quarantine, `up`, `backup` and every restore stop with `erasure recovery quarantine is present; do not start or restore this deployment without independently sealed recovery evidence`.
 
 ## Updating to a release tag
 
@@ -265,7 +348,7 @@ The self-host image ships no `migrate` binary. The self-host Compose overlay rem
 
 This loses every change made after those captures, including every "any rank" setting. The next upgrade finds no saved flags. So it again gives "Move any rank" to every role that has Move Members. Clear it again on any role that should not have it.
 
-Operators who run `cmd/migrate` from a source tree can roll back in place. The command must reach the Postgres server, and `DATABASE_URL` must point to it. These steps roll back only to a release whose latest migration is 000209 or higher. The published v0.4.0 is the first such release. Run `git fetch --tags --force`, because the `v0.4.0` tag was moved. Then check out the older release again. A fetch does not change a checkout that already exists. Its highest `.up.sql` in `services/control-plane/migrations` must be 209 or higher.
+Operators who run `cmd/migrate` from a source tree can roll back in place. The command must reach the Postgres server, and `DATABASE_URL` must point to it. These steps roll back only to a release whose latest migration is 000209 or higher. After the first account with the new sign-in, they cannot reach a release below 000289: see [Migration 000289](#migration-000289-sign-in-without-the-password). The published v0.4.0 is the first such release. Run `git fetch --tags --force`, because the `v0.4.0` tag was moved. Then check out the older release again. A fetch does not change a checkout that already exists. Its highest `.up.sql` in `services/control-plane/migrations` must be 209 or higher.
 
 The 000206 and 000208 downs refuse if a message exists, or if one was stored or deleted after 000206 ran. The 000206 down also refuses once the message ID reservation backfill has run. To reach a release older than 000209, recover it in a fresh database as above. This rollback is stop-start too:
 
@@ -344,7 +427,11 @@ docker start concordvoice-postgres
 
 `self-hosted_nats-data` is the volume name when the install directory is `self-hosted`; `docker volume ls` shows yours. Create `$HOME/rollback` with mode 0700 first.
 
+PostgreSQL is still running after these commands. Run `stop` once more, which takes a few seconds, and then `down` before you switch to the new release. `down` keeps the volumes; never add `-v`. This order worked for v0.6.0 to v0.7.2 on a public test server.
+
 #### Roll back
+
+These steps are only for going back to a release from before the database roles. v0.6.0 already has the roles: to go back from v0.7.2 to v0.6.0, recover v0.6.0 in a fresh database instead ([Restoring onto a new host](#restoring-onto-a-new-host)).
 
 The rollback discards everything users did on the new release. As the deploy user, in the install directory, on the new release:
 
@@ -363,3 +450,14 @@ The rollback discards everything users did on the new release. As the deploy use
 To update again later, run the update as before. `init-secrets` reuses the existing `.env.pre-db-roles` and secret files.
 
 Delete `.env.pre-db-roles` and the NATS copy once you no longer need to roll back. Keep `/etc/concord-db/secrets` for as long as the install runs.
+
+### Migration 000289 (sign-in without the password)
+
+From 000289 on, the server creates accounts whose sign-in never sends the password. An older server cannot sign those accounts in, so it refuses to start on this schema. The migration changes no data, and the control plane applies it when it boots. Stop every older control plane first, and do not apply it by hand while one still runs.
+
+The down refuses while an account or an unfinished sign-up uses the new sign-in, with `cannot roll back while an account or a pending sign-up has a split credential`. It changes nothing then, but leaves the version below 289 recorded dirty. Force 289, never the lower version, which would let an older server start. Then:
+
+- If an account uses the new sign-in, no in-place rollback to a release below 000289 exists. Start this release again. Or recover the prior release in a fresh database from the captures made before the update, as in the 000211 notes. That loses every account and every change made after the captures, the moves to the new sign-in included.
+- If only unfinished sign-ups block it, delete the expired ones with `DELETE FROM pending_registrations WHERE expires_at < NOW();`, and run the down again. A sign-up is valid for a short time, so with the control plane stopped the others expire soon.
+
+A self-host install has no `migrate` binary, so it cannot run the down or the force steps. It starts this release again, or recovers the prior release in a fresh database.

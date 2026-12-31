@@ -5,25 +5,25 @@
       "consumer": "node_modules/@npmcli/arborist",
       "dep": "minimatch",
       "range": "^10.0.3",
-      "resolved": "11.0.12"
+      "resolved": "11.0.26"
     },
     {
       "consumer": "node_modules/@npmcli/map-workspaces",
       "dep": "glob",
       "range": "^13.0.0",
-      "resolved": "14.0.6"
+      "resolved": "15.0.14"
     },
     {
       "consumer": "node_modules/@npmcli/map-workspaces",
       "dep": "minimatch",
       "range": "^10.0.3",
-      "resolved": "11.0.12"
+      "resolved": "11.0.26"
     },
     {
       "consumer": "node_modules/@npmcli/package-json",
       "dep": "glob",
       "range": "^13.0.0",
-      "resolved": "14.0.6"
+      "resolved": "15.0.14"
     },
     {
       "consumer": "node_modules/@npmcli/run-script",
@@ -35,25 +35,25 @@
       "consumer": "node_modules/@tufjs/models",
       "dep": "minimatch",
       "range": "^10.1.1",
-      "resolved": "11.0.12"
+      "resolved": "11.0.26"
     },
     {
       "consumer": "node_modules/cacache",
       "dep": "glob",
       "range": "^13.0.0",
-      "resolved": "14.0.6"
+      "resolved": "15.0.14"
     },
     {
       "consumer": "node_modules/ignore-walk",
       "dep": "minimatch",
       "range": "^10.0.3",
-      "resolved": "11.0.12"
+      "resolved": "11.0.26"
     },
     {
       "consumer": "node_modules/pacote",
       "dep": "tar",
       "range": "^7.4.3",
-      "resolved": "8.0.5"
+      "resolved": "8.2.2"
     }
   ]
 }

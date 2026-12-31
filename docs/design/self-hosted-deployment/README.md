@@ -69,7 +69,7 @@ design history, and they are not current operator guidance.
 Five components the children must agree on. Implementation detail lives in each
 child's own spec. This page is the contract between them.
 
-- **TURN quotas and credential lifetimes:** `infrastructure/docker/coturn/turnserver.conf` sets `user-quota=8` alongside `total-quota=100`, and the control plane issues 6-hour TURN REST credentials quantized to 1-hour expiry buckets so repeated joins by the same user share one quota-counted principal.
+- **TURN quotas and credential lifetimes:** `infrastructure/docker/coturn/turnserver.conf` sets `user-quota=36` alongside `total-quota=100`. coturn counts allocations per user ID across all devices. A desktop client in a call holds 9 on each network interface (3 transports × 3 TURN URLs), so 36 covers two devices with two interfaces each. The total cannot exceed the 101 relay ports. It fits 11 devices with one interface each, or 5 with two, and three users at their limit can fill it. The control plane issues 6-hour TURN REST credentials quantized to 1-hour expiry buckets.
 
 ### 3.1 Single `INSTANCE_TYPE` seam (#662)
 
@@ -98,7 +98,7 @@ The descriptor carries, in one round-trip:
 
 - `server.name`, `server.version`, and `server.instanceType` (`saas` or `self-hosted`).
 - `auth.emailVerificationRequired`, `auth.mfaEnabled`, `auth.mfaMethods`, and `auth.oauthProviders`. An empty OAuth-provider array suppresses SSO for self-hosted.
-- `features.voiceTiersSupported`, `features.e2eeEnforcedEverywhere`, `features.maxMembersPerServer`, and `features.entitlementMode`.
+- `features.voiceTiersSupported`, `features.e2eeEnforcedEverywhere`, `features.maxMembersPerServer`, `features.maxGroupDMMembers`, and `features.entitlementMode`.
 - Optional `features.activityHistorySupported`: `true` only when the server's
   Activity History gate is on, with an explicit replica count of one. Otherwise
   the server omits it.

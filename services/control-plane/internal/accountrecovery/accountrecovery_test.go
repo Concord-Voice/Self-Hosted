@@ -6,6 +6,7 @@ import (
 	"errors"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -211,8 +212,10 @@ func TestIsValidCredentialEpoch(t *testing.T) {
 }
 
 type fakeMailer struct {
+	mu    sync.Mutex
 	calls []mailerCall
 	err   error
+	block chan struct{}
 }
 
 type mailerCall struct {
@@ -222,8 +225,19 @@ type mailerCall struct {
 }
 
 func (f *fakeMailer) SendAccountChangeRecoveryNotice(to, changeKind, portalURL string) error {
+	if f.block != nil {
+		<-f.block
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.calls = append(f.calls, mailerCall{to: to, changeKind: changeKind, portalURL: portalURL})
 	return f.err
+}
+
+func (f *fakeMailer) snapshot() []mailerCall {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]mailerCall(nil), f.calls...)
 }
 
 func TestServiceAndNotifyRecoveryWindowOpened(t *testing.T) {
@@ -231,23 +245,15 @@ func TestServiceAndNotifyRecoveryWindowOpened(t *testing.T) {
 	log := logger.NewWithWriter(&buf)
 	fm := &fakeMailer{}
 
-	// Nil receiver getters must not panic.
+	// A nil receiver must not panic.
 	var nilSvc *Service
-	if nilSvc.PortalURL() != "" || nilSvc.DB() != nil || nilSvc.Events() != nil || nilSvc.Logger() != nil {
-		t.Fatal("expected nil Service getters to return zero values")
-	}
 	nilSvc.NotifyRecoveryWindowOpened(context.Background(), NoticeInput{Recipients: []string{"a@example.com"}})
 
-	svc := NewService(nil, nil, fm, " https://concordvoice.chat/recovery ", nil, log)
-	if got := svc.PortalURL(); got != "https://concordvoice.chat/recovery" {
-		t.Fatalf("PortalURL() = %q", got)
-	}
-	if svc.DB() != nil || svc.Events() != nil || svc.Logger() != log {
-		t.Fatal("unexpected Service getter values")
-	}
+	const portalURL = "https://recovery.example.test"
+	svc := NewService(fm, " "+portalURL+" ", log)
 
 	// Nil mailer and empty recipients are silent no-ops.
-	NewService(nil, nil, nil, "", nil, log).NotifyRecoveryWindowOpened(context.Background(), NoticeInput{
+	NewService(nil, "", log).NotifyRecoveryWindowOpened(context.Background(), NoticeInput{
 		Recipients: []string{"alice@example.com"},
 		ChangeKind: "email",
 	})
@@ -255,47 +261,97 @@ func TestServiceAndNotifyRecoveryWindowOpened(t *testing.T) {
 		Recipients: []string{"", "   "},
 		ChangeKind: "email",
 	})
-	if len(fm.calls) != 0 {
-		t.Fatalf("expected 0 sends for empty recipients, got %d", len(fm.calls))
+	if n := len(fm.snapshot()); n != 0 {
+		t.Fatalf("expected 0 sends for empty recipients, got %d", n)
 	}
 
-	// Canceled caller context must not prevent delivery (detached context).
+	// The notice goes out in the background and outlives a canceled request.
+	fm.block = make(chan struct{})
 	canceledCtx, cancel := context.WithCancel(context.Background())
 	cancel()
-
 	svc.NotifyRecoveryWindowOpened(canceledCtx, NoticeInput{
 		Recipients: []string{"alice@example.com", "ALICE@EXAMPLE.COM", "backup@example.com"},
-		ChangeKind: string(TriggerEmailChange),
+		ChangeKind: "email",
 	})
-
-	if len(fm.calls) != 2 {
-		t.Fatalf("expected 2 deduplicated sends, got %d", len(fm.calls))
+	close(fm.block)
+	deadline := time.Now().Add(5 * time.Second)
+	for len(fm.snapshot()) < 2 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
 	}
-	if fm.calls[0].to != "alice@example.com" || fm.calls[0].changeKind != "email" || fm.calls[1].to != "backup@example.com" {
-		t.Fatalf("unexpected recipients/changeKind: %+v", fm.calls)
+	want := []mailerCall{
+		{to: "alice@example.com", changeKind: "email", portalURL: portalURL},
+		{to: "backup@example.com", changeKind: "email", portalURL: portalURL},
 	}
-
-	// Custom changeKind passes through trimmed.
-	svc.NotifyRecoveryWindowOpened(context.Background(), NoticeInput{
-		Recipients: []string{"alice@example.com"},
-		ChangeKind: " custom ",
-	})
-	if fm.calls[2].changeKind != "custom" {
-		t.Fatalf("expected trimmed custom changeKind, got %q", fm.calls[2].changeKind)
+	if got := fm.snapshot(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("sent %+v, want %+v", got, want)
 	}
 
-	// Send failure must log fixed failure_class only, never recipient PII.
+	// A failed or timed-out send logs a fixed failure_class, never an address.
 	fm.err = errors.New("smtp error for alice@example.com")
-	svc.NotifyRecoveryWindowOpened(context.Background(), NoticeInput{
-		Recipients: []string{"alice@example.com"},
-		ChangeKind: string(TriggerPasswordChange),
-	})
-
+	svc.sendRecoveryNotices(context.Background(), []string{"alice@example.com"}, "password")
+	svc.sendRecoveryNotices(canceledCtx, []string{"alice@example.com"}, "password")
+	if n := len(fm.snapshot()); n != 3 {
+		t.Fatalf("a spent deadline must send nothing more, got %d sends", n)
+	}
 	logged := buf.String()
-	if !strings.Contains(logged, "recovery_notice_send_failed") {
-		t.Fatalf("expected fixed failure_class in log, got %q", logged)
+	for _, class := range []string{"recovery_notice_send_failed", "recovery_notice_timeout"} {
+		if !strings.Contains(logged, class) {
+			t.Fatalf("expected failure_class %s in log, got %q", class, logged)
+		}
 	}
 	if strings.Contains(logged, "alice@example.com") {
 		t.Fatalf("PII leaked into log output: %q", logged)
+	}
+}
+
+func TestSecondaryFactorsOffer(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		factors     SecondaryFactors
+		consumed    []string
+		wantMethods []string
+		wantWaiting bool
+	}{
+		{"mature factor is offered", SecondaryFactors{Enrolled: EnrolledFactors{WebAuthn: true}, Maturing: []string{"totp"}}, nil, []string{"webauthn"}, false},
+		{"only a maturing factor makes the user wait", SecondaryFactors{Maturing: []string{"totp"}}, []string{"webauthn"}, []string{}, true},
+		{"the consumed factor itself is no reason to wait", SecondaryFactors{Maturing: []string{"totp"}}, []string{"backup_code"}, []string{}, false},
+		{"no factor at all", SecondaryFactors{}, nil, []string{}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			methods, waiting := tc.factors.Offer(tc.consumed)
+			if !reflect.DeepEqual(methods, tc.wantMethods) || waiting != tc.wantWaiting {
+				t.Fatalf("Offer() = (%v, %v), want (%v, %v)", methods, waiting, tc.wantMethods, tc.wantWaiting)
+			}
+		})
+	}
+}
+
+func TestFactorHelpers(t *testing.T) {
+	for in, want := range map[string]string{
+		"alice@example.com":    "a***@example.com",
+		"a@example.com":        "***@example.com",
+		"  bob@concord.test  ": "b***@concord.test",
+		"not-an-email":         "***",
+		"":                     "***",
+	} {
+		if got := MaskEmailAddress(in); got != want {
+			t.Fatalf("MaskEmailAddress(%q) = %q, want %q", in, got, want)
+		}
+	}
+	for in, want := range map[string]string{"TOTP": "totp", "backup_code": "totp", " webauthn ": "webauthn", "phone": "phone"} {
+		if got := CanonicalFactorFamily(in); got != want {
+			t.Fatalf("CanonicalFactorFamily(%q) = %q, want %q", in, got, want)
+		}
+	}
+	code, err := GenerateSixDigitCode()
+	if err != nil || len(code) != 6 || strings.Trim(code, "0123456789") != "" {
+		t.Fatalf("GenerateSixDigitCode() = (%q, %v)", code, err)
+	}
+	for err, want := range map[error]bool{
+		ErrChallengeExhausted: true, ErrChallengeInvalidCode: true, ErrInvalidInput: true, errors.New("db down"): false,
+	} {
+		if got := IsChallengeRefusal(err); got != want {
+			t.Fatalf("IsChallengeRefusal(%v) = %v, want %v", err, got, want)
+		}
 	}
 }

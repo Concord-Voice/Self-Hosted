@@ -238,6 +238,25 @@ else
   fail 'default NATS_CERTS_DIR is persisted'
 fi
 
+# A fresh host has none of the parent directories. The unprivileged operator runs `up`.
+fresh="$fixture/fresh-environment"
+printf 'NATS_CERTS_DIR=%s/new/certs/nats\n' "$fixture" > "$fresh"
+chmod 600 "$fresh"
+chown 1000:1000 "$fresh"
+run_helper "$fixture" ensure "$fresh" >/dev/null 2>&1 || fail 'ensure creates missing parent directories'
+if setpriv --reuid=1000 --regid=1000 --clear-groups \
+  bash "$fixture/deploy/selfhost-nats-credentials.sh" verify "$fresh"; then
+  pass 'operator verifies credentials below new parent directories'
+else
+  fail 'operator verifies credentials below new parent directories'
+fi
+
+if [[ "$(stat -c '%a:%u' "$fixture/new" "$fixture/new/certs" | sort -u)" == '755:0' ]]; then
+  pass 'new parent directories are root-owned and not writable by others'
+else
+  fail 'new parent directories are root-owned and not writable by others'
+fi
+
 if (( failures )); then
   exit 1
 fi

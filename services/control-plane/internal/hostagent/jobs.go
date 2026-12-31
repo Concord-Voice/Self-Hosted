@@ -33,8 +33,10 @@ const (
 	jobIDBytes     = 16
 	shortJobBudget = 15 * time.Minute
 	// up rebuilds images; backup, restore and update move whole databases.
-	longJobBudget = 2 * time.Hour
-	backupWindow  = time.Hour
+	longJobBudget            = 2 * time.Hour
+	backupWindow             = time.Hour
+	updateEligibilityTimeout = 10 * time.Second
+	maxUpdateCheckOutput     = 4 << 10
 	// securityLogRoot is the boundary `up` refuses to start without, checked
 	// before restart stops anything (as concord-selfhost's SECURITY_LOG_ROOT).
 	securityLogRoot = "/var/log/concord-security"
@@ -74,6 +76,7 @@ type Job struct {
 type jobs struct {
 	mu      sync.Mutex
 	run     Runner
+	probe   Runner // stdout-only runner for local update eligibility
 	backups string // the install's backups directory
 	marker  string // exists while a write runs
 	// admission is the backup admission timestamp, kept beside the durable
@@ -99,7 +102,7 @@ type jobs struct {
 func (s *Server) EnableWrites(r Runner, backups, marker string) {
 	removeMarker(marker, "") // that run's job died with it
 	s.writes = &jobs{
-		run: r, backups: backups, marker: marker,
+		run: r, probe: s.run, backups: backups, marker: marker,
 		admission: backupAdmissionPath(s.audit),
 		boundary:  securityLogRoot,
 		version:   filepath.Join(filepath.Dir(backups), "VERSION"),
@@ -199,6 +202,33 @@ func (j *jobs) commands(name string, req actionRequest) ([][]string, time.Durati
 		return [][]string{{"stop"}, {"up"}}, longJobBudget, nil
 	default: // backup
 		return [][]string{{"backup", jsonFlag}}, longJobBudget, nil
+	}
+}
+
+// updateEligibility runs the CLI's local prerequisite check. It does not
+// inspect a requested tag, fetch, back up, or mutate an installation. The
+// fixed output vocabulary prevents an unexpected CLI response from becoming
+// an admission signal.
+func (j *jobs) updateEligibility() *refusal {
+	if j == nil || j.probe == nil {
+		return &refusal{http.StatusConflict, "update_check_failed"}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), updateEligibilityTimeout)
+	defer cancel()
+	out := limitedBuffer{max: maxUpdateCheckOutput}
+	err := j.probe.Run(ctx, []string{"update", "--check"}, &out)
+	if err != nil || out.overflow {
+		return &refusal{http.StatusConflict, "update_check_failed"}
+	}
+	switch strings.TrimSpace(out.buf.String()) {
+	case "ready":
+		return nil
+	case "update_requires_checkout":
+		return &refusal{http.StatusConflict, "update_requires_checkout"}
+	case "update_requires_signers":
+		return &refusal{http.StatusConflict, "update_requires_signers"}
+	default:
+		return &refusal{http.StatusConflict, "update_check_failed"}
 	}
 }
 
@@ -321,6 +351,11 @@ func (j *jobs) admissibleLocked(action string, now time.Time) error {
 		return ErrAlertNotConfigured
 	case j.running:
 		return errWriteInProgress
+	case action == "update":
+		if no := j.updateEligibility(); no != nil {
+			return no
+		}
+		return j.checkBackupAdmission(now)
 	case takesBackup(action):
 		return j.checkBackupAdmission(now)
 	}
@@ -535,21 +570,13 @@ func (s *Server) handleWrite(w http.ResponseWriter, r *http.Request, action stri
 	}
 	req, adminID, err := s.authorizations.consume(proof.Handle, name, proof.Assertion)
 	if err != nil {
-		s.auditDenial(AuditEvent{Action: name, Outcome: "denied", Reason: authorizationDenialReason(err), AdminID: adminID})
-		if errors.Is(err, ErrAuthorizerUnavailable) {
-			refuse(w, http.StatusServiceUnavailable, "authorizer_unavailable")
-			return
-		}
-		refuse(w, http.StatusForbidden, "authorization_denied")
-		log.Printf("concord-agent: action=%s outcome=refused reason=authorization_denied", name)
+		s.refuseAuthorization(w, name, adminID, err)
 		return
 	}
 	cmds, budget, no := s.writes.commands(name, req)
 	if no != nil {
 		// The assertion verified; the request itself no longer holds.
-		s.auditDenial(AuditEvent{Action: name, Outcome: "denied", Reason: "request_refused", AdminID: adminID})
-		refuse(w, no.code, no.reason)
-		log.Printf("concord-agent: action=%s outcome=refused reason=%s", name, no.reason)
+		s.refuseAdmission(w, name, adminID, no)
 		return
 	}
 	job, err := s.writes.start(name, adminID, req, cmds, budget)
@@ -567,9 +594,27 @@ func (s *Server) handleWrite(w http.ResponseWriter, r *http.Request, action stri
 	_ = json.NewEncoder(w).Encode(snap)
 }
 
+// refuseAuthorization records why the proof failed without exposing the reason to the caller.
+func (s *Server) refuseAuthorization(w http.ResponseWriter, name, adminID string, err error) {
+	s.auditDenial(AuditEvent{Action: name, Outcome: "denied", Reason: authorizationDenialReason(err), AdminID: adminID})
+	if errors.Is(err, ErrAuthorizerUnavailable) {
+		refuse(w, http.StatusServiceUnavailable, "authorizer_unavailable")
+		return
+	}
+	refuse(w, http.StatusForbidden, "authorization_denied")
+	log.Printf("concord-agent: action=%s outcome=refused reason=authorization_denied", name)
+}
+
 // refuseAdmission answers a write that start, or the check before the proof
 // is spent, did not admit. adminID is empty before the proof is verified.
 func (s *Server) refuseAdmission(w http.ResponseWriter, name, adminID string, err error) {
+	var denied *refusal
+	if errors.As(err, &denied) {
+		s.auditDenial(AuditEvent{Action: name, Outcome: "denied", Reason: "request_refused", AdminID: adminID})
+		refuse(w, denied.code, denied.reason)
+		log.Printf("concord-agent: action=%s outcome=refused reason=%s", name, denied.reason)
+		return
+	}
 	switch {
 	case errors.Is(err, ErrAlertNotConfigured):
 		refuse(w, http.StatusServiceUnavailable, "alerts_not_configured")

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/accountrecovery"
@@ -74,8 +75,11 @@ func isValidReauthPurpose(purpose string) bool {
 		purpose == accountrecovery.SSOReauthPurposePasswordChange
 }
 
-// buildGoogleReauthURL constructs a Google authorization URL that forces fresh
-// authentication (prompt=login and max_age=0) on the given loopback redirect.
+// buildGoogleReauthURL constructs a Google authorization URL that asks for a
+// fresh sign-in (prompt=login, max_age=0) on the given loopback redirect. Google
+// does not document either parameter, so the answer proves which identity the
+// browser is signed in to and nothing about when it signed in. Callers treat a
+// change confirmed this way as risky for that reason.
 func buildGoogleReauthURL(p Provider, state, nonce, challenge, redirectURI string) string {
 	base := buildAuthURLWithRedirect(p, state, nonce, challenge, redirectURI)
 	parsed, err := url.Parse(base)
@@ -142,8 +146,8 @@ func (h *Handler) ensureProviderLinked(c *gin.Context, userID, providerName stri
 	}
 	if !linked {
 		c.JSON(http.StatusNotFound, gin.H{
-			"error": "Provider is not linked to this account",
-			"code":  "sso_provider_not_linked",
+			"error_code": "sso_provider_not_linked",
+			"detail":     "Provider is not linked to this account",
 		})
 		return false
 	}
@@ -221,8 +225,8 @@ func (h *Handler) ensureReauthIdentityOwned(ctx context.Context, c *gin.Context,
 	}
 	if !matches {
 		c.JSON(http.StatusForbidden, gin.H{
-			"error": "SSO identity does not match linked account",
-			"code":  "sso_identity_mismatch",
+			"error_code": "sso_identity_mismatch",
+			"detail":     "SSO identity does not match linked account",
 		})
 		return false
 	}
@@ -286,60 +290,55 @@ func (h *Handler) ReauthComplete(c *gin.Context) {
 	})
 }
 
-func (h *Handler) verifyReauthIDToken(ctx context.Context, c *gin.Context, provider Provider, idToken, nonce string) (string, bool) {
+// reauthClaims is what a re-authentication reads from an ID token.
+type reauthClaims struct {
+	subject       string
+	emailVerified bool
+	issuedAt      *jwt.NumericDate
+	now           time.Time
+}
+
+// validateReauthIDToken validates idToken with the provider that issued it.
+// known is false for a provider that has no re-authentication.
+func validateReauthIDToken(ctx context.Context, provider Provider, idToken, nonce string) (claims reauthClaims, known bool, err error) {
 	switch p := provider.(type) {
 	case *AppleProvider:
-		claims, vErr := p.validateIDToken(ctx, idToken, nonce)
-		if vErr != nil {
-			c.JSON(http.StatusUnauthorized, gin.H{"error_code": "invalid_id_token"})
-			return "", false
-		}
-		if !bool(claims.EmailVerified) {
-			c.JSON(http.StatusForbidden, gin.H{"error_code": "oauth_email_unverified"})
-			return "", false
-		}
-		var iat *time.Time
-		if claims.IssuedAt != nil {
-			t := claims.IssuedAt.Time
-			iat = &t
-		}
 		now := time.Now()
 		if p.clock != nil {
 			now = p.clock()
 		}
-		if !isFreshIssuedAt(iat, now) {
-			c.JSON(http.StatusUnauthorized, gin.H{
-				"error": "Fresh SSO authentication required",
-				"code":  "reauth_not_fresh",
-			})
-			return "", false
+		apple, err := p.validateIDToken(ctx, idToken, nonce)
+		if err != nil {
+			return reauthClaims{}, true, err
 		}
-		return claims.Subject, true
+		return reauthClaims{apple.Subject, bool(apple.EmailVerified), apple.IssuedAt, now}, true, nil
 	case *GoogleProvider:
-		claims, vErr := p.validateIDToken(ctx, idToken, nonce)
-		if vErr != nil {
-			c.JSON(http.StatusUnauthorized, gin.H{"error_code": "invalid_id_token"})
-			return "", false
+		google, err := p.validateIDToken(ctx, idToken, nonce)
+		if err != nil {
+			return reauthClaims{}, true, err
 		}
-		if !claims.EmailVerified {
-			c.JSON(http.StatusForbidden, gin.H{"error_code": "oauth_email_unverified"})
-			return "", false
-		}
-		var iat *time.Time
-		if claims.IssuedAt != nil {
-			t := claims.IssuedAt.Time
-			iat = &t
-		}
-		if !isFreshIssuedAt(iat, time.Now()) {
-			c.JSON(http.StatusUnauthorized, gin.H{
-				"error": "Fresh SSO authentication required",
-				"code":  "reauth_not_fresh",
-			})
-			return "", false
-		}
-		return claims.Sub, true
+		return reauthClaims{google.Sub, google.EmailVerified, google.IssuedAt, time.Now()}, true, nil
 	default:
-		c.JSON(http.StatusNotFound, gin.H{"error_code": "unknown_provider"})
-		return "", false
+		return reauthClaims{}, false, nil
 	}
+}
+
+func (h *Handler) verifyReauthIDToken(ctx context.Context, c *gin.Context, provider Provider, idToken, nonce string) (string, bool) {
+	claims, known, err := validateReauthIDToken(ctx, provider, idToken, nonce)
+	switch {
+	case !known:
+		c.JSON(http.StatusNotFound, gin.H{"error_code": "unknown_provider"})
+	case err != nil:
+		c.JSON(http.StatusUnauthorized, gin.H{"error_code": "invalid_id_token"})
+	case !claims.emailVerified:
+		c.JSON(http.StatusForbidden, gin.H{"error_code": "oauth_email_unverified"})
+	case claims.issuedAt == nil || !isFreshIssuedAt(&claims.issuedAt.Time, claims.now):
+		c.JSON(http.StatusUnauthorized, gin.H{
+			"error_code": "reauth_not_fresh",
+			"detail":     "Fresh SSO authentication required",
+		})
+	default:
+		return claims.subject, true
+	}
+	return "", false
 }

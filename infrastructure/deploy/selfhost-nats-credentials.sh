@@ -216,7 +216,8 @@ prepare_root() {
     fail 'NATS_CERTS_DIR is unsafe'
     return 1
   }
-  mkdir -p "$root"
+  # The operator verifies these files, so a new parent directory must be traversable.
+  (umask 022; mkdir -p "$root") || return 1
   chown 0:0 "$root"
   chmod 711 "$root"
 }

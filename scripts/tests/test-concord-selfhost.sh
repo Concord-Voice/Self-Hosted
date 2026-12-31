@@ -31,6 +31,7 @@ chmod 0400 "$CONCORD_DB_DIR/secrets/owner-password" "$CONCORD_DB_DIR/secrets/own
 DB_ROLES_ENV_LINES="$(printf '%s=owner-password-in-secret-file\n%s=%s' POSTGRES_PASSWORD \
   POSTGRES_APP_PASSWORD "$(printf 'c%.0s' {1..64})")"
 copy_db_roles_helper() { # $1 = fixture root
+  cp "$ROOT/infrastructure/deploy/selfhost-backup.sh" "$1/infrastructure/deploy/"
   cp "$ROOT/infrastructure/deploy/selfhost-db-roles.sh" "$ROOT/infrastructure/deploy/selfhost-scram-verifier.py" \
     "$1/infrastructure/deploy/"
   # This wrapper suite checks ordering and refusal. The real certificate
@@ -215,6 +216,20 @@ if [[ $rc -ne 0 && ! -s "$STUB/ctl.log" && "$up_err" == *'selfhost-nats-credenti
   pass "up requires provisioned broker identities before rebuild"
 else
   fail "up did not refuse missing credentials before rebuild"
+fi
+
+# A pending recovery must stop up before the guarded rebuild.
+: >"$STUB/ctl.log"
+marker="$SIMPLE_ROOT/.concord-erasure-recovery-quarantine"
+: >"$marker"
+up_err=$( PATH="$STUB:$PATH" SELFHOST_CTL_LOG="$STUB/ctl.log" \
+  CONCORD_CTL_OVERRIDE="$STUB/concord-ctl" bash "$TARGET" up 2>&1 >/dev/null )
+rc=$?
+mv "$marker" "$STUB/observed-quarantine"
+if [[ $rc -ne 0 && ! -s "$STUB/ctl.log" && "$up_err" == *"erasure recovery quarantine is present"* ]]; then
+  pass "up refuses an erasure quarantine before rebuild"
+else
+  fail "up did not honor the erasure quarantine"
 fi
 
 # ── Test 1b (#3561): 'up' refuses a missing security-event log root ────
@@ -861,13 +876,16 @@ if [[ "${STUB_TRACK_SELFHOST_STOP:-}" == 1 && "$*" == \
   [[ ! -e "$SELFHOST_VOICE_STATE/media-created" ]] || printf '%s\n' aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
   exit 0
 fi
-if [[ "${1:-}" == inspect && "$*" == *'--type container --format {{.State.Status}} '* ]]; then
+if [[ "${1:-}" == inspect && "$*" == *'--type container --format {{.State.Status}}'* ]]; then
+  # The crash check reads the health after the status; a present media serves.
+  health=''
+  [[ "$*" != *'{{.State.Status}}/'* ]] || health=/healthy
   if [[ "${STUB_TRACK_SELFHOST_STOP:-}" == 1 && ( -e "$SELFHOST_VOICE_STATE/stack-stopped" \
     || ( "${*: -1}" == aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
       && -e "$SELFHOST_VOICE_STATE/media-stopped" ) ) ]]; then
-    printf '%s\n' exited
+    printf '%s\n' "exited$health"
   else
-    printf '%s\n' running
+    printf '%s\n' "running$health"
   fi
   exit 0
 fi
@@ -1101,6 +1119,8 @@ if [[ "${1:-}" == compose ]]; then
       # which reads the stored login state and sends ALTER ROLE on stdin.
       case " ${args[*]:i} " in
         ' exec -T postgres pg_isready '*) exit 0 ;;
+        ' exec -T postgres psql '*'to_regclass('*'erasure_media_reclaim_states'*) echo 1111; exit 0 ;;
+        ' exec -T postgres psql '*'FROM public.erasure_media_reclaim_states'*) echo legacy; exit 0 ;;
         ' exec -T postgres psql '*' -At ') cat >/dev/null; printf 'false \n'; exit 0 ;;
         ' exec -T postgres psql '*) cat >/dev/null; exit 0 ;;
       esac ;;
@@ -1675,7 +1695,7 @@ fi
 : >"$SELFHOST_DOCKER_LOG"
 run_selfhost stop
 if [[ $selfhost_rc -eq 0 && -e "$SELFHOST_VOICE_STATE/association.media-plane.json" ]] \
-  && awk '/voice-boot-containment hold-container .*--slot media-plane .*--timeout-seconds 105 / { held = NR }
+  && awk '/voice-boot-containment hold-container .*--slot media-plane .*--timeout-seconds 300 / { held = NR }
     held && /compose .* stop --timeout 45 media-plane$/ { media = NR }
     media && /voice-boot-containment association-read .*--slot media-plane/ { retired = NR }
     retired && /compose .* stop$/ { stopped = NR }
@@ -2164,7 +2184,7 @@ fi
 write_selfhost_contract false
 reset_selfhost_behavior false 1 '' ''
 {
-  nats_writer_fixture shell | sed 's/fixture-NATS_MEDIA_PLANE_TLS_REVISION/stale/'
+  nats_writer_fixture shell | sed 's/fixture-NATS_MEDIA_PLANE_TLS_REVISION/stale/'  # pragma: allowlist secret
   printf 'ACTIVITY_HISTORY_CLUSTER_ENABLED=false\n'
   printf 'CONTROL_PLANE_REPLICA_COUNT=1\n'
   printf 'ACTIVITY_HISTORY_OPERATOR_NAME=\n'

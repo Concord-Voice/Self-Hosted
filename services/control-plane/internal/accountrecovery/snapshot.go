@@ -42,7 +42,7 @@ type SSOIdentitySnap struct {
 }
 
 // SnapshotData holds the pre-change credential and factor snapshot for a user.
-// Never log or serialize OldPasswordHash, TOTPSecretEnc, TOTPSecretNonce,
+// Never log or serialize OldPasswordHash, WrappedPrivateKey, KeySalt, TOTPSecretEnc, TOTPSecretNonce,
 // PhoneCiphertext, or PhoneNonce.
 type SnapshotData struct {
 	UserID              string
@@ -51,8 +51,17 @@ type SnapshotData struct {
 	OldPrimaryEmail     string
 	OldPrimaryEmailNorm string
 	OldPasswordHash     string
-	BackupEmails        []BackupEmailSnap
-	MFAMethods          []string
+	// OldDescriptor is the split credential descriptor, null for a legacy one.
+	OldDescriptor sql.NullString
+	// WrappedPrivateKey and the fields after it are the E2EE key pair as the old
+	// password wraps it. Without them the old password opens nothing. All are
+	// nil or null for an account that has no keys yet.
+	WrappedPrivateKey []byte
+	KeySalt           []byte
+	KeyDerivationAlg  sql.NullString
+	PublicKey         []byte
+	BackupEmails      []BackupEmailSnap
+	MFAMethods        []string
 
 	HasTOTP         bool
 	TOTPSecretEnc   []byte
@@ -101,15 +110,18 @@ func CaptureSnapshotTx(ctx context.Context, tx *sql.Tx, in CaptureInput) (*Snaps
 	}
 
 	err := tx.QueryRowContext(ctx, `
-		SELECT username, COALESCE(email, ''), password_hash, COALESCE(mfa_methods, '{}')
+		SELECT username, COALESCE(email, ''), password_hash, credential_descriptor, COALESCE(mfa_methods, '{}')
 		FROM users
 		WHERE id = $1`, in.UserID,
-	).Scan(&snap.OldUsername, &snap.OldPrimaryEmail, &snap.OldPasswordHash, pq.Array(&snap.MFAMethods))
+	).Scan(&snap.OldUsername, &snap.OldPrimaryEmail, &snap.OldPasswordHash, &snap.OldDescriptor, pq.Array(&snap.MFAMethods))
 	if err != nil {
 		return nil, fmt.Errorf("accountrecovery: capture user row: %w", err)
 	}
 	snap.OldPrimaryEmailNorm = strings.ToLower(strings.TrimSpace(snap.OldPrimaryEmail))
 
+	if err := captureKeyPairTx(ctx, tx, snap); err != nil {
+		return nil, err
+	}
 	if err := captureBackupEmailsTx(ctx, tx, snap); err != nil {
 		return nil, err
 	}
@@ -127,6 +139,21 @@ func CaptureSnapshotTx(ctx context.Context, tx *sql.Tx, in CaptureInput) (*Snaps
 	}
 
 	return snap, nil
+}
+
+func captureKeyPairTx(ctx context.Context, tx *sql.Tx, snap *SnapshotData) error {
+	err := tx.QueryRowContext(ctx, `
+		SELECT k.wrapped_private_key, k.key_derivation_salt, k.key_derivation_alg, p.public_key
+		FROM user_keys k
+		JOIN public_keys p ON p.user_id = k.user_id
+		WHERE k.user_id = $1
+		ORDER BY p.key_version DESC
+		LIMIT 1`, snap.UserID,
+	).Scan(&snap.WrappedPrivateKey, &snap.KeySalt, &snap.KeyDerivationAlg, &snap.PublicKey)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("accountrecovery: capture key pair: %w", err)
+	}
+	return nil
 }
 
 func captureBackupEmailsTx(ctx context.Context, tx *sql.Tx, snap *SnapshotData) error {
@@ -170,7 +197,7 @@ func captureTOTPTx(ctx context.Context, tx *sql.Tx, snap *SnapshotData) error {
 		       COALESCE(backup_codes_hash, '{}'),
 		       COALESCE(backup_codes_used, '{}')
 		FROM user_mfa_totp
-		WHERE user_id = $1`, snap.UserID,
+		WHERE user_id = $1 AND enabled AND confirmed`, snap.UserID,
 	).Scan(&secretEnc, &secretNonce, &keyVersion, &lastStep, pq.Array(&codesHash), pq.Array(&codesUsed))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
@@ -180,8 +207,8 @@ func captureTOTPTx(ctx context.Context, tx *sql.Tx, snap *SnapshotData) error {
 	}
 
 	snap.HasTOTP = true
-	snap.TOTPSecretEnc = secretEnc
-	snap.TOTPSecretNonce = secretNonce
+	snap.TOTPSecretEnc = secretEnc     // pragma: allowlist secret -- factor columns, not a credential
+	snap.TOTPSecretNonce = secretNonce // pragma: allowlist secret -- factor columns, not a credential
 	snap.TOTPKeyVersion = sql.NullInt32{Int32: keyVersion, Valid: true}
 	snap.TOTPLastStep = lastStep
 	snap.BackupCodesHash = codesHash
@@ -219,13 +246,13 @@ func captureWebAuthnTx(ctx context.Context, tx *sql.Tx, snap *SnapshotData) erro
 
 func capturePhoneTx(ctx context.Context, tx *sql.Tx, snap *SnapshotData) error {
 	var (
-		factorID     string
-		factorRev    string
-		ciphertext   []byte
-		nonce        []byte
-		encKeyVer    int32
-		destDigest   string
-		selectedRte  string
+		factorID    string
+		factorRev   string
+		ciphertext  []byte
+		nonce       []byte
+		encKeyVer   int32
+		destDigest  string
+		selectedRte string
 	)
 	err := tx.QueryRowContext(ctx, `
 		SELECT factor_id, factor_revision, phone_ciphertext, phone_nonce,
@@ -279,7 +306,7 @@ func insertSnapshotTx(
 	ctx context.Context,
 	tx *sql.Tx,
 	snap *SnapshotData,
-	newUsername, newEmail, newEmailNorm, newPasswordHash string,
+	newEmail, newEmailNorm string,
 ) (string, error) {
 	backupJSON, err := json.Marshal(snap.BackupEmails)
 	if err != nil {
@@ -333,14 +360,15 @@ func insertSnapshotTx(
 			old_username, new_username,
 			old_primary_email, new_primary_email,
 			old_primary_email_norm, new_primary_email_norm,
-			old_password_hash, new_password_hash,
+			old_password_hash, old_wrapped_private_key,
 			backup_emails_snapshot, mfa_methods_snapshot,
 			totp_secret_enc, totp_secret_nonce, totp_key_version, totp_last_used_step,
 			backup_codes_hash, backup_codes_used,
 			webauthn_credentials_snapshot,
 			phone_factor_id, phone_factor_revision, phone_ciphertext, phone_nonce,
 			phone_encryption_key_version, phone_destination_digest, phone_selected_route,
-			sso_identities_snapshot,
+			sso_identities_snapshot, old_credential_descriptor,
+			old_key_derivation_salt, old_key_derivation_alg, old_public_key,
 			expires_at, created_at
 		) VALUES (
 			$1, $2,
@@ -354,22 +382,24 @@ func insertSnapshotTx(
 			$19::jsonb,
 			$20, $21, $22, $23,
 			$24, $25, $26,
-			$27::jsonb,
+			$27::jsonb, $28,
+			$29, $30, $31,
 			clock_timestamp() + interval '24 hours', clock_timestamp()
 		)
 		RETURNING id`,
 		snap.UserID, string(snap.TriggerKind),
-		snap.OldUsername, newUsername,
+		snap.OldUsername, snap.OldUsername,
 		snap.OldPrimaryEmail, newEmail,
 		snap.OldPrimaryEmailNorm, newEmailNorm,
-		snap.OldPasswordHash, newPasswordHash,
+		snap.OldPasswordHash, snap.WrappedPrivateKey,
 		string(backupJSON), pq.Array(snap.MFAMethods),
 		totpEnc, totpNonce, totpVer, totpStep,
 		pq.Array(snap.BackupCodesHash), pq.Array(snap.BackupCodesUsed),
 		string(webauthnJSON),
 		phoneID, phoneRev, phoneCipher, phoneNonce,
 		phoneVer, phoneDigest, phoneRoute,
-		string(ssoJSON),
+		string(ssoJSON), snap.OldDescriptor,
+		snap.KeySalt, snap.KeyDerivationAlg, snap.PublicKey,
 	).Scan(&snapID)
 	if err != nil {
 		return "", fmt.Errorf("accountrecovery: insert recovery snapshot: %w", err)

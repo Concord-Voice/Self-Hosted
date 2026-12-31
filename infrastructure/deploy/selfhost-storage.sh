@@ -335,7 +335,7 @@ selfhost_storage_scrub_environment() {
   unset ENVIRONMENT DOMAIN PUBLIC_IP POSTGRES_PASSWORD POSTGRES_APP_PASSWORD REDIS_PASSWORD \
     JWT_SECRET MFA_ENCRYPTION_KEY MFA_ENCRYPTION_KEY_VERSION MFA_ENCRYPTION_KEYS_RETIRED \
     REQUIRE_MFA_AT_SIGNUP EMAIL_POLICY AGE_POLICY COLLECTION_LIMITS_ENABLED TERMS_URL PRIVACY_POLICY_URL \
-    PHONE_MFA_ENABLED PHONE_MFA_ROUTES PHONE_MFA_DESTINATION_HMAC_KEY \
+    PHONE_MFA_ENABLED PHONE_MFA_ROUTES PHONE_MFA_US_NUMBERS_ONLY PHONE_MFA_DESTINATION_HMAC_KEY \
     PHONE_MFA_CONSENT_VERSION PHONE_MFA_TERMS_URL PHONE_MFA_PRIVACY_URL PHONE_MFA_MOBILE_POLICY_URL PHONE_MFA_CONSENT_RETENTION_DAYS \
     TWILIO_VERIFY_SERVICE_SID TWILIO_VERIFY_API_KEY_SID TWILIO_VERIFY_API_KEY_SECRET \
     WS_EVENT_BUDGET_ENABLED WS_EVENT_BUDGET_SCALE_PERCENT \
@@ -468,7 +468,7 @@ except OSError:
 _selfhost_storage_media_failure() {
   local result="$1" state reason='start failed' phase
   case "$result" in
-    124|137) reason='startup deadline reached (300s)' ;;
+    124|137) reason='startup deadline reached (900s)' ;;
   esac
   state="$(timeout --kill-after=1s 5s docker ps --all \
     --filter "label=com.docker.compose.project=$SELFHOST_STORAGE_PROJECT_NAME" \
@@ -520,7 +520,10 @@ selfhost_storage_compose() {
         _selfhost_storage_refuse 'selfhost-storage: install GNU coreutils timeout before starting media-plane'
         exit 1
       fi
-      deadline=(timeout --kill-after=10s 300s)
+      # Docker joins the two media networks in random order. In the slow order it
+      # publishes 2,000 UDP ports, removes them and publishes them again, which
+      # took about four times as long and passed 300 seconds on small servers.
+      deadline=(timeout --kill-after=10s 900s)
     fi
     exec {stdout_fd}>&1
     diagnostic="$(

@@ -11,7 +11,7 @@
 ## Execution Order & Parallelism
 
 ```
-Task 1 (migrations 000285+000286)
+Task 1 (migrations 000296+000297)
   ├── Task 2 (config, tokenless email, securityevent, stepup)   [parallel]
   └── Task 3 (internal/accountrecovery package)                  [parallel]
         └── Task 4 (internal/oauth fresh SSO re-auth)
@@ -22,20 +22,20 @@ Task 1 (migrations 000285+000286)
 
 ---
 
-### Task 1 — Paired Migrations `000285` & `000286` + Migration Tests
+### Task 1 — Paired Migrations `000296` & `000297` + Migration Tests
 - **Dynamic Dispatch:** `database-migration` (D3 isolation: PG16 migration safety + `up -> down -> up` constraint parity).
 - **Files:**
-  - Create `services/control-plane/migrations/000285_account_recovery_window.up.sql`
-  - Create `services/control-plane/migrations/000285_account_recovery_window.down.sql`
-  - Create `services/control-plane/migrations/000286_validate_phone_mfa_secondary_purpose.up.sql`
-  - Create `services/control-plane/migrations/000286_validate_phone_mfa_secondary_purpose.down.sql`
-  - Create `services/control-plane/internal/database/migration_000285_test.go`
+  - Create `services/control-plane/migrations/000296_account_recovery_window.up.sql`
+  - Create `services/control-plane/migrations/000296_account_recovery_window.down.sql`
+  - Create `services/control-plane/migrations/000297_validate_phone_mfa_secondary_purpose.up.sql`
+  - Create `services/control-plane/migrations/000297_validate_phone_mfa_secondary_purpose.down.sql`
+  - Create `services/control-plane/internal/database/migration_000296_test.go`
 - **Requirements:**
-  - Tables: `account_recovery_states`, `account_recovery_snapshots`, `account_change_challenges`, `sso_reauth_proofs`, plus `phone_mfa_operations_purpose_check` widening (`NOT VALID` in `000285`, `VALIDATE CONSTRAINT` in `000286`).
+  - Tables: `account_recovery_states`, `account_recovery_snapshots`, `account_change_challenges`, `sso_reauth_proofs`, plus `phone_mfa_operations_purpose_check` widening (`NOT VALID` in `000296`, `VALIDATE CONSTRAINT` in `000297`).
   - Zero alterations to `users`; avoid `accountguard`-reserved column names (`enrolled_at`, `enrol_class`, `matures_at`).
-  - Fail-closed `000285.down.sql` with `LOCK TABLE ... IN ACCESS EXCLUSIVE MODE` before emptiness assertions.
+  - Fail-closed `000296.down.sql` with `LOCK TABLE ... IN ACCESS EXCLUSIVE MODE` before emptiness assertions.
 - **Tests:** Up → down → up round-trip `pg_constraint` diff (including `convalidated`), down refusal with active `recovery_eligible`/`post_recovery` or `'secondary_mfa'` phone op, `TestMigration000189_CredentialColumnsAreAllClassified` still green.
-- **Verify:** `cd services/control-plane && go test ./internal/database -run 'TestMigration000(189|285)'`
+- **Verify:** `cd services/control-plane && go test ./internal/database -run 'TestMigration000(189|296)'`
 
 ---
 
@@ -121,7 +121,7 @@ Task 1 (migrations 000285+000286)
   - Modify `docs/adr/0046-account-authentication-and-recovery.md` (implementation note)
 - **Full Guard-Test & Verification Checklist:**
   - `TestMigration000189_CredentialColumnsAreAllClassified`
-  - `TestMigration000285` (up → down → up + down refusal)
+  - `TestMigration000296` (up → down → up + down refusal)
   - `TestInlinePurpose_TablesCoverTheClosedSet`
   - `TestInlinePurpose_ProductionVerifierCallerCensus`
   - `TestNewRouter_WebOriginScopeCoversEveryRoute`

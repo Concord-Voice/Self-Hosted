@@ -15,6 +15,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/accountguard"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 	"github.com/google/uuid"
+	"github.com/pquerna/otp/totp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -128,7 +129,7 @@ func TestBackupEmailsLifecycleAndPrimaryChange(t *testing.T) {
 	// Seed deterministic code for b1 and test wrong code + valid verify.
 	verifyKey := "backup_email_verify:" + addBody.ID
 	require.NoError(t, ts.Redis.Set(ctx, verifyKey, fmt.Sprintf("%s:%s:%s", user.ID, b1, sha256HexTest("654321")), 10*time.Minute).Err())
-	assert.Equal(t, http.StatusUnauthorized, doAuthedJSONReq(t, ts, http.MethodPost, "/api/v1/mfa/backup-emails/"+addBody.ID+"/verify", user.AccessToken, `{"code":"000000"}`).Code)
+	assert.Equal(t, http.StatusBadRequest, doAuthedJSONReq(t, ts, http.MethodPost, "/api/v1/mfa/backup-emails/"+addBody.ID+"/verify", user.AccessToken, `{"code":"000000"}`).Code)
 	assert.Equal(t, http.StatusOK, doAuthedJSONReq(t, ts, http.MethodPost, "/api/v1/mfa/backup-emails/"+addBody.ID+"/verify", user.AccessToken, `{"code":"654321"}`).Code)
 
 	// Verify list returns the verified backup email.
@@ -168,7 +169,10 @@ func TestBackupEmailsLifecycleAndPrimaryChange(t *testing.T) {
 	assert.Equal(t, http.StatusNotFound, doAuthedJSONReq(t, ts, http.MethodDelete, "/api/v1/mfa/backup-emails/"+uuid.NewString(), user.AccessToken, `{"password":"`+testhelpers.TestAuthPlaintext+`"}`).Code)
 	assert.Equal(t, http.StatusOK, doAuthedJSONReq(t, ts, http.MethodDelete, "/api/v1/mfa/backup-emails/"+addBody.ID, user.AccessToken, `{"password":"`+testhelpers.TestAuthPlaintext+`"}`).Code)
 
-	// Primary email change begin & confirm.
+	// Primary email change begin & confirm, once the removals above are old
+	// enough for a device without history.
+	_, err := ts.DB.Exec(`UPDATE account_factor_removals SET removed_at = NOW() - INTERVAL '73 hours' WHERE user_id = $1`, user.ID)
+	require.NoError(t, err)
 	assert.Equal(t, http.StatusBadRequest, doAuthedJSONReq(t, ts, http.MethodPost, "/api/v1/users/me/email/begin", user.AccessToken, `{"new_email":"bad","password":"`+testhelpers.TestAuthPlaintext+`"}`).Code)
 	assert.Equal(t, http.StatusConflict, doAuthedJSONReq(t, ts, http.MethodPost, "/api/v1/users/me/email/begin", user.AccessToken, `{"new_email":"`+other.Email+`","password":"`+testhelpers.TestAuthPlaintext+`"}`).Code)
 
@@ -186,7 +190,7 @@ func TestBackupEmailsLifecycleAndPrimaryChange(t *testing.T) {
 	assert.Equal(t, http.StatusBadRequest, doAuthedJSONReq(t, ts, http.MethodPost, "/api/v1/users/me/email/confirm", user.AccessToken, `{"change_id":"`+uuid.NewString()+`","code":"123456"}`).Code)
 
 	require.NoError(t, ts.Redis.Set(ctx, "primary_email_change:"+beginBody.ChangeID, fmt.Sprintf("%s:%s:%s", user.ID, newPrimary, sha256HexTest("246810")), 10*time.Minute).Err())
-	assert.Equal(t, http.StatusUnauthorized, doAuthedJSONReq(t, ts, http.MethodPost, "/api/v1/users/me/email/confirm", user.AccessToken, `{"change_id":"`+beginBody.ChangeID+`","code":"999999"}`).Code)
+	assert.Equal(t, http.StatusBadRequest, doAuthedJSONReq(t, ts, http.MethodPost, "/api/v1/users/me/email/confirm", user.AccessToken, `{"change_id":"`+beginBody.ChangeID+`","code":"999999"}`).Code)
 
 	confirmW := doAuthedJSONReq(t, ts, http.MethodPost, "/api/v1/users/me/email/confirm", user.AccessToken, `{"change_id":"`+beginBody.ChangeID+`","code":"246810"}`)
 	require.Equal(t, http.StatusOK, confirmW.Code, confirmW.Body.String())
@@ -198,4 +202,121 @@ func TestBackupEmailsLifecycleAndPrimaryChange(t *testing.T) {
 	var resCount int
 	require.NoError(t, ts.DB.QueryRow(`SELECT COUNT(*) FROM user_email_reservations WHERE user_id = $1 AND reason = 'displaced_primary'`, user.ID).Scan(&resCount))
 	assert.Equal(t, 1, resCount)
+}
+
+// Confirming an email change rotates credential_epoch, which kills the caller's
+// own tokens. The response must carry a continuation pair that keeps the caller
+// signed in, as ChangePassword does.
+func TestChangePrimaryEmailConfirmReturnsContinuationPair(t *testing.T) {
+	ts := setupTS(t)
+	user := ts.CreateTestUser(t, "emailcontinue")
+	otherSession := refreshTokenOf(t, passwordLogin(ts, user))
+
+	changeID := uuid.NewString()
+	newPrimary := "continue-" + uuid.NewString()[:8] + "@example.test"
+	require.NoError(t, ts.Redis.Set(context.Background(), "primary_email_change:"+changeID,
+		fmt.Sprintf("%s:%s:%s", user.ID, newPrimary, sha256HexTest("246810")), 10*time.Minute).Err())
+
+	confirmW := doAuthedJSONReq(t, ts, http.MethodPost, "/api/v1/users/me/email/confirm", user.AccessToken,
+		`{"change_id":"`+changeID+`","code":"246810"}`)
+	require.Equal(t, http.StatusOK, confirmW.Code, confirmW.Body.String())
+	var body struct {
+		AccessToken  string `json:"access_token"`
+		RefreshToken string `json:"refresh_token"`
+		SessionID    string `json:"session_id"`
+	}
+	require.NoError(t, json.Unmarshal(confirmW.Body.Bytes(), &body))
+
+	oldW := doAuthedJSONReq(t, ts, http.MethodGet, "/api/v1/users/me", user.AccessToken, "")
+	assert.Equal(t, http.StatusUnauthorized, oldW.Code, "the pre-change access token must stay dead")
+
+	meW := doAuthedJSONReq(t, ts, http.MethodGet, "/api/v1/users/me", body.AccessToken, "")
+	require.Equal(t, http.StatusOK, meW.Code, meW.Body.String())
+	assert.Contains(t, meW.Body.String(), newPrimary)
+
+	assert.NotEmpty(t, body.SessionID)
+	assert.Equal(t, http.StatusOK, refreshWith(ts, body.RefreshToken).Code)
+	assert.Equal(t, http.StatusUnauthorized, refreshWith(ts, otherSession).Code, "every pre-change session must stay ended")
+}
+
+// Turning MFA on does not end older sessions. A change that began before MFA
+// was on, on a password alone, must not move the email or mint a session that
+// never owes the new factor. A change that proved MFA at begin completes.
+func TestChangePrimaryEmailConfirmRechecksMFA(t *testing.T) {
+	ts := setupTS(t)
+	user := ts.CreateTestUser(t, "emailmfarecheck")
+
+	begin := func(newEmail, proof string) string {
+		t.Helper()
+		w := doAuthedJSONReq(t, ts, http.MethodPost, "/api/v1/users/me/email/begin", user.AccessToken,
+			`{"new_email":"`+newEmail+`","password":"`+testhelpers.TestAuthPlaintext+`"`+proof+`}`)
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		var body struct {
+			ChangeID string `json:"change_id"`
+		}
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &body))
+		// The emailed code is random. Swap its hash for a known one and keep
+		// everything else that begin stored.
+		key := "primary_email_change:" + body.ChangeID
+		stored, err := ts.Redis.Get(context.Background(), key).Result()
+		require.NoError(t, err)
+		parts := strings.SplitN(stored, ":", 4)
+		parts[2] = sha256HexTest("246810")
+		require.NoError(t, ts.Redis.Set(context.Background(), key, strings.Join(parts, ":"), 10*time.Minute).Err())
+		return body.ChangeID
+	}
+	confirm := func(changeID string) *httptest.ResponseRecorder {
+		return doAuthedJSONReq(t, ts, http.MethodPost, "/api/v1/users/me/email/confirm", user.AccessToken,
+			`{"change_id":"`+changeID+`","code":"246810"}`)
+	}
+	account := func() (email, epoch string) {
+		require.NoError(t, ts.DB.QueryRow(`SELECT email, COALESCE(credential_epoch, '') FROM users WHERE id = $1`, user.ID).Scan(&email, &epoch))
+		return email, epoch
+	}
+
+	suffix := uuid.NewString()[:8] + "@example.test"
+	early := begin("early-"+suffix, "")
+	secret, _ := enrollTOTP(t, ts, user)
+	emailBefore, epochBefore := account()
+
+	w := confirm(early)
+	require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+	assert.NotContains(t, w.Body.String(), "access_token")
+	emailAfter, epochAfter := account()
+	assert.Equal(t, emailBefore, emailAfter)
+	assert.Equal(t, epochBefore, epochAfter)
+
+	code, err := totp.GenerateCode(secret, time.Now())
+	require.NoError(t, err)
+	w = confirm(begin("proved-"+suffix, `,"mfa_code":"`+code+`"`))
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.Contains(t, w.Body.String(), "access_token")
+}
+
+// A begin that proved one MFA enable must not confirm against a later one: the caller's own session owes the new factor, and so would the
+// continuation (TestUpgradeProofDoesNotSurviveReEnable is the refresh half).
+func TestChangePrimaryEmailProofDoesNotSurviveReEnable(t *testing.T) {
+	ts := setupTS(t)
+	user := ts.CreateTestUser(t, "emailproofreenable")
+	owner := testhelpers.AuthHeaders(user.AccessToken)
+	secret, _ := enrollTOTP(t, ts, user)
+
+	w := ts.DoRequest(http.MethodPost, "/api/v1/users/me/email/begin", map[string]any{
+		"new_email": "reenable-" + uuid.NewString()[:8] + "@example.test", "password": testPassword, "mfa_code": totpNow(t, secret),
+	}, owner)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	changeID, _ := jsonBody(t, w)["change_id"].(string)
+	key := "primary_email_change:" + changeID
+	parts := strings.SplitN(ts.Redis.Get(t.Context(), key).Val(), ":", 4)
+	require.Len(t, parts, 4)
+	parts[2] = sha256HexTest("246810")
+	require.NoError(t, ts.Redis.Set(t.Context(), key, strings.Join(parts, ":"), 10*time.Minute).Err())
+
+	// The API refuses to remove the last factor, so write a later enable directly.
+	_, err := ts.DB.Exec(`UPDATE users SET mfa_enabled_at = mfa_enabled_at + interval '1 second' WHERE id = $1`, user.ID)
+	require.NoError(t, err)
+
+	w = ts.DoRequest(http.MethodPost, "/api/v1/users/me/email/confirm", map[string]any{"change_id": changeID, "code": "246810"}, owner)
+	require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+	require.NotContains(t, w.Body.String(), "access_token")
 }

@@ -143,10 +143,8 @@ type CreateChallengeInput struct {
 	AllowedSecondaryMethods []string
 	CodeHash                []byte
 	DeliveryChannel         string
-	DeliveryTargetID        string
 	SendCount               int
 	PrimaryVerified         bool
-	TTL                     time.Duration
 }
 
 // CreateChallengeTx inserts a durable account_change_challenges row.
@@ -161,10 +159,6 @@ func CreateChallengeTx(ctx context.Context, tx *sql.Tx, in CreateChallengeInput)
 		return nil, ErrInvalidInput
 	}
 
-	ttl := in.TTL
-	if ttl <= 0 {
-		ttl = DefaultChallengeTTL
-	}
 	allowed := in.AllowedSecondaryMethods
 	if allowed == nil {
 		allowed = []string{}
@@ -183,16 +177,16 @@ func CreateChallengeTx(ctx context.Context, tx *sql.Tx, in CreateChallengeInput)
 		INSERT INTO account_change_challenges (
 			user_id, action_kind, credential_epoch, login_family_id,
 			target_email_norm, primary_method, allowed_secondary_methods,
-			code_hash, delivery_channel, delivery_target_id,
+			code_hash, delivery_channel,
 			send_count, failed_attempts,
 			primary_verified_at, expires_at, created_at, updated_at
 		) VALUES (
 			$1, $2, $3, $4,
 			$5, $6, $7,
-			$8, $9, $10,
-			$11, 0,
-			CASE WHEN $12 THEN clock_timestamp() ELSE NULL END,
-			clock_timestamp() + ($13 * interval '1 millisecond'),
+			$8, $9,
+			$10, 0,
+			CASE WHEN $11 THEN clock_timestamp() ELSE NULL END,
+			clock_timestamp() + ($12 * interval '1 millisecond'),
 			clock_timestamp(), clock_timestamp()
 		)
 		RETURNING id, user_id, action_kind, credential_epoch, login_family_id,
@@ -202,8 +196,8 @@ func CreateChallengeTx(ctx context.Context, tx *sql.Tx, in CreateChallengeInput)
 		          expires_at, created_at, updated_at`,
 		in.UserID, string(in.ActionKind), in.CredentialEpoch, in.LoginFamilyID,
 		targetEmail, nullableTrimmed(in.PrimaryMethod), pq.Array(allowed),
-		codeHash, nullableTrimmed(in.DeliveryChannel), nullableTrimmed(in.DeliveryTargetID),
-		in.SendCount, in.PrimaryVerified, ttl.Milliseconds(),
+		codeHash, nullableTrimmed(in.DeliveryChannel),
+		in.SendCount, in.PrimaryVerified, DefaultChallengeTTL.Milliseconds(),
 	)
 	ch, err := scanChallengeRow(row, false)
 	if err != nil {
@@ -240,34 +234,18 @@ func scanChallengeRow(row *sql.Row, includeExpired bool) (*Challenge, error) {
 }
 
 func loadChallengeForUpdateQueryTx(ctx context.Context, tx *sql.Tx, id, userID string, action ActionKind) (*Challenge, error) {
-	var row *sql.Row
-	if action != "" {
-		row = tx.QueryRowContext(ctx, `
-			SELECT id, user_id, action_kind, credential_epoch, login_family_id,
-			       target_email_norm, primary_method, COALESCE(allowed_secondary_methods, '{}'),
-			       code_hash, delivery_channel, delivery_target_id,
-			       send_count, failed_attempts, primary_verified_at, consumed_at,
-			       expires_at, created_at, updated_at,
-			       (expires_at <= clock_timestamp()) AS expired
-			FROM account_change_challenges
-			WHERE id = $1 AND user_id = $2 AND action_kind = $3
-			FOR UPDATE`,
-			id, userID, string(action),
-		)
-	} else {
-		row = tx.QueryRowContext(ctx, `
-			SELECT id, user_id, action_kind, credential_epoch, login_family_id,
-			       target_email_norm, primary_method, COALESCE(allowed_secondary_methods, '{}'),
-			       code_hash, delivery_channel, delivery_target_id,
-			       send_count, failed_attempts, primary_verified_at, consumed_at,
-			       expires_at, created_at, updated_at,
-			       (expires_at <= clock_timestamp()) AS expired
-			FROM account_change_challenges
-			WHERE id = $1 AND user_id = $2
-			FOR UPDATE`,
-			id, userID,
-		)
-	}
+	row := tx.QueryRowContext(ctx, `
+		SELECT id, user_id, action_kind, credential_epoch, login_family_id,
+		       target_email_norm, primary_method, COALESCE(allowed_secondary_methods, '{}'),
+		       code_hash, delivery_channel, delivery_target_id,
+		       send_count, failed_attempts, primary_verified_at, consumed_at,
+		       expires_at, created_at, updated_at,
+		       (expires_at <= clock_timestamp()) AS expired
+		FROM account_change_challenges
+		WHERE id = $1 AND user_id = $2 AND ($3::text = '' OR action_kind = $3)
+		FOR UPDATE`,
+		id, userID, string(action),
+	)
 	ch, err := scanChallengeRow(row, true)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrChallengeNotFound
@@ -297,15 +275,37 @@ func LoadChallengeAnyActionForUpdateTx(ctx context.Context, tx *sql.Tx, id, user
 	return loadChallengeForUpdateQueryTx(ctx, tx, id, userID, "")
 }
 
+// challengeUsable refuses a challenge that is spent, past its deadline or out
+// of attempts.
+func challengeUsable(consumed, expired bool, failedAttempts int) error {
+	switch {
+	case consumed:
+		return ErrChallengeConsumed
+	case expired:
+		return ErrChallengeExpired
+	case failedAttempts >= MaxChallengeFailedAttempts:
+		return ErrChallengeExhausted
+	default:
+		return nil
+	}
+}
+
+// Usable returns the error that refuses this challenge, or nil.
+func (ch *Challenge) Usable() error {
+	return challengeUsable(ch.ConsumedAt.Valid, ch.Expired, ch.FailedAttempts)
+}
+
 func lockChallengeForSendTx(ctx context.Context, tx *sql.Tx, id, userID string) error {
 	var (
 		sendCount      int
+		failedAttempts int
 		consumedAt     sql.NullTime
 		expired        bool
 		cooldownActive bool
 	)
 	err := tx.QueryRowContext(ctx, `
 		SELECT send_count,
+		       failed_attempts,
 		       consumed_at,
 		       (expires_at <= clock_timestamp()) AS expired,
 		       (send_count > 0 AND updated_at > clock_timestamp() - interval '30 seconds') AS cooldown_active
@@ -313,18 +313,15 @@ func lockChallengeForSendTx(ctx context.Context, tx *sql.Tx, id, userID string) 
 		WHERE id = $1 AND user_id = $2
 		FOR UPDATE`,
 		id, userID,
-	).Scan(&sendCount, &consumedAt, &expired, &cooldownActive)
+	).Scan(&sendCount, &failedAttempts, &consumedAt, &expired, &cooldownActive)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrChallengeNotFound
 	}
 	if err != nil {
 		return fmt.Errorf("accountrecovery: lock challenge for send: %w", err)
 	}
-	if consumedAt.Valid {
-		return ErrChallengeConsumed
-	}
-	if expired {
-		return ErrChallengeExpired
+	if err := challengeUsable(consumedAt.Valid, expired, failedAttempts); err != nil {
+		return err
 	}
 	if sendCount >= MaxChallengeSends {
 		return ErrChallengeSendLimit
@@ -368,26 +365,10 @@ func ConsumeChallengeTx(ctx context.Context, tx *sql.Tx, id, userID string, acti
 	if err != nil {
 		return err
 	}
-	if ch.ConsumedAt.Valid {
-		return ErrChallengeConsumed
+	if err := ch.Usable(); err != nil {
+		return err
 	}
-	if ch.Expired {
-		return ErrChallengeExpired
-	}
-	if ch.FailedAttempts >= MaxChallengeFailedAttempts {
-		return ErrChallengeExhausted
-	}
-	_, err = tx.ExecContext(ctx, `
-		UPDATE account_change_challenges
-		SET consumed_at = clock_timestamp(),
-		    updated_at = clock_timestamp()
-		WHERE id = $1 AND user_id = $2`,
-		id, userID,
-	)
-	if err != nil {
-		return fmt.Errorf("accountrecovery: consume challenge: %w", err)
-	}
-	return nil
+	return markChallengeConsumedTx(ctx, tx, id, userID)
 }
 
 // RecordChallengeCodeTx records a newly issued 32-byte SHA-256 code hash on a
@@ -427,46 +408,119 @@ func VerifyAndConsumeChallengeTx(ctx context.Context, tx *sql.Tx, id, userID str
 	if err != nil {
 		return err
 	}
-	if ch.ConsumedAt.Valid {
-		return ErrChallengeConsumed
-	}
-	if ch.Expired {
-		return ErrChallengeExpired
-	}
-	if ch.FailedAttempts >= MaxChallengeFailedAttempts {
-		return ErrChallengeExhausted
+	if err := ch.Usable(); err != nil {
+		return err
 	}
 	if len(ch.CodeHash) != 32 {
 		return ErrChallengeInvalidCode
 	}
 
 	if subtle.ConstantTimeCompare(ch.CodeHash, candidateCodeHash) != 1 {
-		newAttempts := ch.FailedAttempts + 1
-		_, err = tx.ExecContext(ctx, `
-			UPDATE account_change_challenges
-			SET failed_attempts = failed_attempts + 1,
-			    updated_at = clock_timestamp()
-			WHERE id = $1 AND user_id = $2`,
-			id, userID,
-		)
-		if err != nil {
-			return fmt.Errorf("accountrecovery: increment challenge failed attempts: %w", err)
-		}
-		if newAttempts >= MaxChallengeFailedAttempts {
-			return ErrChallengeExhausted
+		if err := recordFailedAttemptTx(ctx, tx, ch); err != nil {
+			return err
 		}
 		return ErrChallengeInvalidCode
 	}
 
-	_, err = tx.ExecContext(ctx, `
+	return markChallengeConsumedTx(ctx, tx, id, userID)
+}
+
+func markChallengeConsumedTx(ctx context.Context, tx *sql.Tx, id, userID string) error {
+	if _, err := tx.ExecContext(ctx, `
 		UPDATE account_change_challenges
 		SET consumed_at = clock_timestamp(),
 		    updated_at = clock_timestamp()
 		WHERE id = $1 AND user_id = $2`,
 		id, userID,
-	)
-	if err != nil {
+	); err != nil {
 		return fmt.Errorf("accountrecovery: consume challenge: %w", err)
 	}
 	return nil
+}
+
+// recordFailedAttemptTx counts a wrong code on a locked challenge and returns
+// ErrChallengeExhausted when that was the last allowed one.
+func recordFailedAttemptTx(ctx context.Context, tx *sql.Tx, ch *Challenge) error {
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE account_change_challenges
+		SET failed_attempts = failed_attempts + 1,
+		    updated_at = clock_timestamp()
+		WHERE id = $1 AND user_id = $2`,
+		ch.ID, ch.UserID,
+	); err != nil {
+		return fmt.Errorf("accountrecovery: increment challenge failed attempts: %w", err)
+	}
+	if ch.FailedAttempts+1 >= MaxChallengeFailedAttempts {
+		return ErrChallengeExhausted
+	}
+	return nil
+}
+
+// RecordChallengeFailedAttemptTx counts a refused factor that is not checked
+// against the challenge's own code (TOTP, backup code, WebAuthn or phone). The
+// caller must commit, or the count is lost. It returns ErrChallengeInvalidCode,
+// or the reason that the challenge can take no more attempts.
+func RecordChallengeFailedAttemptTx(ctx context.Context, tx *sql.Tx, id, userID string, action ActionKind) error {
+	ch, err := LoadChallengeForUpdateTx(ctx, tx, id, userID, action)
+	if err != nil {
+		return err
+	}
+	if err := ch.Usable(); err != nil {
+		return err
+	}
+	if err := recordFailedAttemptTx(ctx, tx, ch); err != nil {
+		return err
+	}
+	return ErrChallengeInvalidCode
+}
+
+// MarkFactorsTx starts the part of a request that spends its proofs. A refusal
+// or a new challenge gives them back (ReturnFactorsTx), so that the caller can
+// send the same proofs again beside the missing one.
+func MarkFactorsTx(ctx context.Context, tx *sql.Tx) error {
+	if _, err := tx.ExecContext(ctx, `SAVEPOINT account_change_factors`); err != nil {
+		return fmt.Errorf("accountrecovery: mark factors: %w", err)
+	}
+	return nil
+}
+
+// ReturnFactorsTx undoes every write since MarkFactorsTx.
+func ReturnFactorsTx(ctx context.Context, tx *sql.Tx) error {
+	if _, err := tx.ExecContext(ctx, `ROLLBACK TO SAVEPOINT account_change_factors`); err != nil {
+		return fmt.Errorf("accountrecovery: return factors: %w", err)
+	}
+	return nil
+}
+
+// RefuseFactorTx ends a request whose factor for the challenge was wrong. It
+// returns the other proofs, counts the attempt and commits only that count: a
+// rollback would leave the challenge without a limit. The result is always an
+// error, ErrChallengeInvalidCode or ErrChallengeExhausted once the count is
+// stored.
+func RefuseFactorTx(ctx context.Context, tx *sql.Tx, id, userID string, action ActionKind) error {
+	if err := ReturnFactorsTx(ctx, tx); err != nil {
+		return err
+	}
+	refusal := RecordChallengeFailedAttemptTx(ctx, tx, id, userID, action)
+	if !errors.Is(refusal, ErrChallengeInvalidCode) && !errors.Is(refusal, ErrChallengeExhausted) {
+		return refusal
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("accountrecovery: commit failed attempt: %w", err)
+	}
+	return refusal
+}
+
+// IsChallengeRefusal reports whether err refuses the caller's challenge or code,
+// and is not a fault.
+func IsChallengeRefusal(err error) bool {
+	for _, target := range []error{
+		ErrChallengeNotFound, ErrChallengeExpired, ErrChallengeConsumed,
+		ErrChallengeExhausted, ErrChallengeInvalidCode, ErrInvalidInput,
+	} {
+		if errors.Is(err, target) {
+			return true
+		}
+	}
+	return false
 }
