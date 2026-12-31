@@ -126,9 +126,12 @@ func TestPurgeRejectsStaleCredentialEpoch(t *testing.T) {
 func TestPurgeChannel_EpochChangeAfterCommittedBatchRemainsPartialFailure(t *testing.T) {
 	ts := testhelpers.SetupTestServer(t)
 	owner := ts.CreateTestUser(t, "purge_epoch_partial_owner")
+	_, err := ts.DB.Exec(`INSERT INTO privacy_settings (user_id, require_auth_before_purge) VALUES ($1, FALSE)
+		ON CONFLICT (user_id) DO UPDATE SET require_auth_before_purge = FALSE`, owner.ID)
+	require.NoError(t, err)
 	serverID := ts.CreateTestServer(t, owner.ID, "purge epoch partial server")
 	channelID := ts.CreateTestChannel(t, serverID, "purge epoch partial channel")
-	_, err := ts.DB.Exec(`
+	_, err = ts.DB.Exec(`
 		INSERT INTO messages (id, channel_id, user_id, content, key_version, created_at)
 		SELECT gen_random_uuid(), $1, $2, 'purge-epoch-' || g, 1, NOW()
 		FROM generate_series(1, 5001) g`, channelID, owner.ID)

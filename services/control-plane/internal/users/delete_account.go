@@ -17,6 +17,7 @@ import (
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/credepoch"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dm"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dmlimits"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/erasureclear"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/keyrotation"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/loginfamily"
@@ -85,7 +86,10 @@ type EmailErasureConfirmation struct {
 	OwnedServerIDs  []string
 }
 
-const maxErasurePrivateCallSubjects = 16
+// maxErasurePrivateCallSubjects bounds the other people in active calls of the
+// conversations an erased account created, all of them together. It holds two
+// full group DMs, and activepresence.maxActiveSubjects must not be lower.
+const maxErasurePrivateCallSubjects = 2 * dmlimits.MaxGroupParticipants
 
 type erasureCandidateQuerier interface {
 	QueryContext(context.Context, string, ...interface{}) (*sql.Rows, error)
@@ -357,11 +361,12 @@ func (s *AccountService) refundBusyErasure(ctx context.Context, err error, charg
 	}
 }
 
-// EmailVerified is an advisory branch selector. The authoritative unverified
-// preparation re-reads the value inside its proof transaction.
+// EmailVerified reports whether erasure needs no email confirmation: the address
+// is verified, or the account has none. It is an advisory branch selector. The
+// authoritative unverified preparation re-reads the value inside its proof transaction.
 func (s *AccountService) EmailVerified(ctx context.Context, userID string) (bool, error) {
 	var verified bool
-	if err := s.db.QueryRowContext(ctx, `SELECT email_verified FROM users WHERE id = $1`, userID).Scan(&verified); err != nil {
+	if err := s.db.QueryRowContext(ctx, `SELECT email_verified OR email IS NULL FROM users WHERE id = $1`, userID).Scan(&verified); err != nil {
 		return false, fmt.Errorf("read erasure email verification: %w", err)
 	}
 	return verified, nil
@@ -378,10 +383,15 @@ func (s *AccountService) EmailErasureConfirmationBinding(
 		return EmailErasureConfirmation{}, errErasureActorMismatch()
 	}
 	var result EmailErasureConfirmation
+	var recipient sql.NullString
 	var verified bool
-	if err := s.db.QueryRowContext(ctx, `SELECT email, email_verified FROM users WHERE id = $1`, request.Actor.UserID).Scan(&result.Recipient, &verified); err != nil {
+	if err := s.db.QueryRowContext(ctx, `SELECT email, email_verified FROM users WHERE id = $1`, request.Actor.UserID).Scan(&recipient, &verified); err != nil {
 		return EmailErasureConfirmation{}, fmt.Errorf("read erasure email-confirmation binding: %w", err)
 	}
+	if !recipient.Valid || recipient.String == "" {
+		return EmailErasureConfirmation{}, ErrErasureEmailAlreadyVerified
+	}
+	result.Recipient = recipient.String
 	if verified {
 		return EmailErasureConfirmation{}, ErrErasureEmailAlreadyVerified
 	}
@@ -431,10 +441,15 @@ func (s *AccountService) PrepareEmailErasureConfirmation(
 	if !equalUUIDSets(request.ConfirmedOwnedServerIDs, protected) {
 		return EmailErasureConfirmation{}, &ErrErasureOwnedServerSetDrifted{RequiredOwnedServerIDs: stringifyUUIDs(protected)}
 	}
+	var recipient sql.NullString
 	var verified bool
-	if err := tx.QueryRowContext(ctx, `SELECT email, email_verified FROM users WHERE id = $1`, actorID).Scan(&prepared.Recipient, &verified); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT email, email_verified FROM users WHERE id = $1`, actorID).Scan(&recipient, &verified); err != nil {
 		return EmailErasureConfirmation{}, fmt.Errorf("prepare erasure email confirmation: read locked email: %w", err)
 	}
+	if !recipient.Valid || recipient.String == "" {
+		return EmailErasureConfirmation{}, ErrErasureEmailAlreadyVerified
+	}
+	prepared.Recipient = recipient.String
 	if verified {
 		return EmailErasureConfirmation{}, ErrErasureEmailAlreadyVerified
 	}
@@ -1485,7 +1500,7 @@ func lockErasureSubjects(ctx context.Context, tx *sql.Tx, userID string, candida
 
 func lockErasureConversations(ctx context.Context, tx *sql.Tx, creatorID uuid.UUID) (participated []string, returnErr error) {
 	rows, err := tx.QueryContext(ctx,
-		`SELECT id, created_by = $1 FROM dm_conversations
+		`SELECT id, COALESCE(created_by = $1, FALSE) FROM dm_conversations
 		 WHERE created_by = $1 OR id IN (SELECT conversation_id FROM dm_participants WHERE user_id = $1)
 		 ORDER BY id FOR UPDATE`, creatorID)
 	if err != nil {

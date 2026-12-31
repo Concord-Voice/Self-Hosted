@@ -23,6 +23,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/auth"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/mfa"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/securityevent"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/serviceinvites"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/config"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 )
@@ -75,16 +76,17 @@ var adminWebAuthnUserHandle = []byte("admin-user-handle")
 //
 //nolint:revive // Admin* package; Handler is the conventional name (no stutter — admin.Handler).
 type Handler struct {
-	repo     *AdminRepo
-	audit    *AuditLog
-	sessions *SessionStore
-	lockout  *Lockout
-	enroll   *EnrollmentStore
-	webauthn *mfa.WebAuthnService
-	redis    *redis.Client
-	cfg      *config.Config
-	log      *logger.Logger
-	server   *ServerArea
+	repo           *AdminRepo
+	audit          *AuditLog
+	sessions       *SessionStore
+	lockout        *Lockout
+	enroll         *EnrollmentStore
+	webauthn       *mfa.WebAuthnService
+	redis          *redis.Client
+	cfg            *config.Config
+	log            *logger.Logger
+	server         *ServerArea
+	serviceInvites *serviceinvites.Service
 
 	// dummyPasswordHash is a throwaway Argon2id hash verified against when the
 	// requested username does not exist, so the password step takes the same time

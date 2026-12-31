@@ -18,6 +18,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/collection"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/credepoch"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dmblock"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dmlimits"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/entitlements"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/expiration"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/joinpause"
@@ -1030,6 +1031,28 @@ func dmTopologyBlockedTx(ctx context.Context, q dmRowQuerier, leftID, rightID st
 	return pending, nil
 }
 
+// dmTopologyAnyBlockedTx is dmTopologyBlockedTx for every pair in users, in one
+// statement: a full group has 300 pairs, and its callers hold the users locked.
+func dmTopologyAnyBlockedTx(ctx context.Context, q dmRowQuerier, users []uuid.UUID) (bool, error) {
+	ids := make([]string, len(users))
+	for i, id := range users {
+		ids[i] = id.String()
+	}
+	var blocked bool
+	if err := q.QueryRowContext(ctx, `
+		SELECT EXISTS(
+			SELECT 1 FROM friendships
+			WHERE requester_id = ANY($1::uuid[]) AND addressee_id = ANY($1::uuid[])
+			  AND status = 'blocked'
+		) OR EXISTS(
+			SELECT 1 FROM dm_block_reconciliations
+			WHERE user_a_id = ANY($1::uuid[]) AND user_b_id = ANY($1::uuid[])
+		)`, pq.Array(ids)).Scan(&blocked); err != nil {
+		return false, fmt.Errorf("recheck dm topology blocks: %w", err)
+	}
+	return blocked, nil
+}
+
 func dmTopologyPermittedTx(ctx context.Context, q dmRowQuerier, senderID, targetID string) (bool, error) {
 	blocked, err := dmTopologyBlockedTx(ctx, q, senderID, targetID)
 	if err != nil || blocked {
@@ -1077,16 +1100,12 @@ func dmTopologyPermittedTx(ctx context.Context, q dmRowQuerier, senderID, target
 }
 
 func recheckDMTopologyTx(ctx context.Context, q dmRowQuerier, actor uuid.UUID, users []uuid.UUID) error {
-	for left := range users {
-		for right := left + 1; right < len(users); right++ {
-			blocked, err := dmTopologyBlockedTx(ctx, q, users[left].String(), users[right].String())
-			if err != nil {
-				return err
-			}
-			if blocked {
-				return errDMTopologyBlocked
-			}
-		}
+	blocked, err := dmTopologyAnyBlockedTx(ctx, q, users)
+	if err != nil {
+		return err
+	}
+	if blocked {
+		return errDMTopologyBlocked
 	}
 	for _, target := range users {
 		if target == actor {
@@ -1423,10 +1442,12 @@ func (h *Handler) CreateGroup(c *gin.Context) {
 		return
 	}
 
-	if errMsg := validateGroupMembers(req.UserIDs, userID); errMsg != "" {
+	members, errMsg := normalizeGroupMembers(req.UserIDs, userID)
+	if errMsg != "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": errMsg})
 		return
 	}
+	req.UserIDs = members
 
 	// Group DM creation must honor each target's DM privacy settings — otherwise a
 	// caller can pull a user who has DMs disabled (or restricted to friends/FoF/
@@ -1482,22 +1503,34 @@ func (h *Handler) CreateGroup(c *gin.Context) {
 	c.JSON(http.StatusCreated, gin.H{"conversation": conv})
 }
 
-func validateGroupMembers(userIDs []string, callerID string) string {
+// normalizeGroupMembers returns the canonical, distinct member IDs, so a
+// repeated ID or another spelling of one neither counts twice against the cap
+// nor hides the caller. The string result is the message for a refused list.
+func normalizeGroupMembers(userIDs []string, callerID string) ([]string, string) {
 	if len(userIDs) < 1 {
-		return "At least one other user is required"
+		return nil, "At least one other user is required"
 	}
-	if len(userIDs) > 9 {
-		return "Group DMs are limited to 10 participants"
-	}
-	for _, uid := range userIDs {
-		if _, err := uuid.Parse(uid); err != nil {
-			return "Invalid user ID: " + uid
+	seen := make(map[string]bool, dmlimits.MaxGroupParticipants)
+	members := make([]string, 0, dmlimits.MaxGroupParticipants)
+	for _, raw := range userIDs {
+		id, err := uuid.Parse(raw)
+		if err != nil {
+			return nil, "Invalid user ID: " + raw
 		}
+		uid := id.String()
 		if uid == callerID {
-			return "Cannot include yourself in user_ids"
+			return nil, "Cannot include yourself in user_ids"
 		}
+		if seen[uid] {
+			continue
+		}
+		if len(members) == dmlimits.MaxGroupParticipants-1 {
+			return nil, fmt.Sprintf("Group DMs are limited to %d participants", dmlimits.MaxGroupParticipants)
+		}
+		seen[uid] = true
+		members = append(members, uid)
 	}
-	return ""
+	return members, ""
 }
 
 func (h *Handler) insertGroupConversation(ctx context.Context, name *string, creatorID string, allUserIDs []string, credentialEpoch string) (string, error) {
@@ -1832,8 +1865,8 @@ func (h *Handler) AddMember(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedAddMember})
 		return
 	}
-	if count >= 10 {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Group DM cannot exceed 10 members"})
+	if count >= dmlimits.MaxGroupParticipants {
+		c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("Group DM cannot exceed %d members", dmlimits.MaxGroupParticipants)})
 		return
 	}
 
@@ -1991,7 +2024,7 @@ func (h *Handler) addMemberTx(ctx context.Context, convID, targetUserID, callerU
 	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM dm_participants WHERE conversation_id = $1`, convID).Scan(&count); err != nil {
 		return 0, fmt.Errorf("recheck participant count: %w", err)
 	}
-	if count >= 10 {
+	if count >= dmlimits.MaxGroupParticipants {
 		return 0, dmblock.ErrMembershipChanged
 	}
 	var pendingEjection int
@@ -3403,6 +3436,12 @@ func (h *Handler) authorizeVoiceJoinTx(
 	convID, userID string,
 	convUUID, userUUID, requestedRingID uuid.UUID,
 ) (voiceJoinState, uuid.UUID, bool) {
+	// Canonical lock order: acquire LockDMCallLifecycle before opening the DB
+	// transaction or taking users/dm_conversations row locks. LIFO defer order
+	// ensures tx.Rollback and Redis compensation run before unlockLifecycle.
+	unlockLifecycle := LockDMCallLifecycle(convUUID)
+	defer unlockLifecycle()
+
 	admission, started := h.beginDMVoiceMembershipAuthorityTx(c, convID, userID)
 	if !started {
 		return voiceJoinState{}, uuid.Nil, false
@@ -3439,15 +3478,6 @@ func (h *Handler) authorizeVoiceJoinTx(
 		return voiceJoinState{}, uuid.Nil, false
 	}
 
-	// A callee's join accepts an existing ring before a direct reservation can
-	// be considered. The lifecycle lock serializes that transition with ring
-	// cancellation and media-plane authorization.
-	unlockLifecycle := LockDMCallLifecycle(convUUID)
-	defer unlockLifecycle()
-	if err := admission.recheck(c.Request.Context()); err != nil {
-		h.respondDMVoiceAdmissionError(c, err)
-		return voiceJoinState{}, uuid.Nil, false
-	}
 	var acceptedRing *PendingCall
 	var resolved bool
 	callID, leaseOwned, acceptedRing, resolved = h.resolveVoiceJoinCallID(
@@ -3756,8 +3786,10 @@ func (h *Handler) liveDMCallEvent(
 		return nil, false
 	}
 	if stored, loaded := pendingDMCalls.Load(convUUID); loaded {
+		// An accepted or ended ring stays in the map until its event is sent. That
+		// event, not this response, tells the client what happened.
 		ring, ok := stored.(*PendingCall)
-		if !ok {
+		if !ok || ring.isEnding() {
 			return nil, false
 		}
 		return liveCallEvent(ring.RingID, ring.CallerUserID, ring.RingStartedAt, time.Time{}), true
@@ -3772,10 +3804,13 @@ func (h *Handler) liveDMCallEvent(
 		// call ended. Rows past the lease window are left over from a lost terminal
 		// event, as in expireStaleDMVoiceParticipants.
 		oldest := time.Now().Add(-DMVoiceCallLeaseTTL).UnixMicro()
-		return nil, !slices.ContainsFunc(participants, func(p dmVoiceParticipant) bool { return p.EventTsUs >= oldest })
+		if slices.ContainsFunc(participants, func(p dmVoiceParticipant) bool { return p.EventTsUs >= oldest }) {
+			return nil, false
+		}
+		return nil, h.markedDMRingEnded(ctx, convUUID)
 	}
 	if lease.RingID == uuid.Nil {
-		return nil, true
+		return nil, h.markedDMRingEnded(ctx, convUUID)
 	}
 	if !lease.Promoted || len(participants) == 0 {
 		return nil, false
@@ -3785,6 +3820,28 @@ func (h *Handler) liveDMCallEvent(
 		return nil, false
 	}
 	return liveCallEvent(lease.CallID, lease.CallerUserID, joinedAt, joinedAt), true
+}
+
+// markedDMRingEnded reports whether the ring in the conversation's shared marker,
+// if any, has a stored row. Pending rings are local to one process, so without
+// that row another process can still own the ring.
+func (h *Handler) markedDMRingEnded(ctx context.Context, convID uuid.UUID) bool {
+	ringID, err := lookupDMPendingVoiceCall(ctx, h.redis, convID)
+	if err != nil {
+		h.log.Warn("Failed to look up the pending DM call marker", "error", err)
+		return false
+	}
+	if ringID == uuid.Nil {
+		return true
+	}
+	var stored bool
+	if err := h.db.QueryRowContext(ctx,
+		`SELECT EXISTS (SELECT 1 FROM dm_messages WHERE id = $1 AND conversation_id = $2)`, ringID, convID,
+	).Scan(&stored); err != nil {
+		h.log.Warn("Failed to look up the marked DM call's row", "error", err)
+		return false
+	}
+	return stored
 }
 
 // --- Personal Thread ---
@@ -4050,6 +4107,12 @@ type updateDMMessageRequest struct {
 	// case), flat for everyone; matches messages/hub.go. Boy-scout fix (#1298).
 	Content    string `json:"content" binding:"required,max=65536"`
 	KeyVersion int    `json:"key_version" binding:"required,min=1"`
+	stepup.Fields
+}
+
+type dmMessageUpdatePreflight struct {
+	ownRule   bool
+	pastGrace bool
 }
 
 type updateDMMessageResult struct {
@@ -4061,27 +4124,44 @@ type updateDMMessageResult struct {
 	CreatedAt  string  `json:"created_at"`
 }
 
+const dmMessageUpdatePreflightQuery = `SELECT m.user_id, m.type,
+       COALESCE((SELECT require_auth_before_purge FROM privacy_settings WHERE user_id = $3), TRUE),
+       m.created_at <= NOW() - make_interval(secs => $4)
+FROM dm_messages m
+WHERE m.id = $1 AND m.conversation_id = $2
+  AND NOT EXISTS (
+    SELECT 1 FROM dm_message_hidden_ranges hr
+    WHERE hr.user_id = $3 AND hr.conversation_id = m.conversation_id
+      AND m.created_at >= hr.hidden_from AND m.created_at < hr.hidden_to
+      AND m.pinned_at IS NULL
+      AND (hr.includes_own OR m.user_id IS DISTINCT FROM $3)
+  )`
+
 // authorizeDMMessageUpdate verifies that the message exists in the requested
-// conversation and belongs to the caller. On failure it writes the response.
-func (h *Handler) authorizeDMMessageUpdate(c *gin.Context, convID, messageID, userID string) bool {
-	var authorID string
-	//nolint:gosec // G202: the filter is a compile-time constant; all values are parameterized.
-	if err := h.db.QueryRow(`SELECT m.user_id FROM dm_messages m WHERE m.id = $1 AND m.conversation_id = $2`+
-		hiddenRangeFilter(3), messageID, convID, userID).Scan(&authorID); err == sql.ErrNoRows {
+// conversation, is a user message, and belongs to the caller, while reading
+// the own-rule setting and whether the message is past the edit grace window.
+// None of those soft-lock inputs are consulted before the 404/403 checks (I7).
+func (h *Handler) authorizeDMMessageUpdate(c *gin.Context, convID, messageID, userID string) (dmMessageUpdatePreflight, bool) {
+	var authorID, messageType string
+	var preflight dmMessageUpdatePreflight
+	graceSecs := int(stepup.EditSoftLockGraceWindow / time.Second)
+	if err := h.db.QueryRow(dmMessageUpdatePreflightQuery, messageID, convID, userID, graceSecs).Scan(
+		&authorID, &messageType, &preflight.ownRule, &preflight.pastGrace,
+	); err == sql.ErrNoRows {
 		c.JSON(http.StatusNotFound, gin.H{"error": errMsgMessageNotFound})
-		return false
+		return dmMessageUpdatePreflight{}, false
 	} else if err != nil {
 		h.log.Error("Failed to check DM message author", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedUpdateMessage})
-		return false
+		return dmMessageUpdatePreflight{}, false
 	}
 
-	if authorID != userID {
+	if authorID != userID || messageType != "user" {
 		c.JSON(http.StatusForbidden, gin.H{"error": "You can only edit your own messages"})
-		return false
+		return dmMessageUpdatePreflight{}, false
 	}
 
-	return true
+	return preflight, true
 }
 
 func (h *Handler) prepareDMMessageCiphertextUpdate(c *gin.Context, tx *sql.Tx, convID string, actor uuid.UUID) error {
@@ -4117,26 +4197,30 @@ func (h *Handler) respondDMMessageCiphertextPrepareError(c *gin.Context, err err
 	c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedUpdateMessage})
 }
 
-func (h *Handler) prepareDMMessageCiphertextAttempt(c *gin.Context, tx *sql.Tx, convID, userID string, actor uuid.UUID) (retry, prepared bool) {
+func (h *Handler) prepareDMMessageCiphertextAttempt(c *gin.Context, tx *sql.Tx, convID, userID string, actor uuid.UUID, fence dmDeleteFence) (retry, prepared bool, fenceErr error) {
 	if err := h.prepareDMMessageCiphertextUpdate(c, tx, convID, actor); err != nil {
 		if errors.Is(err, dmblock.ErrMembershipChanged) {
 			if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) {
 				h.log.Error(errMsgFailedRollbackTransaction, "error", rbErr)
 				c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedUpdateMessage})
-				return false, false
+				return false, false, nil
 			}
-			return true, false
+			return true, false, nil
 		}
 		h.respondDMMessageCiphertextPrepareError(c, err)
-		return false, false
+		return false, false, nil
 	}
 	// Guard only after the complete users-first topology fence. This prevents
 	// stale credentials from writing ciphertext after a destructive reset.
-	if err := credepoch.GuardFamilyTx(c.Request.Context(), tx, userID, middleware.TokenCredentialEpoch(c)); err != nil {
+	if fence != nil {
+		if err := fence(c.Request.Context(), tx); err != nil {
+			return false, false, err
+		}
+	} else if err := credepoch.GuardFamilyTx(c.Request.Context(), tx, userID, middleware.TokenCredentialEpoch(c)); err != nil {
 		h.respondGuardTxError(c, err, errMsgFailedUpdateMessage)
-		return false, false
+		return false, false, nil
 	}
-	return false, h.recheckDMMessageCiphertextParticipant(c, tx, convID, userID)
+	return false, h.recheckDMMessageCiphertextParticipant(c, tx, convID, userID), nil
 }
 
 func (h *Handler) lockDMMessageForCiphertextUpdate(c *gin.Context, tx *sql.Tx, convID, messageID, userID string) bool {
@@ -4191,60 +4275,74 @@ func (h *Handler) writeDMMessageCiphertext(c *gin.Context, tx *sql.Tx, convID, m
 	return result, true
 }
 
+type dmUpdateWithFenceResult struct {
+	result   updateDMMessageResult
+	updated  bool
+	fenceErr error
+}
+
 // updateDMMessageCiphertext retries only an uncommitted participant-snapshot
 // drift. No ciphertext write runs before the retry boundary.
-func (h *Handler) updateDMMessageCiphertext(c *gin.Context, convID, messageID string, req updateDMMessageRequest) (updateDMMessageResult, bool) {
+func (h *Handler) updateDMMessageCiphertext(c *gin.Context, convID, messageID string, req updateDMMessageRequest, fence dmDeleteFence) (updateDMMessageResult, bool) {
+	out := h.updateDMMessageCiphertextWithFence(c, convID, messageID, req, fence)
+	return out.result, out.updated
+}
+
+func (h *Handler) updateDMMessageCiphertextWithFence(c *gin.Context, convID, messageID string, req updateDMMessageRequest, fence dmDeleteFence) dmUpdateWithFenceResult {
 	userID := c.GetString("user_id")
-	actor, err := uuid.Parse(userID)
-	if err != nil {
+	actor, parseErr := uuid.Parse(userID)
+	if parseErr != nil {
 		c.JSON(http.StatusForbidden, gin.H{"error": "dm_unavailable"})
-		return updateDMMessageResult{}, false
+		return dmUpdateWithFenceResult{}
 	}
 	for attempt := 0; attempt < 2; attempt++ {
-		result, retry, updated := h.updateDMMessageCiphertextAttempt(c, convID, messageID, userID, actor, req)
+		result, retry, updated, fenceErr := h.updateDMMessageCiphertextAttempt(c, convID, messageID, userID, actor, req, fence)
 		if !retry {
-			return result, updated
+			return dmUpdateWithFenceResult{result: result, updated: updated, fenceErr: fenceErr}
 		}
 		if attempt == 1 {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedUpdateMessage})
-			return updateDMMessageResult{}, false
+			return dmUpdateWithFenceResult{}
 		}
 	}
-	return updateDMMessageResult{}, false
+	return dmUpdateWithFenceResult{}
 }
 
-func (h *Handler) updateDMMessageCiphertextAttempt(c *gin.Context, convID, messageID, userID string, actor uuid.UUID, req updateDMMessageRequest) (updateDMMessageResult, bool, bool) {
+func (h *Handler) updateDMMessageCiphertextAttempt(c *gin.Context, convID, messageID, userID string, actor uuid.UUID, req updateDMMessageRequest, fence dmDeleteFence) (updateDMMessageResult, bool, bool, error) {
 	tx, err := h.db.BeginTx(c.Request.Context(), &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		h.log.Error("Failed to begin DM message update", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedUpdateMessage})
-		return updateDMMessageResult{}, false, false
+		return updateDMMessageResult{}, false, false, nil
 	}
 	defer func() {
 		if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) {
 			h.log.Error(errMsgFailedRollbackTransaction, "error", rbErr)
 		}
 	}()
-	retry, prepared := h.prepareDMMessageCiphertextAttempt(c, tx, convID, userID, actor)
+	retry, prepared, fenceErr := h.prepareDMMessageCiphertextAttempt(c, tx, convID, userID, actor, fence)
+	if fenceErr != nil {
+		return updateDMMessageResult{}, false, false, fenceErr
+	}
 	if retry || !prepared {
-		return updateDMMessageResult{}, retry, false
+		return updateDMMessageResult{}, retry, false, nil
 	}
 	if !h.enforceDMMessageEpoch(c, tx, convID, req.KeyVersion) {
-		return updateDMMessageResult{}, false, false
+		return updateDMMessageResult{}, false, false, nil
 	}
 	if !h.lockDMMessageForCiphertextUpdate(c, tx, convID, messageID, userID) {
-		return updateDMMessageResult{}, false, false
+		return updateDMMessageResult{}, false, false, nil
 	}
 	result, updated := h.writeDMMessageCiphertext(c, tx, convID, messageID, userID, req)
 	if !updated {
-		return updateDMMessageResult{}, false, false
+		return updateDMMessageResult{}, false, false, nil
 	}
 	if err := tx.Commit(); err != nil {
 		h.log.Error("Failed to commit DM message update", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedUpdateMessage})
-		return updateDMMessageResult{}, false, false
+		return updateDMMessageResult{}, false, false, nil
 	}
-	return result, false, true
+	return result, false, true, nil
 }
 
 // resolveDMMessageRequest runs the shared Update/DeleteMessage prologue:
@@ -4286,7 +4384,13 @@ func (h *Handler) UpdateMessage(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgInvalidRequestBody})
 		return
 	}
-	if !h.authorizeDMMessageUpdate(c, convID, messageID, userID) {
+	in, stepErr := req.Input()
+	if stepErr != nil {
+		stepErr.Write(c)
+		return
+	}
+	preflight, authorized := h.authorizeDMMessageUpdate(c, convID, messageID, userID)
+	if !authorized {
 		return
 	}
 
@@ -4297,7 +4401,13 @@ func (h *Handler) UpdateMessage(c *gin.Context) {
 		return
 	}
 
-	result, updated := h.updateDMMessageCiphertext(c, convID, messageID, req)
+	result, updated := h.updateDMMessageUnderSoftLock(c, dmMessageDeleteTarget{
+		convID:     convID,
+		messageID:  messageID,
+		userID:     userID,
+		actorUUID:  actorUUID,
+		tokenEpoch: middleware.TokenCredentialEpoch(c),
+	}, req, in, preflight.ownRule && preflight.pastGrace)
 	if !updated {
 		return
 	}
@@ -5360,12 +5470,6 @@ func (h *Handler) RingDMCall(c *gin.Context) {
 		return
 	}
 	defer rollbackDMVoiceMembershipTx(tx, h.log)
-	if err := MarkDMPendingVoiceCall(c.Request.Context(), h.redis, convUUID, reservationID); err != nil {
-		h.log.Error("Failed to mark pending DM voice call", "error", err,
-			"conversation_id", sanitizeLogValue(convIDStr))
-		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedAuthorize})
-		return
-	}
 	// T1 commits the durable topology effect before either a map claim or a
 	// user-visible invitation. A reset that wins after T1 therefore leaves no
 	// ephemeral ring to retract.
@@ -5395,6 +5499,15 @@ func (h *Handler) RingDMCall(c *gin.Context) {
 	}
 	if len(recipients.calleeIDs) == 0 {
 		c.JSON(http.StatusBadRequest, gin.H{"error": noDMVoiceCalleesError(recipients.isGroup)})
+		return
+	}
+	// Mark only a ring that is about to exist: a marker without a ring or a row keeps
+	// the live call snapshot unknown until it expires. This transaction's conversation
+	// lock keeps retirement out until the marker is visible.
+	if err := MarkDMPendingVoiceCall(c.Request.Context(), h.redis, convUUID, reservationID); err != nil {
+		h.log.Error("Failed to mark pending DM voice call", "error", err,
+			"conversation_id", sanitizeLogValue(convIDStr))
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedAuthorize})
 		return
 	}
 
@@ -6013,6 +6126,11 @@ func (h *Handler) AbortDMVoiceMediaAuthorization(c *gin.Context) {
 	if _, authorized := h.loadDMVoiceAuthorizeIdentity(c, convID, userID); !authorized {
 		return
 	}
+	// Canonical lock order: acquire LockDMCallLifecycle before opening the DB
+	// transaction or taking users/dm_conversations row locks. LIFO defer order
+	// ensures tx.Rollback finishes before unlockLifecycle releases the mutex.
+	unlockLifecycle := LockDMCallLifecycle(convUUID)
+	defer unlockLifecycle()
 	tx, err := h.beginDMTopologyEffectWithCredential(
 		c.Request.Context(), convID, userID, middleware.TokenCredentialEpoch(c),
 		[]uuid.UUID{userUUID}, dmblock.LockShare,
@@ -6027,8 +6145,6 @@ func (h *Handler) AbortDMVoiceMediaAuthorization(c *gin.Context) {
 		}
 	}()
 
-	unlockLifecycle := LockDMCallLifecycle(convUUID)
-	defer unlockLifecycle()
 	lease, found, err := LookupDMVoiceCallLease(c.Request.Context(), h.redis, convUUID)
 	if err != nil {
 		h.log.Error("Failed to read DM voice media authorization", "error", err,

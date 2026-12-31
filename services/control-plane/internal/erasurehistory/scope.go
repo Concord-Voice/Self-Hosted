@@ -89,13 +89,15 @@ func (s *Service) actor(ctx context.Context, a lf.AccessIdentity) (identity, err
 }
 
 func (s *Service) bind(ctx context.Context, tx *sql.Tx, a lf.AccessIdentity, x *identity) error {
-	err := tx.QueryRowContext(ctx, `SELECT email,email_verified FROM users WHERE id=$1 AND NOT disabled`, a.UserID).Scan(&x.recipient, &x.verified)
+	var recipient sql.NullString
+	err := tx.QueryRowContext(ctx, `SELECT email, email_verified OR email IS NULL FROM users WHERE id=$1 AND NOT disabled`, a.UserID).Scan(&recipient, &x.verified)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrUnauthorized
 	}
 	if err != nil {
 		return ErrUnavailable
 	}
+	x.recipient = recipient.String
 	c := s.Contract
 	x.binding = s.mac("identity", c.Realm, c.Operator, c.PolicyURL, c.CapabilityVersion, c.DisclosureVersion, a.UserID, x.family, a.CredentialEpoch, x.recipient, x.verified)
 	return nil
@@ -170,22 +172,11 @@ func (s *Service) inventory(ctx context.Context, tx *sql.Tx, x identity) (manife
 		return manifest{}, "", err
 	}
 	m := manifest{Snapshot: snap, Generation: generation, Revisions: v, Decisions: []Decision{}}
-	for _, c := range snap.Contexts {
-		switch c.Effect {
-		case "retire":
-			m.Decisions = append(m.Decisions, Decision{ContextID: c.ID, Revision: c.Revision})
-		case "transfer":
-			if len(snap.Blockers) == 0 {
-				return manifest{}, "", ErrConflict
-			}
-		case "survive":
-		default:
-			if len(snap.Blockers) == 0 {
-				return manifest{}, "", ErrUnavailable
-			}
-		}
+	decisions, err := buildInventoryDecisions(snap)
+	if err != nil {
+		return manifest{}, "", err
 	}
-	slices.SortFunc(m.Decisions, func(a, b Decision) int { return strings.Compare(a.ContextID.String(), b.ContextID.String()) })
+	m.Decisions = decisions
 	if len(snap.Blockers) == 0 {
 		if err = checkFormats(ctx, tx, x.user); err != nil {
 			return manifest{}, "", err
@@ -195,6 +186,27 @@ func (s *Service) inventory(ctx context.Context, tx *sql.Tx, x identity) (manife
 		}
 	}
 	return m, hex.EncodeToString(s.mac("scope", x.binding, m)), nil
+}
+
+func buildInventoryDecisions(snap Snapshot) ([]Decision, error) {
+	decisions := []Decision{}
+	for _, c := range snap.Contexts {
+		switch c.Effect {
+		case "retire":
+			decisions = append(decisions, Decision{ContextID: c.ID, Revision: c.Revision})
+		case "transfer":
+			if len(snap.Blockers) == 0 {
+				return nil, ErrConflict
+			}
+		case "survive":
+		default:
+			if len(snap.Blockers) == 0 {
+				return nil, ErrUnavailable
+			}
+		}
+	}
+	slices.SortFunc(decisions, func(a, b Decision) int { return strings.Compare(a.ContextID.String(), b.ContextID.String()) })
+	return decisions, nil
 }
 
 func (s *Service) previewID(rev string, expires int64) string {

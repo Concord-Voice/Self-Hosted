@@ -1080,11 +1080,11 @@ func TestWebAuthnDeleteAnswersAMalformedIDAsNotFound(t *testing.T) {
 // still accepted. An empty list after a failed read would hide every key the
 // user still has, so the field is left out instead.
 func TestWebAuthnDeleteOmitsTheRemainingKeysWhenItCannotListThem(t *testing.T) {
-	response, _ := deleteWebAuthnCredential(t, &mfaEventDB{})
+	response, _ := deleteWebAuthnCredential(t, &mfaEventDB{keyRemains: true})
 	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
 	require.Contains(t, response.Body.String(), `"remaining_credential_ids":[]`, "control: a readable empty list is sent")
 
-	response, _ = deleteWebAuthnCredential(t, &mfaEventDB{},
+	response, _ = deleteWebAuthnCredential(t, &mfaEventDB{keyRemains: true},
 		scriptedAnswer{match: "SELECT credential_id FROM user_mfa_webauthn", err: errReadFailed})
 	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
 	require.NotContains(t, response.Body.String(), "remaining_credential_ids")
@@ -1587,7 +1587,7 @@ func TestTOTPSetupFailsWhenItCannotCheckExistingEnrollment(t *testing.T) {
 func TestTOTPSetupFailsWhenItCannotReadTheAccountEmail(t *testing.T) {
 	h, _ := scriptedHandler(t, &mfaEventDB{passwordHash: correctPasswordHash(t)}, "test",
 		scriptedAnswer{match: "SELECT confirmed FROM user_mfa_totp", noRows: true},
-		scriptedAnswer{match: "SELECT email FROM users", err: errReadFailed})
+		scriptedAnswer{match: "SELECT email, username FROM users", err: errReadFailed})
 	c, response := enrollRequest("/api/v1/auth/mfa/totp/setup", `{"password":"correct"}`, "session-a")
 
 	h.TOTPSetup(c)
@@ -1599,7 +1599,7 @@ func TestTOTPSetupFailsWhenItCannotReadTheAccountEmail(t *testing.T) {
 func TestTOTPSetupFailsWhenItCannotStoreTheSecret(t *testing.T) {
 	h, _ := scriptedHandler(t, &mfaEventDB{passwordHash: correctPasswordHash(t), failFirstExec: true}, "test",
 		scriptedAnswer{match: "SELECT confirmed FROM user_mfa_totp", noRows: true},
-		scriptedAnswer{match: "SELECT email FROM users", values: []driver.Value{"fixture@example.test"}})
+		scriptedAnswer{match: "SELECT email, username FROM users", values: []driver.Value{"fixture@example.test", "user-fixture"}})
 	h.keyring = testKeyring(t)
 	c, response := enrollRequest("/api/v1/auth/mfa/totp/setup", `{"password":"correct"}`, "session-a")
 
@@ -2451,6 +2451,9 @@ func (h *cmdBarrierHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
 	return func(ctx context.Context, cmd redis.Cmder) error {
 		if args := cmd.Args(); cmd.Name() == h.cmdName && len(args) > 1 {
 			if key, ok := args[1].(string); ok && strings.HasPrefix(key, h.prefix) {
+				// Run the command first: a caller released before its own command ran
+				// could still see what a faster caller wrote after the barrier.
+				cmdErr := next(ctx, cmd)
 				if h.arrived.Add(1) >= h.n {
 					h.once.Do(func() { close(h.ready) })
 				}
@@ -2458,6 +2461,7 @@ func (h *cmdBarrierHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
 				defer timer.Stop()
 				select {
 				case <-h.ready:
+					return cmdErr
 				case <-ctx.Done():
 					return ctx.Err()
 				case <-timer.C:

@@ -191,9 +191,12 @@ type SendMessageRequest struct {
 
 // UpdateMessageRequest represents a request to update a message.
 // Max content length is 65536 bytes (64 KiB) — matches SendMessageRequest.
+// The embedded stepup.Fields confirm an edit of a message past the edit grace
+// window when the delete-rate soft-lock has tripped.
 type UpdateMessageRequest struct {
 	Content    string `json:"content" binding:"required,min=1,max=65536"`
 	KeyVersion int    `json:"key_version" binding:"required,min=1"`
+	stepup.Fields
 }
 
 // isFKViolation returns true if the error is a PostgreSQL foreign key violation (23503).
@@ -1096,49 +1099,80 @@ func (h *Handler) loadSenderServerTag(ctx context.Context, userID string) *model
 	})
 }
 
+// messageUpdatePreflight is UpdateMessage's unlocked row read: the message's
+// placement plus the soft-lock's population inputs and whether the message is
+// old enough to count against the delete-rate soft-lock.
+type messageUpdatePreflight struct {
+	channelID    string
+	serverID     string
+	enforcing    bool
+	actorOwnRule bool
+	pastGrace    bool
+}
+
+// editSoftLock carries UpdateMessage's soft-lock gate and hit verdict into
+// updateMessageCiphertext.
+type editSoftLock struct {
+	gate    softLockGate
+	verdict stepup.SoftLockVerdict
+}
+
+// updateTargetQuery joins servers for the enforcement flag and reads the
+// actor's own-rule setting and whether the message is past the edit grace
+// window. None of those inputs are consulted before the permission checks (I7).
+const updateTargetQuery = `
+	SELECT m.user_id, m.type, m.channel_id, c.server_id, c.is_nsfw,
+	       s.enforce_mfa_dangerous_actions,
+	       COALESCE((SELECT ps.require_auth_before_purge FROM privacy_settings ps WHERE ps.user_id = $2), TRUE),
+	       m.created_at <= NOW() - make_interval(secs => $3)
+	FROM messages m
+	INNER JOIN channels c ON c.id = m.channel_id
+	INNER JOIN servers s ON s.id = c.server_id
+	WHERE m.id = $1`
+
 // authorizeMessageUpdate resolves the message's channel and verifies that the
 // caller may edit their own message. On failure it writes the HTTP response.
-func (h *Handler) authorizeMessageUpdate(c *gin.Context, messageID, userID string) (string, bool) {
-	var authorID, channelID, serverID string
+func (h *Handler) authorizeMessageUpdate(c *gin.Context, messageID, userID string) (messageUpdatePreflight, bool) {
+	var authorID, messageType string
 	var isNSFW bool
-	authorQuery := `
-		SELECT m.user_id, m.channel_id, c.server_id, c.is_nsfw
-		FROM messages m
-		INNER JOIN channels c ON c.id = m.channel_id
-		WHERE m.id = $1`
+	var preflight messageUpdatePreflight
+	graceSecs := int(stepup.EditSoftLockGraceWindow / time.Second)
 
-	err := h.db.QueryRow(authorQuery, messageID).Scan(&authorID, &channelID, &serverID, &isNSFW)
+	err := h.db.QueryRow(updateTargetQuery, messageID, userID, graceSecs).Scan(
+		&authorID, &messageType, &preflight.channelID, &preflight.serverID, &isNSFW,
+		&preflight.enforcing, &preflight.actorOwnRule, &preflight.pastGrace,
+	)
 	if err == sql.ErrNoRows {
 		c.JSON(http.StatusNotFound, gin.H{"error": errMsgMessageNotFound})
-		return "", false
+		return messageUpdatePreflight{}, false
 	} else if err != nil {
 		h.log.Error("Failed to check message author", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedUpdateMessage})
-		return "", false
+		return messageUpdatePreflight{}, false
 	}
 
-	if authorID != userID {
+	if authorID != userID || messageType != "user" {
 		c.JSON(http.StatusForbidden, gin.H{"error": "You can only edit your own messages"})
-		return "", false
+		return messageUpdatePreflight{}, false
 	}
 
 	hasManageOwn, permErr := h.resolver.HasPermission(
-		c.Request.Context(), serverID, userID, channelID, rbac.PermManageOwnMessages,
+		c.Request.Context(), preflight.serverID, userID, preflight.channelID, rbac.PermManageOwnMessages,
 	)
 	if permErr != nil {
 		h.log.Error("Failed to check PermManageOwnMessages", "error", permErr)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedCheckPerms})
-		return "", false
+		return messageUpdatePreflight{}, false
 	}
 	if !hasManageOwn {
 		c.JSON(http.StatusForbidden, gin.H{"error": errMsgInsufficientPermsLower})
-		return "", false
+		return messageUpdatePreflight{}, false
 	}
 	if !h.enforceChannelNSFWAccess(c, h.db, userID, isNSFW, errMsgFailedUpdateMessage) {
-		return "", false
+		return messageUpdatePreflight{}, false
 	}
 
-	return channelID, true
+	return preflight, true
 }
 
 // lockOwnMessageForEditTx locks the message FOR SHARE in channelID and checks
@@ -1168,16 +1202,19 @@ func (h *Handler) lockOwnMessageForEditTx(c *gin.Context, tx *sql.Tx, messageID,
 	return true
 }
 
-// updateMessageCiphertext serializes the epoch check and ciphertext update.
-// On failure it writes the HTTP response and returns false.
+// updateMessageCiphertext serializes the soft-lock confirmation (when over
+// threshold), epoch check, and ciphertext update. On failure it writes the
+// HTTP response and returns false.
 func (h *Handler) updateMessageCiphertext(
 	c *gin.Context,
 	messageID, _, userID string,
 	req UpdateMessageRequest,
+	sl editSoftLock,
 ) (models.Message, bool) {
+	ctx := c.Request.Context()
 	// Serialize the ledger check and edit against every revocation insert.
 	// READ COMMITTED gives the check below a fresh snapshot after a lock wait.
-	tx, err := h.db.BeginTx(c.Request.Context(), &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	tx, err := h.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		h.log.Error("Failed to begin message update", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedUpdateMessage})
@@ -1188,6 +1225,20 @@ func (h *Handler) updateMessageCiphertext(
 			h.log.Error("Failed to rollback message update", "error", rbErr)
 		}
 	}()
+
+	var confirmation softLockResult
+	if sl.verdict.Over {
+		// First, before lockChannelMessageMutationTx so lock order matches
+		// DeleteMessage: users -> servers -> channels -> server_members -> messages.
+		if confirmation, err = h.confirmSoftLockTx(ctx, tx, sl.gate); err != nil {
+			if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) {
+				h.log.Error("Failed to rollback message update", "error", rbErr)
+			}
+			h.refundBusyStepUp(ctx, err, &deleteAdmission{gate: sl.gate, mode: confirmOverThreshold})
+			h.respondSoftLockError(c, err, sl.verdict.RetryAfter, errMsgMessageNotFound, errMsgFailedUpdateMessage)
+			return models.Message{}, false
+		}
+	}
 
 	// The shared fence takes the users row (credential guard) before the channel
 	// parent, matching membership removal and preventing the user↔channel
@@ -1251,6 +1302,9 @@ func (h *Handler) updateMessageCiphertext(
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedUpdateMessage})
 		return models.Message{}, false
 	}
+	if sl.verdict.Over {
+		h.settleSoftLock(ctx, sl.gate, confirmation, true)
+	}
 
 	return message, true
 }
@@ -1259,6 +1313,7 @@ func (h *Handler) updateMessageCiphertext(
 func (h *Handler) UpdateMessage(c *gin.Context) {
 	userID := c.GetString("user_id")
 	messageID := c.Param("id")
+	ctx := c.Request.Context()
 
 	// Validate message ID
 	if _, err := uuid.Parse(messageID); err != nil {
@@ -1271,8 +1326,13 @@ func (h *Handler) UpdateMessage(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgInvalidRequestBody})
 		return
 	}
+	input, stepErr := req.Input()
+	if stepErr != nil {
+		stepErr.Write(c)
+		return
+	}
 
-	channelID, authorized := h.authorizeMessageUpdate(c, messageID, userID)
+	preflight, authorized := h.authorizeMessageUpdate(c, messageID, userID)
 	if !authorized {
 		return
 	}
@@ -1281,7 +1341,26 @@ func (h *Handler) UpdateMessage(c *gin.Context) {
 		return
 	}
 
-	message, updated := h.updateMessageCiphertext(c, messageID, channelID, userID, req)
+	var sl editSoftLock
+	if preflight.pastGrace {
+		sl.gate = softLockGate{
+			userID:    userID,
+			serverID:  preflight.serverID,
+			enforcing: preflight.enforcing,
+			ownRule:   preflight.actorOwnRule,
+			purpose:   stepup.PurposeMessageEdit,
+			input:     input,
+			epoch:     middleware.TokenCredentialEpoch(c),
+		}
+		var ok bool
+		sl.verdict, ok = h.chargeMessageDelete(ctx, c, &sl.gate)
+		if !ok {
+			return
+		}
+		h.runBeforeSoftLockConfirmHook()
+	}
+
+	message, updated := h.updateMessageCiphertext(c, messageID, preflight.channelID, userID, req, sl)
 	if !updated {
 		return
 	}

@@ -145,7 +145,13 @@ jobs:
             printf 'MINIO_ROOT_USER=%s\n' "$MINIO_ROOT_USER"
             printf 'MINIO_ROOT_PASSWORD=%s\n' "$MINIO_ROOT_PASSWORD"
             printf 'PUBLIC_IP=%s\n' "$PUBLIC_IP"
+            printf 'NATS_CERTS_DIR=%s\n' "$RUNNER_TEMP/nats"
           } > .env
+          # The broker requires NKeys and mutual TLS. The installer's own helper
+          # writes them to .env and gives each key file the uid of the container
+          # that reads it, so it needs root. Nothing is printed.
+          chmod 600 .env
+          sudo bash infrastructure/deploy/selfhost-nats-credentials.sh ensure "$PWD/.env"
 
       - name: Bring up ephemeral API stack (CONCORD_ENV=test)
         # Naming control-plane starts only it + its depends_on chain
@@ -198,6 +204,7 @@ jobs:
           REG_BODY=$(jq -n \
             --arg u "$SCAN_USER" --arg e "$EMAIL" --arg p "$PASSWORD" --arg k "$B64_STUB" --arg s "$KDF_SALT" \
             '{username:$u, email:$e, password:$p, age_confirmation:true,
+              terms_accepted:true, privacy_accepted:true,
               public_key:$k, wrapped_private_key:$k, key_derivation_salt:$s}')
           REG=$(curl -fsS -X POST http://localhost:8080/api/v1/auth/register \
             -H 'Content-Type: application/json' -d "$REG_BODY")
@@ -270,8 +277,9 @@ jobs:
         # with a 2xx. The control-plane request log is the ground truth:
         # GET /api/v1/servers is only ever hit by ZAP (requestor job +
         # OpenAPI import) — the workflow's own curl used /users/me — so a
-        # status=200 line here proves the replacer-injected JWT worked
-        # inside the scanner. Tolerates both slog text and JSON handlers.
+        # 2xx line here proves the replacer-injected JWT worked inside the
+        # scanner. The log records only a status class; the plan's requestor
+        # job checks for the exact 200. Tolerates slog text and JSON handlers.
         run: |
           set -euo pipefail
           # Capture the logs into a variable BEFORE grepping. Piping
@@ -287,11 +295,11 @@ jobs:
           LOGS=$(docker compose $COMPOSE_FILES logs control-plane 2>&1 || true)
           HITS=$(printf '%s\n' "$LOGS" \
             | grep -E '(path=/api/v1/servers|"path":"/api/v1/servers")' \
-            | grep -cE '(status=200|"status":200)' || true)
+            | grep -cE '(status_class=2xx|"status_class":"2xx")' || true)
           if [ "${HITS:-0}" -gt 0 ]; then
-            echo "Authenticated scan coverage proven: ZAP exercised GET /api/v1/servers → 200 (${HITS} hit(s))"
+            echo "Authenticated scan coverage proven: ZAP reached /api/v1/servers → 2xx (${HITS} hit(s))"
           else
-            echo "::error::no 200 on GET /api/v1/servers in control-plane logs — the replacer JWT did not reach the scanner traffic"
+            echo "::error::no 2xx on /api/v1/servers in control-plane logs — the replacer JWT did not reach the scanner traffic"
             exit 1
           fi
 

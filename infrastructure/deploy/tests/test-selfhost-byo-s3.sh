@@ -88,14 +88,16 @@ except ImportError:
 # media-plane restatement of CONTROL_PLANE_URL/JWT_SECRET/PORT for the colours,
 # the control-plane 8080 loopback-only publication (#275), the ten
 # optional control-plane phone MFA environment mappings (#616), the
-# UPLOAD_MAX_SIZE mapping without a default (#797), and the signup MFA gate and
-# legal/mobile policy URL environment mappings (#110).
+# UPLOAD_MAX_SIZE mapping without a default (#797), the signup MFA gate and
+# legal/mobile policy URL environment mappings (#110), and the service
+# descriptor / client compatibility floor environment mappings (#112). The base
+# file sets no default for the email and age policies, so a SaaS-type stack starts.
 # The base includes broker credentials. Both files pass through the collection limit flag.
 # Keep explicit digests so source
 # changes require baseline review. Snapshot all inputs to detect test-side mutations.
 SOURCE_HASHES = {
-    "docker-compose.yml": "".join(('22f2b474', '24725e77', '74f8bc9e', 'b05d8e84', '0a651474', '6b30c5b7', 'a2a32ce6', '549ebe48')),
-    "docker-compose.production.yml": "".join(('d0fd8c91', '6d2ecda3', 'b92bf8b2', '6bffb792', 'b6dabecd', 'd3f41402', '1f6c00e0', '7ff2550c')),
+    "docker-compose.yml": "".join(('e9cc76cd', '70c53dd1', '94acfff7', '919867d7', '7d2ef156', '2c1ab73c', '9536e9f5', 'd291997e')),
+    "docker-compose.production.yml": "".join(('1e0088e6', '32cbb58c', '4389d376', 'df325782', '48a023ec', '21897205', 'e381832b', 'e0ca3613')),
 }
 SOURCE_FILES = tuple(SOURCE_HASHES) + ("docker-compose.selfhost.yml",)
 if not check("all shared Compose source inputs are available",

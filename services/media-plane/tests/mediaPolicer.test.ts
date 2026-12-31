@@ -340,6 +340,8 @@ class Sim {
   nowMs = T0;
   rtpBytes = 0;
   rtxBytes = 0;
+  transportId = TRANSPORT;
+  transportCreatedAtMs = T0;
   readonly producers = new Map<string, SimProducer>();
 
   constructor(readonly caps: ParticipantCaps = FREE_CAPS) {}
@@ -405,8 +407,8 @@ class Sim {
       roomId: ROOM,
       userId: USER,
       caps: this.caps,
-      sendTransportId: TRANSPORT,
-      sendTransportCreatedAtMs: T0,
+      sendTransportId: this.transportId,
+      sendTransportCreatedAtMs: this.transportCreatedAtMs,
       rtpBytesReceived: this.rtpBytes,
       rtxBytesReceived: this.rtxBytes,
       producers: [...this.producers.values()].map((p) => ({
@@ -432,7 +434,7 @@ class Sim {
         {
           roomId: ROOM,
           userId: USER,
-          sendTransportId: TRANSPORT,
+          sendTransportId: this.transportId,
           producerIds: [...this.producers.keys()],
         },
       ],
@@ -442,6 +444,14 @@ class Sim {
   /** The participant is in no room this tick (left, or between leave and rejoin). */
   tickAbsent(): ObserveResult {
     return this.policer.observe({ nowMs: this.nowMs, readings: [], failed: [] });
+  }
+
+  /** Leave and rejoin: a new send transport, whose counters start from zero. */
+  rejoin(): void {
+    this.transportId = `${this.transportId}-next`;
+    this.transportCreatedAtMs = this.nowMs;
+    this.rtpBytes = 0;
+    this.rtxBytes = 0;
   }
 
   /** Client-initiated close: RoomManager.closeProducerFromClient hands over the last counters. */
@@ -800,6 +810,85 @@ describe('MediaPolicer — padding-only bandwidth probes', () => {
     sim.probe('mic-1', 1_500, 275);
     sim.closeFromClient('mic-1');
     expect(sim.tickAbsent().trips).toEqual([]);
+  });
+
+  it('credits probes when the client closes its mic, leaves and rejoins before the next tick', () => {
+    const sim = new Sim();
+    sim.add('mic-1', 'audio', 'mic');
+    expect(sim.drive(POLICER_INTERVAL_MS, [stockMic])).toEqual([]);
+    sim.probe('mic-1', 1_500, 275);
+    sim.advance(4_000, [stockMic]);
+    sim.closeFromClient('mic-1');
+    sim.rejoin();
+    sim.add('mic-2', 'audio', 'mic', { ssrcs: [2] });
+    sim.advance(1_000, [{ ...stockMic, id: 'mic-2' }]);
+    expect(sim.tick().trips).toEqual([]);
+  });
+
+  it('credits probes on a first mic when a camera closed on the transport before it', () => {
+    const sim = new Sim();
+    sim.add('cam-1', 'video', 'camera', { ssrcs: [2] });
+    sim.advance(2_000, [{ id: 'cam-1', bps: 2_000_000, pps: 250 }]);
+    sim.closeFromClient('cam-1');
+    sim.rejoin();
+    sim.add('mic-1', 'audio', 'mic');
+    sim.probe('mic-1', 1_500, 275);
+    sim.advance(3_000, [stockMic]);
+    expect(sim.tick().trips).toEqual([]);
+  });
+
+  it('credits a mic in full when screen audio closed on the transport before it', () => {
+    const sim = new Sim();
+    sim.add('sa-1', 'audio', 'screen-audio', { ssrcs: [2] });
+    sim.advance(2_000, [{ id: 'sa-1', bps: 200_000, pps: STOCK_MIC_PPS }]);
+    sim.closeFromClient('sa-1');
+    sim.rejoin();
+    sim.add('mic-1', 'audio', 'mic');
+    sim.probe('mic-1', 900, 275);
+    sim.advance(3_000, [stockMic]);
+    expect(sim.tick().trips).toEqual([]);
+    expect(packetDebt(sim, 'mic')).toBe(0);
+  });
+
+  it('still trips a packet flood whose client rejoins inside every interval', () => {
+    const sim = new Sim();
+    const trips: PolicerTrip[] = [];
+    for (let i = 0; i < 6; i++) {
+      sim.add(`a-${i}`, 'audio', 'mic', { ssrcs: [1] });
+      sim.advance(1_000, [{ id: `a-${i}`, bps: 200_000, pps: 2_000 }]);
+      sim.closeFromClient(`a-${i}`);
+      sim.rejoin();
+      sim.add(`b-${i}`, 'audio', 'mic', { ssrcs: [2] });
+      sim.advance(4_000, [{ id: `b-${i}`, bps: 200_000, pps: 2_000 }]);
+      trips.push(...sim.tick().trips);
+      sim.closeFromClient(`b-${i}`);
+    }
+    expect(trips.map((trip) => trip.check)).toEqual(Array(6).fill('audio_pps'));
+  });
+
+  it('caps the credit of a client that rejoined at the probe ceiling', () => {
+    const sim = new Sim();
+    sim.add('mic-1', 'audio', 'mic');
+    sim.advance(1_000, [{ id: 'mic-1', bps: 88_000, pps: 700 }]);
+    sim.closeFromClient('mic-1');
+    sim.rejoin();
+    sim.add('mic-2', 'audio', 'mic', { ssrcs: [2] });
+    sim.probe('mic-2', 650 * 4, 283);
+    sim.advance(4_000, [{ ...stockMic, id: 'mic-2' }]);
+    expect(sim.tick().trips).toEqual([]);
+    expect(packetDebt(sim, 'mic')).toBeCloseTo((700 - 600 - 75) * 5);
+  });
+
+  it('gives a rejoin no credit for a transport that left without a final sample', () => {
+    const sim = new Sim();
+    sim.add('mic-1', 'audio', 'mic');
+    expect(sim.drive(POLICER_INTERVAL_MS, [stockMic])).toEqual([]);
+    sim.advance(3_000, [stockMic]);
+    sim.producers.clear();
+    sim.rejoin();
+    sim.add('mic-2', 'audio', 'mic', { ssrcs: [2] });
+    sim.advance(2_000, [{ id: 'mic-2', bps: 480_000, pps: 1_500 }]);
+    expect(sim.tick().trips.map((trip) => trip.check)).toEqual(['audio_pps']);
   });
 
   it('still trips a packet flood whose client closes its mic and leaves', () => {

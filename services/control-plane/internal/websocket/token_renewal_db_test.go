@@ -16,6 +16,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/mfa"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/middleware"
 	dbtest "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/config"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 )
 
@@ -38,6 +39,34 @@ func TestRenewalFamilyAuthority_DB(t *testing.T) {
 	r.terminal(t)
 	_, err = r.h.validateAccessToken(context.Background(), token)
 	require.Error(t, err)
+}
+
+// WebSocket admission applies the same email policy as the HTTP routes.
+func TestValidateAccessToken_EmailPolicy(t *testing.T) {
+	r := loginFamilyRig(t)
+	token := func(hasEmail bool) string {
+		signed, err := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
+			"user_id": r.user.String(), "sid": r.sid.String(), "cred_epoch": "", "iss": middleware.AccessTokenIssuer,
+			"email_verified": false, "has_email": hasEmail, "exp": r.expiry.Unix(), "iat": time.Now().Unix(),
+		}).SignedString([]byte(loginFamilySocketSecret))
+		require.NoError(t, err)
+		return signed
+	}
+	for _, tc := range []struct {
+		policy         string
+		hasEmail, want bool
+	}{
+		{"", false, false}, // unwired means required
+		{config.EmailPolicyRequired, false, false},
+		{config.EmailPolicyOptional, false, true},
+		{config.EmailPolicyOptional, true, false},
+		{config.EmailPolicyDisabled, false, true},
+		{config.EmailPolicyDisabled, true, true},
+	} {
+		r.h.SetEmailPolicy(tc.policy)
+		_, err := r.h.validateAccessToken(context.Background(), token(tc.hasEmail))
+		assert.Equal(t, tc.want, err == nil, "policy=%q hasEmail=%v err=%v", tc.policy, tc.hasEmail, err)
+	}
 }
 
 func renewalValidatorHandler(t *testing.T) (*Handler, string) {

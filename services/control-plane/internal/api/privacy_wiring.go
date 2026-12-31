@@ -34,6 +34,8 @@ type erasureClearWiring struct {
 type erasureStepUpWiring struct {
 	mfaVerifier stepup.MFATxCodeVerifier
 	emailSender *email.Service
+	// emailDisabled means this deployment sends no email at all.
+	emailDisabled bool
 }
 
 // buildPrivacyHandler constructs the privacy handler wired to the
@@ -75,7 +77,10 @@ func buildPrivacyHandler(
 		account.SetChannelDeletedBroadcaster(erasureChannelDeletedBroadcaster(hub, log))
 	}
 	handler := privacy.NewHandler(account, redisClient, log)
-	handler.SetErasureEmailSender(stepUp.emailSender)
+	if stepUp.emailSender != nil { // a nil *email.Service in the interface would not read as nil
+		handler.SetErasureEmailSender(stepUp.emailSender)
+	}
+	handler.SetEmailDisabled(stepUp.emailDisabled)
 	handler.SetOwnedServersDB(db)
 	return handler, account
 }

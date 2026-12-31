@@ -167,7 +167,7 @@ func generateRecoveryTokenWithProofExpiry(userID, verifiedFactor string, jwtSecr
 
 // isRecoveryFactor reports whether factor is one a recovery verifier proves.
 func isRecoveryFactor(factor string) bool {
-	return factor == "email" || factor == "totp" || factor == "webauthn" || factor == "sms"
+	return factor == "email" || factor == "totp" || factor == "webauthn" || factor == "sms" || factor == "local_admin_token"
 }
 
 // generateChallengeTokenWithTTL creates a purpose-bound JWT with a configurable TTL.

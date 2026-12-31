@@ -16,8 +16,10 @@ import (
 // MaxKeyLen), which writes the file; the legacy TURN_SECRET path is not
 // affected by them.
 const (
-	managedKeyMinLen = 43
-	managedKeyMaxLen = 127 // turn_secret.value is varchar(127)
+	managedKeyMinLen           = 43
+	managedKeyMaxLen           = 127 // turn_secret.value is varchar(127)
+	defaultTURNCredentialTTL   = 6 * time.Hour
+	turnCredentialExpiryBucket = time.Hour
 )
 
 // TURNCredentials holds time-limited HMAC credentials for coturn.
@@ -37,14 +39,14 @@ type ICEServer struct {
 // use-auth-secret mode. Managed admissions use ICEServersChecked instead. The
 // username encodes the expiry timestamp and user ID; the credential is an
 // HMAC-SHA1 of the username using the shared secret.
-// Credentials are valid for the specified TTL (typically 24h — generous because
-// coturn checks at relay-allocation time, not mid-stream).
+// Credentials are valid for the specified TTL (default 6h, quantized to 1h
+// expiry buckets so repeated joins reuse the same username).
 func (c *Config) GenerateTURNCredentials(userID string, ttl time.Duration) TURNCredentials {
 	return generateTURNCredentials(c.TURNSecret, userID, ttl)
 }
 
 func generateTURNCredentials(secret, userID string, ttl time.Duration) TURNCredentials {
-	expiry := time.Now().Add(ttl).Unix()
+	expiry := bucketedTURNExpiry(time.Now(), ttl)
 	username := fmt.Sprintf("%d:%s", expiry, userID)
 
 	mac := hmac.New(sha1.New, []byte(secret))
@@ -55,6 +57,20 @@ func generateTURNCredentials(secret, userID string, ttl time.Duration) TURNCrede
 		Username:   username,
 		Credential: credential,
 	}
+}
+
+// bucketedTURNExpiry quantizes expiries of at least one hour up to the next
+// hour boundary so repeated joins by the same user share one TURN REST
+// username while keeping at least ttl of remaining lifetime. The coturn
+// user-quota does not depend on this: coturn drops the expiry and counts
+// allocations per user ID.
+func bucketedTURNExpiry(now time.Time, ttl time.Duration) int64 {
+	raw := now.Add(ttl).Unix()
+	if ttl < turnCredentialExpiryBucket {
+		return raw
+	}
+	bucket := int64(turnCredentialExpiryBucket / time.Second)
+	return ((raw + bucket - 1) / bucket) * bucket
 }
 
 // ICEServers is the legacy static-key path. Voice join handlers use
@@ -121,7 +137,7 @@ func (c *Config) iceServersForSecret(userID, secret string) []ICEServer {
 		}
 	}
 
-	creds := generateTURNCredentials(secret, userID, 24*time.Hour)
+	creds := generateTURNCredentials(secret, userID, defaultTURNCredentialTTL)
 
 	return []ICEServer{
 		{URLs: fmt.Sprintf("stun:%s:3478", c.TURNServerHost)},

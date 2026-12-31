@@ -112,8 +112,9 @@ After a successful restore, re-apply each such change that you know of, starting
    If the media-plane start times out, [check Docker state and media readiness](selfhost-quickstart.md#check-media-startup) before you retry. Keep the recovery checkpoint until all checks pass.
 
 6. Verify the recovered schema is clean and matches the expected release. Check the restored database records and object readback, healthy control and media planes, and TURN TLS. Verify that the restored voice transport matches the captured receipt and that an unexpired former access token and its refresh token are rejected. Verify a fresh sign-in separately.
+7. If you set up an account-key authority after this backup was made, record its realm before you run `authority init` or `authority upgrade` again. The new authority has other keys, and apps would read the old realm with new keys as an attack. Use the realm that the setup printed: `docker compose … exec -T postgres psql -U concord -d concord -c "INSERT INTO authority_realms (realm_id) VALUES ('REALM') ON CONFLICT DO NOTHING"`. `concord-selfhost up` records it for you only while the finished authority is still in its directory on this host. If you removed that directory, or moved to a new host, run the command yourself.
 
-A restore on an existing host also needs the broker state that matches the database snapshot. For a migration-bearing downgrade, restore into a fresh database with the matched role and broker setup above. A successful in-place import can leave newer schema objects behind, and a newer dependency can make `pg_restore --clean` fail.
+A restore on an existing host also needs step 7 if you removed the authority's directory, and the broker state that matches the database snapshot. For a migration-bearing downgrade, restore into a fresh database with the matched role and broker setup above. A successful in-place import can leave newer schema objects behind, and a newer dependency can make `pg_restore --clean` fail.
 
 ### When restore fails partway
 
@@ -265,7 +266,7 @@ The self-host image ships no `migrate` binary. The self-host Compose overlay rem
 
 This loses every change made after those captures, including every "any rank" setting. The next upgrade finds no saved flags. So it again gives "Move any rank" to every role that has Move Members. Clear it again on any role that should not have it.
 
-Operators who run `cmd/migrate` from a source tree can roll back in place. The command must reach the Postgres server, and `DATABASE_URL` must point to it. These steps roll back only to a release whose latest migration is 000209 or higher. The published v0.4.0 is the first such release. Run `git fetch --tags --force`, because the `v0.4.0` tag was moved. Then check out the older release again. A fetch does not change a checkout that already exists. Its highest `.up.sql` in `services/control-plane/migrations` must be 209 or higher.
+Operators who run `cmd/migrate` from a source tree can roll back in place. The command must reach the Postgres server, and `DATABASE_URL` must point to it. These steps roll back only to a release whose latest migration is 000209 or higher. After the first account with the new sign-in, they cannot reach a release below 000289: see [Migration 000289](#migration-000289-sign-in-without-the-password). The published v0.4.0 is the first such release. Run `git fetch --tags --force`, because the `v0.4.0` tag was moved. Then check out the older release again. A fetch does not change a checkout that already exists. Its highest `.up.sql` in `services/control-plane/migrations` must be 209 or higher.
 
 The 000206 and 000208 downs refuse if a message exists, or if one was stored or deleted after 000206 ran. The 000206 down also refuses once the message ID reservation backfill has run. To reach a release older than 000209, recover it in a fresh database as above. This rollback is stop-start too:
 
@@ -363,3 +364,14 @@ The rollback discards everything users did on the new release. As the deploy use
 To update again later, run the update as before. `init-secrets` reuses the existing `.env.pre-db-roles` and secret files.
 
 Delete `.env.pre-db-roles` and the NATS copy once you no longer need to roll back. Keep `/etc/concord-db/secrets` for as long as the install runs.
+
+### Migration 000289 (sign-in without the password)
+
+From 000289 on, the server creates accounts whose sign-in never sends the password. An older server cannot sign those accounts in, so it refuses to start on this schema. The migration changes no data, and the control plane applies it when it boots. Stop every older control plane first, and do not apply it by hand while one still runs.
+
+The down refuses while an account or an unfinished sign-up uses the new sign-in, with `cannot roll back while an account or a pending sign-up has a split credential`. It changes nothing then, but leaves the version below 289 recorded dirty. Force 289, never the lower version, which would let an older server start. Then:
+
+- If an account uses the new sign-in, no in-place rollback to a release below 000289 exists. Start this release again. Or recover the prior release in a fresh database from the captures made before the update, as in the 000211 notes. That loses every account and every change made after the captures, the moves to the new sign-in included.
+- If only unfinished sign-ups block it, delete the expired ones with `DELETE FROM pending_registrations WHERE expires_at < NOW();`, and run the down again. A sign-up is valid for a short time, so with the control plane stopped the others expire soon.
+
+A self-host install has no `migrate` binary, so it cannot run the down or the force steps. It starts this release again, or recovers the prior release in a fresh database.

@@ -70,7 +70,6 @@ func (u *User) addOptionalProfileFields(result map[string]interface{}) {
 func (u *User) PublicUser(usernameChangeIntervalMonths int) map[string]interface{} {
 	result := map[string]interface{}{
 		"id":                 u.ID,
-		"email":              u.Email,
 		"username":           u.Username,
 		"email_verified":     u.EmailVerified,
 		"mfa_setup_required": u.MFASetupRequired,
@@ -78,6 +77,9 @@ func (u *User) PublicUser(usernameChangeIntervalMonths int) map[string]interface
 		"links":              json.RawMessage("[]"),
 		"badge_server_id":    u.BadgeServerID,
 		"server_tag":         u.ServerTag,
+	}
+	if u.Email != "" {
+		result["email"] = u.Email
 	}
 	u.addOptionalProfileFields(result)
 	if u.UsernameChangedAt != nil {
@@ -124,7 +126,7 @@ type UserKeys struct {
 	WrappedPrivateKey []byte    `json:"-" db:"wrapped_private_key"` // Never send directly
 	KeyDerivationSalt []byte    `json:"-" db:"key_derivation_salt"` // Never send directly
 	KeyVersion        int       `json:"key_version" db:"key_version"`
-	KeyDerivationAlg  string    `json:"key_derivation_alg" db:"key_derivation_alg"` // "pbkdf2" or "argon2id"
+	KeyDerivationAlg  string    `json:"key_derivation_alg" db:"key_derivation_alg"` // "argon2id" or "split-auth-wrap-v1"; old rows can hold "pbkdf2"
 	CreatedAt         time.Time `json:"created_at" db:"created_at"`
 	UpdatedAt         time.Time `json:"updated_at" db:"updated_at"`
 }

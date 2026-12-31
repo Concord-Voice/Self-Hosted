@@ -1776,6 +1776,7 @@ _up_media_plane() {
   voice_native_paths || return 1
   VOICE_NATIVE_MEDIA_ARTIFACT="$(python3 "$PROJECT_ROOT/infrastructure/deploy/voice-boot-containment.py" stage-native \
     --source "$PROJECT_ROOT/services/media-plane" --destination "$VOICE_NATIVE_MEDIA_RUNTIME" --kind media)" || return 1
+  ENVIRONMENT="${ENVIRONMENT:-development}" \
   NATS_URL=tls://127.0.0.1:4222 \
   NATS_NKEY_SEED="$DEV_NATS_MEDIA_PLANE_NKEY_SEED" \
   NATS_TLS_CA_FILE="$DEV_NATS_CA_FILE" \

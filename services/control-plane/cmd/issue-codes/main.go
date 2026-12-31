@@ -213,13 +213,17 @@ func connectDB(databaseURL string) (*sql.DB, error) {
 // path writes nothing to out (the banner on errOut reports the destination).
 func emit(out, errOut io.Writer, codes []redemption.IssuedCode, csvPath, batchID, grantKind string) error {
 	if csvPath != "" {
-		f, err := os.Create(csvPath) //nolint:gosec // operator-supplied path, operator-on-the-box trust
+		f, err := os.OpenFile(csvPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600) //nolint:gosec // operator-supplied path, operator-on-the-box trust
 		if err != nil {
 			return fmt.Errorf("create csv %q: %w", csvPath, err)
 		}
-		defer func() { _ = f.Close() }()
 		if err := redemption.WriteCSV(f, codes, batchID, grantKind); err != nil {
+			_ = f.Close()
+			_ = os.Remove(csvPath) // remove partial plaintext output on failure
 			return err
+		}
+		if err := f.Close(); err != nil {
+			return fmt.Errorf("close csv %q: %w", csvPath, err)
 		}
 		// Best-effort destination report to stderr (non-actionable on failure).
 		_, _ = fmt.Fprintf(errOut, "Wrote %d code(s) to %s\n", len(codes), csvPath)

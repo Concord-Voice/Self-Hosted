@@ -87,6 +87,31 @@ var hideTableSQL = map[string]struct{ hidden, hide, restore string }{
 		hide:    `ALTER TABLE pending_key_requests RENAME TO pending_key_requests_hidden_for_test`,
 		restore: `ALTER TABLE pending_key_requests_hidden_for_test RENAME TO pending_key_requests`,
 	},
+	"account_key_bindings": {
+		hidden:  "account_key_bindings_hidden_for_test",
+		hide:    `ALTER TABLE account_key_bindings RENAME TO account_key_bindings_hidden_for_test`,
+		restore: `ALTER TABLE account_key_bindings_hidden_for_test RENAME TO account_key_bindings`,
+	},
+	"credential_upgrade_tickets": {
+		hidden:  "credential_upgrade_tickets_hidden_for_test",
+		hide:    `ALTER TABLE credential_upgrade_tickets RENAME TO credential_upgrade_tickets_hidden_for_test`,
+		restore: `ALTER TABLE credential_upgrade_tickets_hidden_for_test RENAME TO credential_upgrade_tickets`,
+	},
+	"pending_registrations": {
+		hidden:  "pending_registrations_hidden_for_test",
+		hide:    `ALTER TABLE pending_registrations RENAME TO pending_registrations_hidden_for_test`,
+		restore: `ALTER TABLE pending_registrations_hidden_for_test RENAME TO pending_registrations`,
+	},
+	"server_identity": {
+		hidden:  "server_identity_hidden_for_test",
+		hide:    `ALTER TABLE server_identity RENAME TO server_identity_hidden_for_test`,
+		restore: `ALTER TABLE server_identity_hidden_for_test RENAME TO server_identity`,
+	},
+	"user_preferences": {
+		hidden:  "user_preferences_hidden_for_test",
+		hide:    `ALTER TABLE user_preferences RENAME TO user_preferences_hidden_for_test`,
+		restore: `ALTER TABLE user_preferences_hidden_for_test RENAME TO user_preferences`,
+	},
 }
 
 // HideTable renames table so statements on it fail. The returned restore is

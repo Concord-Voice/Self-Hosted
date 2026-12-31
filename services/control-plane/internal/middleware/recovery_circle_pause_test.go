@@ -5,7 +5,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/attestation"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/middleware"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
@@ -58,11 +60,26 @@ func TestRecoveryCirclePauseMiddleware(t *testing.T) {
 func TestRecoveryCirclePausePreservesEnabledAttestationParent(t *testing.T) {
 	rdb, cleanup := testhelpers.SetupTestRedis(t)
 	t.Cleanup(cleanup)
-	const userID = "pause-attested-user"
-	writeTokenWithUser(t, rdb, "attestation:pause-session:pause-machine", "pause-token", "0.2.7", userID)
+	const (
+		userID         = "pause-attested-user"
+		pauseSessionID = "00000000-0000-4000-8000-000000000301"
+		pauseMachineID = "11111111-1111-4111-8111-111111111301"
+	)
+	writeTokenRecord(t, rdb, pauseSessionID, attestation.TokenRecord{
+		Token:         "pause-token",
+		Version:       "0.2.7",
+		SpaVersion:    "20260529",
+		Platform:      attestation.PlatformMacOS,
+		MachineIDHash: attestation.HashMachineID(pauseMachineID),
+		IssuedAt:      time.Now(),
+		UserID:        attestation.HashUserID(userID),
+	})
 	router := gin.New()
-	router.GET("/paused", func(c *gin.Context) { c.Set("user_id", userID); c.Next() },
-		middleware.RequireAttestation(true, rdb, logger.NewWithWriter(io.Discard)), middleware.RecoveryCirclePaused)
+	router.GET("/paused", func(c *gin.Context) {
+		c.Set("user_id", userID)
+		c.Set("session_id", pauseSessionID)
+		c.Next()
+	}, middleware.RequireAttestation(true, rdb, logger.NewWithWriter(io.Discard)), middleware.RecoveryCirclePaused)
 	for _, tc := range []struct {
 		name, token, code string
 		status            int
@@ -74,8 +91,8 @@ func TestRecoveryCirclePausePreservesEnabledAttestationParent(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			req := httptest.NewRequest(http.MethodGet, "/paused", nil)
 			req.Header.Set("X-Attestation-Token", tc.token)
-			req.Header.Set("X-Session-ID", "pause-session")
-			req.Header.Set("X-Machine-Id", "pause-machine")
+			req.Header.Set("X-Session-ID", pauseSessionID)
+			req.Header.Set("X-Machine-Id", pauseMachineID)
 			w := httptest.NewRecorder()
 			router.ServeHTTP(w, req)
 			assert.Equal(t, tc.status, w.Code, "enabled attestation must retain refusal authority before the pause")

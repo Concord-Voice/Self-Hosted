@@ -485,10 +485,9 @@ func TestDeleteGroupDataFailsClosedAboveTheSubjectBound(t *testing.T) {
 }
 
 // The bound is checked BEFORE the unwired-rail branch, and only this test can
-// see that. On the WIRED path the rail enforces its own identical bound, so a
-// test there passes with the handler's check deleted; on an UNWIRED replica
-// nothing else is looking, and without the handler's check an oversized call is
-// deleted with every obligation dropped on the floor.
+// see that. On an UNWIRED replica nothing else is looking: the rail, whose own
+// bound is higher, does not run, and without the handler's check an oversized
+// call is deleted with every obligation dropped on the floor.
 func TestDeleteGroupDataFailsClosedAboveTheBoundWithNoRail(t *testing.T) {
 	db, _ := dbtest.SetupTestDB(t)
 	convID, _ := seedGroupCallWithParticipants(t, db, maxGroupVoiceCandidates+1)
@@ -599,6 +598,9 @@ func TestDeleteGroupDataReapsConversationAttachmentAfterCommit(t *testing.T) {
 	recorder.ctx.Params = gin.Params{{Key: "id", Value: convID}}
 	var userID string
 	require.NoError(t, db.QueryRow(`SELECT created_by FROM dm_conversations WHERE id = $1`, convID).Scan(&userID))
+	_, err := db.Exec(`INSERT INTO privacy_settings (user_id, require_auth_before_purge) VALUES ($1, FALSE)
+		ON CONFLICT (user_id) DO UPDATE SET require_auth_before_purge = FALSE`, userID)
+	require.NoError(t, err)
 	recorder.ctx.Set("user_id", userID)
 	withActor(t, handler.db, recorder.ctx, userID)
 	handler.DeleteGroup(recorder.ctx)
@@ -869,7 +871,7 @@ func TestUpdateDMMessageCiphertextRetriesLegacyMembershipDriftWithoutDuplicateWr
 		result, ok := h.updateDMMessageCiphertext(c, convID, messageID.String(), updateDMMessageRequest{
 			Content:    "after",
 			KeyVersion: 1,
-		})
+		}, nil)
 		resultCh <- struct {
 			result updateDMMessageResult
 			ok     bool
