@@ -123,8 +123,10 @@ func (p *PhoneOperations) send(ctx context.Context, r phoneSendRequest) (PhoneOp
 // dispatchReserved owns one committed permit. Only this worker knows whether
 // Start was invoked. Once invoked, even a context error can mean delivery.
 func (p *PhoneOperations) dispatchReserved(ctx context.Context, d phoneDispatch, channel phoneverify.Channel) (PhoneOperation, error) {
-	netCtx, cancel := context.WithDeadline(ctx, d.deadline)
-	started := netCtx.Err() == nil
+	// Bounded by the deadline alone: cut short by a client that leaves, the
+	// outcome is unknown and holds the number for a day.
+	netCtx, cancel := context.WithDeadline(context.WithoutCancel(ctx), d.deadline)
+	started := ctx.Err() == nil && netCtx.Err() == nil
 	var result phoneverify.Verification
 	var sendErr error
 	if started {

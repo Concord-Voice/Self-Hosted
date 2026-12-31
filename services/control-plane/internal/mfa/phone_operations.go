@@ -107,6 +107,7 @@ type PhoneOperation struct {
 type PhoneChallengeCheck struct {
 	UserID, ChallengeJTI, CredentialEpoch, Code string
 	Purpose                                     PhoneOperationPurpose
+	ApprovedCodeHash                            string // as in PhoneTOTPRotateCheck, for a saved recovery approval
 }
 
 // PhoneEnrollmentCheck binds activation to the original settings session.

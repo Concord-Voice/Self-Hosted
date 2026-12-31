@@ -179,7 +179,7 @@ See the [version 1 response examples](../api/examples/phone-mfa/v1/).
 
 If a local error
 interrupts recovery after phone approval, repeat the original `sms` verification
-request on that same unexpired challenge. A missing recovery handler returns
+request, with the same code, on that same unexpired challenge. A missing recovery handler returns
 HTTP 503 without a recovery token. Restore it before retrying. The server
 rechecks the saved approval, the current account and factor, and all required
 proofs without contacting Twilio again. A retry cannot extend the deadline

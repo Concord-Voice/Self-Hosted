@@ -572,9 +572,10 @@ func (h *Handler) sendTOTPRotatePhoneCode(c *gin.Context, userID string, challen
 		return
 	}
 	// A refused send leaves the challenge older than the operation a later send
-	// creates, so the two get the same end. The code is already out: a failure
-	// here only shortens it.
-	if _, err := h.storeTOTPRotateJSON(ctx, fmt.Sprintf(redisKeyTOTPRotatePhoneChal, userID), challenge, max(time.Second, time.Until(op.ExpiresAt))); err != nil {
+	// creates, so the two get the same end. Only the expiry: a begin can have
+	// spent the challenge, or saved an approval in it, while the code went out.
+	// The code is already out: a failure here only shortens it.
+	if err := h.redis.PExpire(ctx, fmt.Sprintf(redisKeyTOTPRotatePhoneChal, userID), max(time.Second, time.Until(op.ExpiresAt))).Err(); err != nil {
 		h.log.Warn("Could not extend a TOTP rotation phone challenge", "user_id", userID, "error", err)
 	}
 	c.JSON(http.StatusOK, gin.H{
@@ -1398,11 +1399,22 @@ func (h *Handler) commitTOTPRotation(c *gin.Context, userID string, pending totp
 	// Whatever Commit returned, as in withMFAFactorWriteTx: an error does not
 	// prove a rollback.
 	h.invalidatePermissionState(ctx, userID)
-	if err != nil {
+	if err != nil && !h.rotationApplied(ctx, userID, pending.SecretNonce) {
 		h.failTOTPRotate(c, http.StatusInternalServerError, "commit rotation", err)
 		return "", false
 	}
 	return authName, true
+}
+
+// rotationApplied reports whether a commit that returned an error took effect:
+// the answer can be lost after the server has committed. FOR SHARE waits for a
+// commit that is still running.
+func (h *Handler) rotationApplied(ctx context.Context, userID string, nonce []byte) bool {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), postCommitTimeout)
+	defer cancel()
+	var applied bool
+	err := h.db.QueryRowContext(ctx, `SELECT totp_secret_nonce = $2 FROM public.user_mfa_totp WHERE user_id = $1 FOR SHARE`, userID, nonce).Scan(&applied)
+	return err == nil && applied
 }
 
 // guardTOTPRotateFinishTx re-checks, under the users lock, what begin relied

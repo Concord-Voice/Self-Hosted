@@ -63,6 +63,7 @@ func (p *PhoneOperations) CheckChallenge(ctx context.Context, r PhoneChallengeCh
 		challengeJTI:    r.ChallengeJTI,
 		credentialEpoch: r.CredentialEpoch,
 		code:            r.Code,
+		approvedHash:    r.ApprovedCodeHash,
 	})
 }
 
@@ -264,7 +265,7 @@ func (p *PhoneOperations) lockCheckOwnerTx(ctx context.Context, tx *sql.Tx, requ
 // runReservedCheck starts after the reservation commits. No transaction
 // spans provider I/O. A late approval cannot establish a local proof.
 func (p *PhoneOperations) runReservedCheck(ctx context.Context, deadline time.Time, candidate pendingPhoneCheckResult, request phoneverify.CheckRequest) (PhoneProof, error) {
-	netCtx, cancel := context.WithDeadline(ctx, deadline)
+	netCtx, cancel := context.WithDeadline(context.WithoutCancel(ctx), deadline)
 	var result phoneverify.CheckResult
 	checkErr := netCtx.Err()
 	if checkErr == nil {

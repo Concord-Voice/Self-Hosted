@@ -2,8 +2,10 @@ package mfa
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -14,6 +16,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/securityevent"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/stmthook"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 )
 
@@ -222,6 +225,51 @@ func TestWebAuthnDeleteCredential_EmailsTheOwner(t *testing.T) {
 	secret := iuEnrollTOTP(t, db, kr, userID)
 	iuAddWebAuthnCredential(t, db, userID)
 	iuSetFlags(t, db, userID, []string{"totp", "webauthn"})
+	w := rrDeleteKey(t, h, db, userID, secret)
+
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	require.Eventually(t, func() bool { return smtp.deliveryCount() == 1 }, 5*time.Second, 10*time.Millisecond)
+	smtp.mu.Lock()
+	defer smtp.mu.Unlock()
+	require.Contains(t, smtp.msgs[0], "A passkey or security key was removed")
+}
+
+// When only the reply of a commit is lost, the change is reported as any other:
+// a success, an email and a security event.
+func TestLostCommitReply_StillReported(t *testing.T) {
+	db := iuNewTestDB(t)
+	kr := iuKeyring(t)
+	hook, hooked := stmthook.Open(t)
+	h := iuHandler(hooked, iuNewTestRedis(t), kr)
+	smtp := startMockEmailSMTP(t)
+	h.SetEmailService(smtp.service(t))
+	events := &passkeyEventRecorder{}
+	h.SetSecurityEvents(events)
+	reported := func(n int32, w *httptest.ResponseRecorder, reason securityevent.ReasonCode) {
+		t.Helper()
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		require.Eventually(t, func() bool { return smtp.deliveryCount() == n }, 5*time.Second, 10*time.Millisecond)
+		require.Equal(t, reason, events.events[len(events.events)-1].ReasonCode)
+	}
+
+	userID := iuCreateUser(t, db, iuPassword)
+	w := rrBegin(h, userID, "totp", iuTOTPCode(t, iuEnrollTOTP(t, db, kr, userID)))
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	begun := iuBody(t, w)
+	hook.ArmCommit(true, stmthook.ErrInjected)
+	reported(1, rrFinish(h, userID, begun, iuTOTPCode(t, rrSecret(t, begun))), securityevent.ReasonFactorRotated)
+
+	userID = iuCreateUser(t, db, iuPassword)
+	secret := iuEnrollTOTP(t, db, kr, userID)
+	iuAddWebAuthnCredential(t, db, userID)
+	iuSetFlags(t, db, userID, []string{"totp", "webauthn"})
+	hook.ArmCommit(true, stmthook.ErrInjected)
+	reported(2, rrDeleteKey(t, h, db, userID, secret), securityevent.ReasonFactorDisabled)
+}
+
+// rrDeleteKey removes the user's only security key with a current app code.
+func rrDeleteKey(t *testing.T, h *Handler, db *sql.DB, userID, secret string) *httptest.ResponseRecorder {
+	t.Helper()
 	var id string
 	require.NoError(t, db.QueryRow(`SELECT id FROM user_mfa_webauthn WHERE user_id = $1`, userID).Scan(&id))
 
@@ -229,10 +277,5 @@ func TestWebAuthnDeleteCredential_EmailsTheOwner(t *testing.T) {
 		fmt.Sprintf(`{"password":%q,"mfa_code":%q}`, iuPassword, iuTOTPCode(t, secret)), userID, "")
 	c.Params = gin.Params{{Key: "id", Value: id}}
 	h.WebAuthnDeleteCredential(c)
-
-	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
-	require.Eventually(t, func() bool { return smtp.deliveryCount() == 1 }, 5*time.Second, 10*time.Millisecond)
-	smtp.mu.Lock()
-	defer smtp.mu.Unlock()
-	require.Contains(t, smtp.msgs[0], "A passkey or security key was removed")
+	return w
 }

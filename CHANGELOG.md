@@ -43,6 +43,9 @@ An authenticator app can now be replaced without turning MFA off, also with a ba
 - **Voice:** A stop that arrived while the voice service was still starting was lost, so Docker killed the service after the grace period. The killed service kept its ownership of voice commands, and every later start failed. The service now completes such a stop cleanly. If an earlier process still holds ownership, the log says so and gives the values for the recovery command, which the self-host quickstart now explains.
 - **Voice:** After a crash of the voice service or a power cut, voice stayed down until an operator released its ownership record by hand. `concord-selfhost up` now removes the crashed container, releases that record and starts voice again.
 - **MFA:** Removing a passkey or security key now emails the account.
+- **MFA:** Closing the app while a phone code was being sent or checked could block that phone number for a day. The server now finishes the request.
+- **MFA:** A request to finish adding a passkey or security key from another sign-in no longer ends the registration.
+- **MFA:** Account recovery that is repeated after an approved phone code now needs that same code.
 - **Email:** When the mail server refuses a message, the log now keeps only its reply code, not its text.
 - **Host Agent:** You can configure a deployment user for restore on a root-owned installation. Restore checks the account and startup files before it stops services.
 

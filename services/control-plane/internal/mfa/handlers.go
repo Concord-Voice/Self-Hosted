@@ -2182,14 +2182,7 @@ func storeWebAuthnCredentialTx(ctx context.Context, tx *sql.Tx, userID string, c
 	return nil
 }
 
-// takeRegistrationMeta reads and deletes the registration session in one step,
-// so no failed delete can leave it replayable until its TTL runs out. It has
-// answered the request when ok is false.
-func (h *Handler) takeRegistrationMeta(c *gin.Context, userID, failMsg string) (webAuthnRegMeta, bool) {
-	raw, err := h.redis.GetDel(c.Request.Context(), fmt.Sprintf(redisKeyWebAuthnReg, userID)).Bytes()
-	return h.decodeRegistrationMeta(c, raw, err, failMsg)
-}
-
+// decodeRegistrationMeta has answered the request when ok is false.
 func (h *Handler) decodeRegistrationMeta(c *gin.Context, raw []byte, err error, failMsg string) (meta webAuthnRegMeta, ok bool) {
 	if errors.Is(err, redis.Nil) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgNoRegInProgress})
@@ -2326,7 +2319,9 @@ func (h *Handler) WebAuthnRegisterFinish(c *gin.Context) {
 	userID := c.GetString("user_id")
 	ctx := c.Request.Context()
 
-	meta, ok := h.takeRegistrationMeta(c, userID, "Failed to complete registration")
+	key := fmt.Sprintf(redisKeyWebAuthnReg, userID)
+	raw, err := h.redis.Get(ctx, key).Bytes()
+	meta, ok := h.decodeRegistrationMeta(c, raw, err, "Failed to complete registration")
 	if !ok {
 		return
 	}
@@ -2334,6 +2329,17 @@ func (h *Handler) WebAuthnRegisterFinish(c *gin.Context) {
 	// lives five minutes at most, and the transaction below checks the session.
 	if meta.LoginFamily != "" && !meta.boundTo(c) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Registration session does not match this sign-in"})
+		return
+	}
+	// Taken in one step, so no failed delete leaves it replayable.
+	taken, err := releaseOwnedScript.Run(ctx, h.redis, []string{key}, raw).Int()
+	if err != nil {
+		h.log.Error("Failed to take the WebAuthn registration session", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to complete registration"})
+		return
+	}
+	if taken != 1 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgNoRegInProgress})
 		return
 	}
 
@@ -2518,7 +2524,7 @@ func (h *Handler) WebAuthnDeleteCredential(c *gin.Context) {
 	commitErr := tx.Commit()
 	// Whatever Commit returned; see withMFAFactorWriteTx.
 	h.invalidatePermissionState(ctx, userID)
-	if commitErr != nil {
+	if commitErr != nil && !h.credentialGone(ctx, userID, credentialID) {
 		h.log.Error("Failed to commit WebAuthn delete", "error", commitErr)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedDeleteCredential})
 		return
@@ -2545,6 +2551,15 @@ func (h *Handler) WebAuthnDeleteCredential(c *gin.Context) {
 		resp["remaining_credential_ids"] = remaining
 	}
 	c.JSON(http.StatusOK, resp)
+}
+
+// credentialGone is rotationApplied for a removed key.
+func (h *Handler) credentialGone(ctx context.Context, userID, credentialID string) bool {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), postCommitTimeout)
+	defer cancel()
+	var present bool
+	err := h.db.QueryRowContext(ctx, `SELECT TRUE FROM public.user_mfa_webauthn WHERE id = $1 AND user_id = $2 FOR SHARE`, credentialID, userID).Scan(&present)
+	return errors.Is(err, sql.ErrNoRows)
 }
 
 // remainingCredentialIDs returns the user's WebAuthn credential IDs, base64url
