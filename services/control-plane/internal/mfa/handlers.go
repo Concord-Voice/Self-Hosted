@@ -123,9 +123,9 @@ const (
 	// inline factor always keeps one.
 	errMsgInlineFactorRequired = "Your account needs at least one authenticator app or security key. Add another one before you remove this one."
 
-	// errMsgTOTPAlreadyEnabled names the order that works: D1 refuses to disable
-	// TOTP while it is the only inline factor.
-	errMsgTOTPAlreadyEnabled = "TOTP is already enabled. To set it up again, make sure you have a security key, then disable TOTP first."
+	// errMsgTOTPAlreadyEnabled points at rotation: D1 refuses to disable TOTP
+	// while it is the only inline factor.
+	errMsgTOTPAlreadyEnabled = "TOTP is already enabled. To switch to a new authenticator app, replace the current one instead of setting it up again."
 
 	// errMsgPairedFactorRequired refuses a change that would leave a paired
 	// account unable to sign in whenever phone delivery is unavailable.
@@ -500,7 +500,7 @@ func (h *Handler) consumeWebAuthnInlineToken(ctx context.Context, store codeVeri
 // that lands between the read and this update must make the old code fail.
 func acceptTOTPStep(ctx context.Context, store codeVerificationStore, userID string, step int64, secretNonce []byte) (bool, string, error) {
 	result, err := store.ExecContext(ctx,
-		`UPDATE user_mfa_totp SET last_used_step = $2, updated_at = NOW() WHERE user_id = $1 AND (last_used_step IS NULL OR last_used_step < $2) AND enabled AND confirmed AND totp_secret_nonce = $3`,
+		`UPDATE user_mfa_totp SET last_used_step = $2, last_used_at = NOW(), updated_at = NOW() WHERE user_id = $1 AND (last_used_step IS NULL OR last_used_step < $2) AND enabled AND confirmed AND totp_secret_nonce = $3`,
 		userID, step, secretNonce,
 	)
 	if err != nil {
@@ -1243,9 +1243,12 @@ func (h *Handler) addTOTPStatus(ctx context.Context, userID string, result gin.H
 	var totpEnabled, totpConfirmed bool
 	var backupUsed []bool
 	var backupHashes []string
-	err := h.db.QueryRowContext(ctx, `SELECT enabled, confirmed, backup_codes_hash, backup_codes_used FROM user_mfa_totp WHERE user_id = $1`,
+	var authName string
+	var createdAt time.Time
+	var confirmedAt, lastUsedAt sql.NullTime
+	err := h.db.QueryRowContext(ctx, `SELECT enabled, confirmed, backup_codes_hash, backup_codes_used, authenticator_name, created_at, confirmed_at, last_used_at FROM user_mfa_totp WHERE user_id = $1`,
 		userID,
-	).Scan(&totpEnabled, &totpConfirmed, pq.Array(&backupHashes), pq.Array(&backupUsed))
+	).Scan(&totpEnabled, &totpConfirmed, pq.Array(&backupHashes), pq.Array(&backupUsed), &authName, &createdAt, &confirmedAt, &lastUsedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -1254,6 +1257,18 @@ func (h *Handler) addTOTPStatus(ctx context.Context, userID string, result gin.H
 	}
 	result["totp_enabled"] = totpEnabled
 	result["totp_confirmed"] = totpConfirmed
+	result["authenticator_name"] = authName
+	result["totp_created_at"] = createdAt.Format(time.RFC3339)
+	if confirmedAt.Valid {
+		result["totp_confirmed_at"] = confirmedAt.Time.Format(time.RFC3339)
+	} else {
+		result["totp_confirmed_at"] = nil
+	}
+	if lastUsedAt.Valid {
+		result["totp_last_used_at"] = lastUsedAt.Time.Format(time.RFC3339)
+	} else {
+		result["totp_last_used_at"] = nil
+	}
 	remaining, err := backuphash.CountAvailable(backupHashes, backupUsed)
 	if err != nil {
 		return false, fmt.Errorf("validate stored backup codes: %w", err)
@@ -1314,14 +1329,15 @@ func (h *Handler) resyncStaleMFAFlags(ctx context.Context, userID string, f *mfa
 // skip every last-factor check a TOTP removal has to pass. created_at is this
 // setup's time under the users lock; confirm-setup compares it with the security
 // keys' created_at.
-func storePendingTOTPTx(ctx context.Context, tx *sql.Tx, userID string, ciphertext, nonce []byte, keyVer int) error {
+func storePendingTOTPTx(ctx context.Context, tx *sql.Tx, userID string, ciphertext, nonce []byte, keyVer int, authenticatorName string) error {
 	res, err := tx.ExecContext(ctx, `
-		INSERT INTO user_mfa_totp (user_id, totp_secret_enc, totp_secret_nonce, key_version, enabled, confirmed, created_at)
-		VALUES ($1, $2, $3, $4, FALSE, FALSE, clock_timestamp())
+		INSERT INTO user_mfa_totp (user_id, totp_secret_enc, totp_secret_nonce, key_version, authenticator_name, enabled, confirmed, created_at)
+		VALUES ($1, $2, $3, $4, $5, FALSE, FALSE, clock_timestamp())
 		ON CONFLICT (user_id) DO UPDATE SET
 			totp_secret_enc = EXCLUDED.totp_secret_enc,
 			totp_secret_nonce = EXCLUDED.totp_secret_nonce,
 			key_version = EXCLUDED.key_version,
+			authenticator_name = EXCLUDED.authenticator_name,
 			enabled = FALSE,
 			confirmed = FALSE,
 			verified_at = NULL,
@@ -1329,10 +1345,11 @@ func storePendingTOTPTx(ctx context.Context, tx *sql.Tx, userID string, cipherte
 			backup_codes_hash = '{}',
 			backup_codes_used = '{}',
 			last_used_step = NULL,
+			last_used_at = NULL,
 			created_at = EXCLUDED.created_at,
 			updated_at = NOW()
 		WHERE NOT user_mfa_totp.confirmed
-	`, userID, ciphertext, nonce, keyVer)
+	`, userID, ciphertext, nonce, keyVer, authenticatorName)
 	if err != nil {
 		return fmt.Errorf("store TOTP secret: %w", err)
 	}
@@ -1353,20 +1370,23 @@ func (h *Handler) TOTPSetup(c *gin.Context) {
 
 	var req struct {
 		mfaStepUpCredentials
+		AuthenticatorName string `json:"authenticator_name"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgInvalidRequest})
 		return
 	}
 
-	subj, ok := h.requirePasswordAndMFA(c, userID, req.mfaStepUpCredentials, totpSetupStepUp)
-	if !ok {
+	authName, nameErr := normalizeAuthenticatorName(req.AuthenticatorName, true)
+	if nameErr != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": nameErr.Error()})
 		return
 	}
 
 	// Check if already has confirmed TOTP. The upsert below resets enabled and
 	// confirmed to FALSE, so an unreadable guard must stop here: proceeding
-	// would silently disable a working factor.
+	// would silently disable a working factor. It runs before the step-up so a
+	// refused setup spends no backup code.
 	var existingConfirmed bool
 	checkErr := h.db.QueryRowContext(ctx, `SELECT confirmed FROM user_mfa_totp WHERE user_id = $1`, userID).Scan(&existingConfirmed)
 	switch {
@@ -1378,6 +1398,11 @@ func (h *Handler) TOTPSetup(c *gin.Context) {
 		return
 	case existingConfirmed:
 		c.JSON(http.StatusConflict, gin.H{"error": errMsgTOTPAlreadyEnabled})
+		return
+	}
+
+	subj, ok := h.requirePasswordAndMFA(c, userID, req.mfaStepUpCredentials, totpSetupStepUp)
+	if !ok {
 		return
 	}
 
@@ -1421,7 +1446,7 @@ func (h *Handler) TOTPSetup(c *gin.Context) {
 		if err := refuseUnprovedSetupTx(ctx, tx, userID, subj.MFAEnabled); err != nil {
 			return err
 		}
-		return storePendingTOTPTx(ctx, tx, userID, ciphertext, nonce, keyVer)
+		return storePendingTOTPTx(ctx, tx, userID, ciphertext, nonce, keyVer, authName)
 	}); err != nil {
 		h.failMFAFactorWrite(c, "Failed to store TOTP secret", errMsgFailedStoreTOTPSeed, err)
 		return
@@ -1608,7 +1633,7 @@ func (h *Handler) enableVerifiedTOTP(ctx context.Context, c *gin.Context, userID
 	usedFlags := make([]bool, len(hashes))
 	result, err := h.db.ExecContext(ctx, `
 		UPDATE user_mfa_totp
-		SET enabled = TRUE, verified_at = NOW(), backup_codes_hash = $1, backup_codes_used = $2, last_used_step = $3, updated_at = NOW()
+		SET enabled = TRUE, verified_at = NOW(), backup_codes_hash = $1, backup_codes_used = $2, last_used_step = $3, last_used_at = NOW(), updated_at = NOW()
 		WHERE user_id = $4 AND enabled = FALSE AND totp_secret_nonce = $5
 	`, pq.Array(hashes), pq.Array(usedFlags), step, userID, secretNonce)
 	if err != nil {
@@ -1747,6 +1772,10 @@ type totpDisableRequest struct {
 	Code     string `json:"code"`
 }
 
+const errMsgNoRegInProgress = "No registration in progress or session expired"
+
+const errMsgFallbackOnce = "Fallback is only available once for a passkey registration session"
+
 // TOTPDisable disables TOTP MFA. Removing an enrolled factor requires password
 // and a valid MFA code; an absent factor is an idempotent no-op.
 //
@@ -1763,23 +1792,9 @@ func (h *Handler) TOTPDisable(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Password and MFA code are required"})
 		return
 	}
-	// Probe enrollment before beginning the locked transaction. A Redis charge
-	// while LockSubjectTx holds the users row would let a slow Redis consume a
-	// scarce SQL connection and block factor writers. A missing factor is an
-	// idempotent no-op that judges no code, so it is not charged; the locked
-	// recheck below is still authoritative.
-	var preflightTOTPExists bool
-	if err := h.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM user_mfa_totp WHERE user_id = $1)`, userID).Scan(&preflightTOTPExists); err != nil {
-		h.log.Error("Failed to read TOTP enrollment", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedDisableMFA})
+	preflightTOTPExists, charged, ok := h.preflightTOTPDisable(ctx, c, userID, req.Code)
+	if !ok {
 		return
-	}
-	var charged stepup.Charged
-	if preflightTOTPExists {
-		var admitted bool
-		if charged, admitted = h.chargeMFASettingsCode(c, userID, req.Code); !admitted {
-			return
-		}
 	}
 
 	es := h.readEmailSmsForSync(ctx, userID)
@@ -1803,31 +1818,9 @@ func (h *Handler) TOTPDisable(c *gin.Context) {
 		return
 	}
 
-	// Check if TOTP is actually enrolled before proceeding. A read error is a
-	// 500, never "not enrolled" (which answered 200 on a fault).
-	var totpExists bool
-	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM user_mfa_totp WHERE user_id = $1)`, userID).Scan(&totpExists); err != nil {
-		h.log.Error("Failed to read TOTP enrollment", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedDisableMFA})
+	totpExists, ok := h.applyTOTPDisableTx(c, tx, userID, subj, stepUpCharge{attempt, charged}, req, preflightTOTPExists)
+	if !ok {
 		return
-	}
-	// Row gone but mfa_methods may still list 'totp': the sync below cleans
-	// the denormalized flags either way, and removes no factor.
-	if totpExists {
-		// A factor appearing after the preflight has not been charged. Refuse it
-		// for a retry instead of offering a free verifier guess; charging here
-		// would reintroduce a Redis round trip while the users row is locked.
-		if !preflightTOTPExists {
-			c.JSON(http.StatusConflict, gin.H{"error": "TOTP enrollment changed; retry"})
-			return
-		}
-		if e := h.requireFactorRemovalStepUpTx(ctx, tx, userID, subj, stepUpCharge{attempt, charged}, mfaStepUpCredentials{Password: req.Password, MFACode: req.Code}, stepup.PurposeTOTPDisable); e != nil {
-			h.refuseMFASettingsStepUp(c, e, factorRemovalStage(e, req.Password, req.Code))
-			return
-		}
-		if !h.deleteTOTPTx(c, tx, userID, subj.MFAEnabled) {
-			return
-		}
 	}
 	if err := h.syncMFAFlagsTx(ctx, tx, userID, es); err != nil {
 		h.log.Error("Failed to sync MFA flags after TOTP disable", "error", err)
@@ -1848,8 +1841,60 @@ func (h *Handler) TOTPDisable(c *gin.Context) {
 
 	if totpExists {
 		h.emitHTTPEvent(c, securityevent.Event{EventType: securityevent.EventMFA, Outcome: securityevent.OutcomeSuccess, Severity: securityevent.SeverityInformational, ReasonCode: securityevent.ReasonFactorDisabled, AuthMethod: securityevent.AuthTOTP})
+		if h.redis != nil {
+			// A pending rotation needs no cleanup: it names the deleted secret.
+			h.delBestEffort(context.WithoutCancel(ctx), "Could not clear the TOTP setup session", userID, fmt.Sprintf(redisKeyTOTPSetupSession, userID))
+		}
 	}
 	c.JSON(http.StatusOK, gin.H{"message": "TOTP MFA has been disabled"})
+}
+
+func (h *Handler) preflightTOTPDisable(ctx context.Context, c *gin.Context, userID, code string) (bool, stepup.Charged, bool) {
+	// Probe enrollment before beginning the locked transaction. A Redis charge
+	// while LockSubjectTx holds the users row would let a slow Redis consume a
+	// scarce SQL connection and block factor writers. A missing factor is an
+	// idempotent no-op that judges no code, so it is not charged; the locked
+	// recheck below is still authoritative.
+	var preflightTOTPExists bool
+	if err := h.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM user_mfa_totp WHERE user_id = $1)`, userID).Scan(&preflightTOTPExists); err != nil {
+		h.log.Error("Failed to read TOTP enrollment", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedDisableMFA})
+		return false, stepup.Charged{}, false
+	}
+	if !preflightTOTPExists {
+		return false, stepup.Charged{}, true
+	}
+	charged, admitted := h.chargeMFASettingsCode(c, userID, code)
+	return true, charged, admitted
+}
+
+func (h *Handler) applyTOTPDisableTx(c *gin.Context, tx *sql.Tx, userID string, subj stepup.Subject, charge stepUpCharge, req totpDisableRequest, preflightTOTPExists bool) (bool, bool) {
+	ctx := c.Request.Context()
+	// Check if TOTP is actually enrolled before proceeding. A read error is a
+	// 500, never "not enrolled" (which answered 200 on a fault).
+	var totpExists bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM user_mfa_totp WHERE user_id = $1)`, userID).Scan(&totpExists); err != nil {
+		h.log.Error("Failed to read TOTP enrollment", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedDisableMFA})
+		return false, false
+	}
+	// Row gone but mfa_methods may still list 'totp': the sync below cleans
+	// the denormalized flags either way, and removes no factor.
+	if !totpExists {
+		return false, true
+	}
+	// A factor appearing after the preflight has not been charged. Refuse it
+	// for a retry instead of offering a free verifier guess; charging here
+	// would reintroduce a Redis round trip while the users row is locked.
+	if !preflightTOTPExists {
+		c.JSON(http.StatusConflict, gin.H{"error": "TOTP enrollment changed; retry"})
+		return false, false
+	}
+	if e := h.requireFactorRemovalStepUpTx(ctx, tx, userID, subj, charge, mfaStepUpCredentials{Password: req.Password, MFACode: req.Code}, stepup.PurposeTOTPDisable); e != nil {
+		h.refuseMFASettingsStepUp(c, e, factorRemovalStage(e, req.Password, req.Code))
+		return false, false
+	}
+	return true, h.deleteTOTPTx(c, tx, userID, subj.MFAEnabled)
 }
 
 // deleteTOTPTx deletes TOTP on the caller's locked transaction. On refusal or
@@ -1860,6 +1905,13 @@ func (h *Handler) deleteTOTPTx(c *gin.Context, tx *sql.Tx, userID string, hadFac
 
 	if _, err := tx.ExecContext(ctx, `DELETE FROM user_mfa_totp WHERE user_id = $1`, userID); err != nil {
 		h.log.Error("Failed to disable TOTP MFA", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedDisableMFA})
+		return false
+	}
+	// Strip stale 'totp' from recovery_only_methods so a later re-enrollment
+	// never silently inherits recovery-only status.
+	if _, err := tx.ExecContext(ctx, `UPDATE users SET recovery_only_methods = array_remove(recovery_only_methods, 'totp') WHERE id = $1`, userID); err != nil {
+		h.log.Error("Failed to clear stale TOTP recovery_only flag", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedDisableMFA})
 		return false
 	}
@@ -1948,12 +2000,14 @@ func (h *Handler) RegenerateBackupCodes(c *gin.Context) {
 
 	// The code's step is recorded in the same statement, under the guard
 	// acceptTOTPStep uses: a replayed code, or the loser of two concurrent
-	// submissions of one code, updates no row and answers as a wrong code.
+	// submissions of one code, updates no row and answers as a wrong code. The
+	// nonce does the same for a code of a secret that a rotation replaced.
 	usedFlags := make([]bool, len(hashes))
 	result, err := h.db.ExecContext(ctx, `
-		UPDATE user_mfa_totp SET backup_codes_hash = $1, backup_codes_used = $2, last_used_step = $3, updated_at = NOW()
+		UPDATE user_mfa_totp SET backup_codes_hash = $1, backup_codes_used = $2, last_used_step = $3, last_used_at = NOW(), updated_at = NOW()
 		WHERE user_id = $4 AND (last_used_step IS NULL OR last_used_step < $3)
-	`, pq.Array(hashes), pq.Array(usedFlags), step, userID)
+		  AND enabled = TRUE AND confirmed = TRUE AND totp_secret_nonce = $5
+	`, pq.Array(hashes), pq.Array(usedFlags), step, userID, secretNonce)
 	if err != nil {
 		h.log.Error("Failed to store regenerated backup codes", "user_id", userID, "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to store backup codes"})
@@ -1983,8 +2037,9 @@ func (h *Handler) WebAuthnRegisterBegin(c *gin.Context) {
 
 	var req struct {
 		mfaStepUpCredentials
-		CredentialName string `json:"credential_name"`
-		CredentialType string `json:"credential_type"` // "hardware" or "platform"
+		CredentialName    string `json:"credential_name"`
+		CredentialType    string `json:"credential_type"` // "hardware", "platform", or "passkey"
+		AllowPasskeyLogin *bool  `json:"allow_passkey_login"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgInvalidRequest})
@@ -1997,10 +2052,7 @@ func (h *Handler) WebAuthnRegisterBegin(c *gin.Context) {
 	}
 
 	// Enforce credential limit: 10 total WebAuthn credentials per user
-	credType := req.CredentialType
-	if credType != "platform" && credType != "passkey" {
-		credType = "hardware"
-	}
+	credType, requestedPasskey := webAuthnRegistrationType(req.CredentialType, req.AllowPasskeyLogin)
 	var totalCount int
 	err := h.db.QueryRowContext(ctx, `
 		SELECT COUNT(*) FROM user_mfa_webauthn WHERE user_id = $1
@@ -2023,30 +2075,8 @@ func (h *Handler) WebAuthnRegisterBegin(c *gin.Context) {
 		return
 	}
 
-	// Set authenticator selection based on credential type
-	var regOpts []webauthn.RegistrationOption
-	switch credType {
-	case "passkey":
-		regOpts = append(regOpts, webauthn.WithAuthenticatorSelection(protocol.AuthenticatorSelection{
-			RequireResidentKey: protocol.ResidentKeyRequired(),
-			ResidentKey:        protocol.ResidentKeyRequirementRequired,
-			UserVerification:   protocol.VerificationRequired,
-		}))
-	case "platform":
-		regOpts = append(regOpts, webauthn.WithAuthenticatorSelection(protocol.AuthenticatorSelection{
-			AuthenticatorAttachment: protocol.Platform,
-			RequireResidentKey:      protocol.ResidentKeyRequired(),
-			ResidentKey:             protocol.ResidentKeyRequirementRequired,
-			UserVerification:        protocol.VerificationRequired,
-		}))
-	default:
-		regOpts = append(regOpts, webauthn.WithAuthenticatorSelection(protocol.AuthenticatorSelection{
-			AuthenticatorAttachment: protocol.CrossPlatform,
-			UserVerification:        protocol.VerificationPreferred,
-		}))
-	}
-
-	creation, session, err := h.webauthn.BeginRegistration(user, regOpts...)
+	creation, session, err := h.webauthn.BeginRegistration(user,
+		webauthn.WithAuthenticatorSelection(webAuthnRegistrationSelection(credType, req.AllowPasskeyLogin != nil)))
 	if err != nil {
 		h.log.Error("WebAuthn BeginRegistration failed", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedStartReg})
@@ -2055,11 +2085,26 @@ func (h *Handler) WebAuthnRegisterBegin(c *gin.Context) {
 
 	credName := req.CredentialName
 	if credName == "" {
-		credName = "Security Key"
+		if requestedPasskey {
+			credName = "Passkey"
+		} else {
+			credName = "Security Key"
+		}
+	}
+	expiresAt := time.Now().Add(5 * time.Minute)
+	regMeta := webAuthnRegMeta{
+		CredentialName:   credName,
+		CredentialType:   credType,
+		MFAProved:        subj.MFAEnabled,
+		LoginFamily:      loginFamilyID(c),
+		CredEpoch:        middleware.TokenCredentialEpoch(c),
+		RequestedPasskey: requestedPasskey,
+		FallbackUsed:     false,
+		ExpiresAt:        expiresAt.Format(time.RFC3339Nano),
 	}
 	// Options handed out without their stored session describe a ceremony
 	// the finish step can never complete, so a failed store fails the request.
-	if err := h.storeRegistrationSession(ctx, userID, session, credName, credType, subj.MFAEnabled); err != nil {
+	if err := h.storeRegistrationSessionMeta(ctx, userID, session, regMeta, 5*time.Minute); err != nil {
 		h.log.Error("Failed to store WebAuthn registration session", "error", err, "user_id", userID)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedStartReg})
 		return
@@ -2069,9 +2114,52 @@ func (h *Handler) WebAuthnRegisterBegin(c *gin.Context) {
 	c.JSON(http.StatusOK, creation)
 }
 
+// webAuthnRegistrationType resolves the stored credential type and whether a
+// passkey was asked for. allow_passkey_login wins over the legacy
+// credential_type, whose unknown values mean a hardware key.
+func webAuthnRegistrationType(legacyType string, allowPasskey *bool) (credType string, passkey bool) {
+	switch {
+	case allowPasskey != nil && *allowPasskey, allowPasskey == nil && legacyType == "passkey":
+		return "passkey", true
+	case allowPasskey == nil && legacyType == "platform":
+		return "platform", false
+	}
+	return "hardware", false
+}
+
+// webAuthnRegistrationSelection picks the authenticator criteria. anyDevice is
+// set when the caller sent allow_passkey_login: the attachment is then left
+// out, so a platform biometric, password manager or roaming key may be used.
+func webAuthnRegistrationSelection(credType string, anyDevice bool) protocol.AuthenticatorSelection {
+	switch {
+	case credType == "passkey":
+		return protocol.AuthenticatorSelection{
+			RequireResidentKey: protocol.ResidentKeyRequired(),
+			ResidentKey:        protocol.ResidentKeyRequirementRequired,
+			UserVerification:   protocol.VerificationRequired,
+		}
+	case anyDevice:
+		return protocol.AuthenticatorSelection{
+			ResidentKey:      protocol.ResidentKeyRequirementDiscouraged,
+			UserVerification: protocol.VerificationPreferred,
+		}
+	case credType == "platform":
+		return protocol.AuthenticatorSelection{
+			AuthenticatorAttachment: protocol.Platform,
+			RequireResidentKey:      protocol.ResidentKeyRequired(),
+			ResidentKey:             protocol.ResidentKeyRequirementRequired,
+			UserVerification:        protocol.VerificationRequired,
+		}
+	}
+	return protocol.AuthenticatorSelection{
+		AuthenticatorAttachment: protocol.CrossPlatform,
+		UserVerification:        protocol.VerificationPreferred,
+	}
+}
+
 // storeWebAuthnCredentialTx stores a verified key, up to ten per account. The
 // caller holds the users lock, so created_at orders it against a TOTP setup.
-func storeWebAuthnCredentialTx(ctx context.Context, tx *sql.Tx, userID string, credential *webauthn.Credential, name, credType string) error {
+func storeWebAuthnCredentialTx(ctx context.Context, tx *sql.Tx, userID string, credential *webauthn.Credential, name, credType string, isPasskey bool) error {
 	var count int
 	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM user_mfa_webauthn WHERE user_id = $1`, userID).Scan(&count); err != nil {
 		return fmt.Errorf("count WebAuthn credentials: %w", err)
@@ -2088,10 +2176,130 @@ func storeWebAuthnCredentialTx(ctx context.Context, tx *sql.Tx, userID string, c
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, clock_timestamp())
 	`, userID, credential.ID, credential.PublicKey, credential.Authenticator.AAGUID,
 		credential.Authenticator.SignCount, name, credType, pq.Array(transports),
-		credType == "passkey", credential.Flags.BackupEligible, credential.Flags.BackupState); err != nil {
+		isPasskey, credential.Flags.BackupEligible, credential.Flags.BackupState); err != nil {
 		return fmt.Errorf("store WebAuthn credential: %w", err)
 	}
 	return nil
+}
+
+// takeRegistrationMeta reads and deletes the registration session in one step,
+// so no failed delete can leave it replayable until its TTL runs out. It has
+// answered the request when ok is false.
+func (h *Handler) takeRegistrationMeta(c *gin.Context, userID, failMsg string) (webAuthnRegMeta, bool) {
+	raw, err := h.redis.GetDel(c.Request.Context(), fmt.Sprintf(redisKeyWebAuthnReg, userID)).Bytes()
+	return h.decodeRegistrationMeta(c, raw, err, failMsg)
+}
+
+func (h *Handler) decodeRegistrationMeta(c *gin.Context, raw []byte, err error, failMsg string) (meta webAuthnRegMeta, ok bool) {
+	if errors.Is(err, redis.Nil) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgNoRegInProgress})
+		return meta, false
+	}
+	if err != nil {
+		h.log.Error("Failed to read WebAuthn registration session", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": failMsg})
+		return meta, false
+	}
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		h.log.Error("Failed to decode WebAuthn registration metadata", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgInvalidSessionData})
+		return meta, false
+	}
+	return meta, true
+}
+
+// swapOwnedScript replaces KEYS[1] with ARGV[2] for ARGV[3] milliseconds only
+// while it still holds ARGV[1], the value the caller read.
+var swapOwnedScript = redis.NewScript(`
+if redis.call('GET', KEYS[1]) ~= ARGV[1] then
+	return 0
+end
+redis.call('SET', KEYS[1], ARGV[2], 'PX', ARGV[3])
+return 1
+`)
+
+// boundTo reports whether the registration began in this request's login and
+// credential epoch. The client may refresh its token during the ceremony.
+func (m *webAuthnRegMeta) boundTo(c *gin.Context) bool {
+	sameLogin := subtle.ConstantTimeCompare([]byte(m.LoginFamily), []byte(loginFamilyID(c))) == 1
+	sameEpoch := subtle.ConstantTimeCompare([]byte(m.CredEpoch), []byte(middleware.TokenCredentialEpoch(c))) == 1
+	return sameLogin && sameEpoch
+}
+
+// WebAuthnRegisterFallback atomically downgrades an in-flight passkey
+// registration session to a non-resident Security Key ceremony without
+// requiring the user to re-enter password/MFA. Single-use and preserves the
+// original session TTL ceiling.
+func (h *Handler) WebAuthnRegisterFallback(c *gin.Context) {
+	userID := c.GetString("user_id")
+	ctx := c.Request.Context()
+
+	// Read only: a refused fallback must leave the ceremony it was refused for.
+	key := fmt.Sprintf(redisKeyWebAuthnReg, userID)
+	raw, err := h.redis.Get(ctx, key).Bytes()
+	meta, ok := h.decodeRegistrationMeta(c, raw, err, errMsgFailedStartReg)
+	if !ok {
+		return
+	}
+	if !meta.RequestedPasskey || meta.FallbackUsed {
+		c.JSON(http.StatusConflict, gin.H{"error": errMsgFallbackOnce})
+		return
+	}
+	if meta.LoginFamily == "" || !meta.boundTo(c) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Registration session does not match this sign-in"})
+		return
+	}
+	expiresAt, parseErr := time.Parse(time.RFC3339Nano, meta.ExpiresAt)
+	if parseErr != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgNoRegInProgress})
+		return
+	}
+	remainingTTL := time.Until(expiresAt)
+	if remainingTTL <= 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgNoRegInProgress})
+		return
+	}
+
+	user, err := h.buildWebAuthnUser(ctx, userID)
+	if err != nil {
+		h.log.Error("Failed to build WebAuthn user for fallback", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedStartReg})
+		return
+	}
+	creation, session, err := h.webauthn.BeginRegistration(user, webauthn.WithAuthenticatorSelection(protocol.AuthenticatorSelection{
+		ResidentKey:      protocol.ResidentKeyRequirementDiscouraged,
+		UserVerification: protocol.VerificationPreferred,
+	}))
+	if err != nil {
+		h.log.Error("WebAuthn fallback BeginRegistration failed", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedStartReg})
+		return
+	}
+
+	meta.CredentialType = "hardware"
+	meta.FallbackUsed = true
+	if meta.CredentialName == "Passkey" {
+		meta.CredentialName = "Security Key"
+	}
+	next, err := encodeRegistrationMeta(session, meta)
+	if err != nil {
+		h.log.Error("Failed to encode WebAuthn fallback registration session", "error", err, "user_id", userID)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedStartReg})
+		return
+	}
+	swapped, err := swapOwnedScript.Run(ctx, h.redis, []string{key}, raw, next, max(1, remainingTTL.Milliseconds())).Int()
+	if err != nil {
+		h.log.Error("Failed to store WebAuthn fallback registration session", "error", err, "user_id", userID)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedStartReg})
+		return
+	}
+	if swapped != 1 {
+		// A concurrent fallback or finish took the ceremony.
+		c.JSON(http.StatusConflict, gin.H{"error": errMsgFallbackOnce})
+		return
+	}
+
+	c.JSON(http.StatusOK, creation)
 }
 
 // WebAuthnRegisterFinish completes WebAuthn credential registration.
@@ -2099,28 +2307,14 @@ func (h *Handler) WebAuthnRegisterFinish(c *gin.Context) {
 	userID := c.GetString("user_id")
 	ctx := c.Request.Context()
 
-	// Read and delete the session data in one step, so no failed delete can
-	// leave it replayable until its TTL runs out.
-	metaJSON, err := h.redis.GetDel(ctx, fmt.Sprintf(redisKeyWebAuthnReg, userID)).Bytes()
-	if errors.Is(err, redis.Nil) {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "No registration in progress or session expired"})
+	meta, ok := h.takeRegistrationMeta(c, userID, "Failed to complete registration")
+	if !ok {
 		return
 	}
-	if err != nil {
-		h.log.Error("Failed to read WebAuthn registration session", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to complete registration"})
-		return
-	}
-
-	var meta struct {
-		Session        string `json:"session"`
-		CredentialName string `json:"credential_name"`
-		CredentialType string `json:"credential_type"`
-		MFAProved      bool   `json:"mfa_proved"`
-	}
-	if err := json.Unmarshal(metaJSON, &meta); err != nil {
-		h.log.Error("Failed to decode WebAuthn registration metadata", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgInvalidSessionData})
+	// A ceremony with no login was begun by the version before this binding. It
+	// lives five minutes at most, and the transaction below checks the session.
+	if meta.LoginFamily != "" && !meta.boundTo(c) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Registration session does not match this sign-in"})
 		return
 	}
 
@@ -2144,6 +2338,10 @@ func (h *Handler) WebAuthnRegisterFinish(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Registration verification failed"})
 		return
 	}
+	// A passkey ceremony requires user verification (webAuthnRegistrationSelection),
+	// so the library has already refused one without it. The fallback turns the
+	// ceremony into a security key and changes CredentialType with it.
+	isPasskey := meta.CredentialType == "passkey"
 
 	// The credential and the flags commit together (B1): a key that is stored
 	// but not listed is never challenged at login.
@@ -2157,7 +2355,7 @@ func (h *Handler) WebAuthnRegisterFinish(c *gin.Context) {
 		if err := refuseUnprovedSetupTx(ctx, tx, userID, meta.MFAProved); err != nil {
 			return err
 		}
-		return storeWebAuthnCredentialTx(ctx, tx, userID, credential, meta.CredentialName, meta.CredentialType)
+		return storeWebAuthnCredentialTx(ctx, tx, userID, credential, meta.CredentialName, meta.CredentialType, isPasskey)
 	}); err != nil {
 		if errors.Is(err, errWebAuthnCredentialLimit) {
 			c.JSON(http.StatusConflict, gin.H{"error": "Maximum of 10 WebAuthn credentials reached. Remove an existing key first."})
@@ -2173,10 +2371,18 @@ func (h *Handler) WebAuthnRegisterFinish(c *gin.Context) {
 	}
 	h.emitHTTPEvent(c, securityevent.Event{EventType: securityevent.EventMFA, Outcome: securityevent.OutcomeSuccess, Severity: securityevent.SeverityInformational, ReasonCode: securityevent.ReasonFactorEnabled, AuthMethod: securityevent.AuthWebAuthn})
 
+	msg := "Security key registered successfully"
+	if isPasskey {
+		msg = "Passkey registered successfully"
+	}
 	c.JSON(http.StatusOK, gin.H{
-		"message":         "Security key registered successfully",
-		"credential_name": meta.CredentialName,
-		"credential_type": meta.CredentialType,
+		"message":                 msg,
+		"credential_name":         meta.CredentialName,
+		"credential_type":         meta.CredentialType,
+		"is_passkey":              isPasskey,
+		"downgraded_from_passkey": meta.FallbackUsed,
+		"backup_eligible":         credential.Flags.BackupEligible,
+		"backup_state":            credential.Flags.BackupState,
 	})
 }
 
@@ -2743,27 +2949,43 @@ func (h *Handler) delSignInBestEffort(ctx context.Context, c *gin.Context, keys 
 	}
 }
 
-// storeRegistrationSession stores the registration ceremony's session data
-// together with the requested credential metadata (keyed by user ID, 5-min TTL).
-func (h *Handler) storeRegistrationSession(ctx context.Context, userID string, session *webauthn.SessionData, credName, credType string, mfaProved bool) error {
-	sessionJSON, err := json.Marshal(session)
+// webAuthnRegMeta is the stored registration ceremony: its session data with
+// the requested credential metadata, keyed by user ID.
+type webAuthnRegMeta struct {
+	Session          string `json:"session"`
+	CredentialName   string `json:"credential_name"`
+	CredentialType   string `json:"credential_type"`
+	MFAProved        bool   `json:"mfa_proved"`
+	LoginFamily      string `json:"login_family,omitempty"`
+	CredEpoch        string `json:"cred_epoch,omitempty"`
+	RequestedPasskey bool   `json:"requested_passkey,omitempty"`
+	FallbackUsed     bool   `json:"fallback_used,omitempty"`
+	ExpiresAt        string `json:"expires_at,omitempty"`
+}
+
+// storeRegistrationSessionMeta persists the WebAuthn registration ceremony state.
+func (h *Handler) storeRegistrationSessionMeta(ctx context.Context, userID string, session *webauthn.SessionData, meta webAuthnRegMeta, ttl time.Duration) error {
+	metaJSON, err := encodeRegistrationMeta(session, meta)
 	if err != nil {
-		return fmt.Errorf("marshal registration session: %w", err)
+		return err
 	}
-	meta := map[string]interface{}{
-		"session":         string(sessionJSON),
-		"credential_name": credName,
-		"credential_type": credType,
-		"mfa_proved":      mfaProved,
-	}
-	metaJSON, err := json.Marshal(meta)
-	if err != nil {
-		return fmt.Errorf("marshal registration metadata: %w", err)
-	}
-	if err := h.redis.Set(ctx, fmt.Sprintf(redisKeyWebAuthnReg, userID), metaJSON, 5*time.Minute).Err(); err != nil {
+	if err := h.redis.Set(ctx, fmt.Sprintf(redisKeyWebAuthnReg, userID), metaJSON, ttl).Err(); err != nil {
 		return fmt.Errorf("store registration session: %w", err)
 	}
 	return nil
+}
+
+func encodeRegistrationMeta(session *webauthn.SessionData, meta webAuthnRegMeta) ([]byte, error) {
+	sessionJSON, err := json.Marshal(session)
+	if err != nil {
+		return nil, fmt.Errorf("marshal registration session: %w", err)
+	}
+	meta.Session = string(sessionJSON)
+	metaJSON, err := json.Marshal(meta)
+	if err != nil {
+		return nil, fmt.Errorf("marshal registration metadata: %w", err)
+	}
+	return metaJSON, nil
 }
 
 // challengeRefused answers a challenge that is already used or whose user is

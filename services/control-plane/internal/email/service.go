@@ -35,6 +35,7 @@ const (
 	headerFrom         = "From: "
 	mimeVersion        = "MIME-Version: 1.0\r\n"
 	contentTypeHTML    = "Content-Type: text/html; charset=UTF-8\r\n"
+	forbiddenAddrChars = "\r\n\x00"
 )
 
 // ErrDeliveryNotConfigured is returned for a send when SMTP is unset outside
@@ -104,10 +105,10 @@ func (s *Service) sendTemplatedEmail(to, subject string, tmpl *template.Template
 		return fmt.Errorf("render email template: %w", err)
 	}
 
-	if strings.ContainsAny(s.from, "\r\n\x00") {
+	if strings.ContainsAny(s.from, forbiddenAddrChars) {
 		return fmt.Errorf(errInvalidFromAddr, errors.New("control character in address"))
 	}
-	if strings.ContainsAny(to, "\r\n\x00") {
+	if strings.ContainsAny(to, forbiddenAddrChars) {
 		return fmt.Errorf(errInvalidToAddr, errors.New("control character in address"))
 	}
 
@@ -141,6 +142,43 @@ func (s *Service) SendVerificationCode(to, code string) error {
 		return nil
 	}
 	return s.sendTemplatedEmail(to, "Your Concord verification code", verificationTmpl, map[string]string{"Code": code})
+}
+
+// SendSecurityNotice sends a plain-HTML security alert email without any
+// embedded code, secret, or credential material.
+func (s *Service) SendSecurityNotice(to, subject, message string) error {
+	subject = stripControlChars(subject)
+	if s.devMode {
+		if !s.logCodes {
+			return ErrDeliveryNotConfigured
+		}
+		s.log.Info("DEV MODE — security notice email", "to", to, "subject", subject)
+		return nil
+	}
+	if strings.ContainsAny(s.from, forbiddenAddrChars) {
+		return fmt.Errorf(errInvalidFromAddr, errors.New("control character in address"))
+	}
+	if strings.ContainsAny(to, forbiddenAddrChars) {
+		return fmt.Errorf(errInvalidToAddr, errors.New("control character in address"))
+	}
+	fromAddr, err := mail.ParseAddress(s.from)
+	if err != nil {
+		return fmt.Errorf(errInvalidFromAddr, err)
+	}
+	toAddr, err := mail.ParseAddress(to)
+	if err != nil {
+		return fmt.Errorf(errInvalidToAddr, err)
+	}
+	htmlBody := "<!DOCTYPE html><html><body><h2>" + template.HTMLEscapeString(subject) +
+		"</h2><p>" + template.HTMLEscapeString(message) + "</p></body></html>"
+	msg := headerFrom + fromAddr.String() + "\r\n" +
+		"To: " + toAddr.String() + "\r\n" +
+		"Subject: " + subject + "\r\n" +
+		mimeVersion +
+		contentTypeHTML +
+		"\r\n" +
+		canonicalizeCRLF(htmlBody)
+	return s.sendMail(fromAddr.Address, toAddr.Address, msg)
 }
 
 // SendRecoveryCode sends a 6-digit account recovery code that expires in
