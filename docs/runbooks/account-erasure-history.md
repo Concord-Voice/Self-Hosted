@@ -190,6 +190,11 @@ PostgreSQL used the viewer index to look up that viewer’s 1,000 audience
 entries. These tests used synthetic rows and a single local writer.
 Measure lock waits on a representative copy before an operator rollout.
 
+Migration 000299 replaces the nested form of `erasure_history_can_read` from
+000293, which PostgreSQL planned again for every message. On an empty erasure
+history, 20,000 checks took 11.0 s before it and 1.6 s after it. A test compares
+the two forms over every combination of the access rules.
+
 An earlier PostgreSQL 16 rehearsal rolled back from 275 to 272 and reapplied
 273–275, one migration per step. Each step preserved 10,000 synthetic
 conversations and 50,000 messages. The creator constraint was unvalidated
@@ -235,7 +240,7 @@ Database voice rows alone cannot prove that a media connection has closed.
    provider release is implied by this work.
 
 Before any scoped state exists, quiesce new readers and writers and return
-to compatible binaries before reversing 298 through 291 in descending order. The 297 down refuses while an audit hold exists.
+to compatible binaries before reversing 299 through 291 in descending order. The 297 down refuses while an audit hold exists.
 Migrations 276–288 belong to other work. Leave them in place when rolling back
 this change. An older target also requires the rollback checks of each of
 those migrations. See the [migrations README](../../services/control-plane/migrations/README.md).
