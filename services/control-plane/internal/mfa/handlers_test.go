@@ -3064,22 +3064,32 @@ func TestMFAFlagsWriteReadsTheFactorsAfterWaitingForTheRowLock(t *testing.T) {
 
 // --- TOTP Setup: Requires MFA code when MFA is already active ---
 
+// An account whose factor is a security key proves it before it adds an
+// authenticator app. An account that already has an app is refused before the
+// step-up, so the refusal spends no backup code.
 func TestTOTPSetupRequiresMFAWhenActive(t *testing.T) {
 	ts := setupTS(t)
-	user := ts.CreateTestUser(t, "totpsetupmfa")
-	enrollTOTP(t, ts, user)
+	setup := func(user testhelpers.TestUser) *httptest.ResponseRecorder {
+		return ts.DoRequest("POST", urlTOTPSetup, map[string]interface{}{
+			"password": testPassword,
+		}, testhelpers.AuthHeaders(user.AccessToken))
+	}
 
-	// Try setup without mfa_code — should fail because MFA is active
-	// requirePasswordAndMFA runs before the "already enabled" check,
-	// so the handler demands an MFA code first.
-	w := ts.DoRequest("POST", urlTOTPSetup, map[string]interface{}{
-		"password": testPassword,
-	}, testhelpers.AuthHeaders(user.AccessToken))
-
+	keyUser := ts.CreateTestUser(t, "totpsetupkey")
+	_, err := ts.DB.Exec(`INSERT INTO user_mfa_webauthn (user_id, credential_id, credential_name, credential_type, public_key, sign_count)
+		VALUES ($1, 'setup-id', 'Key', 'public-key', 'setup-key', 0)`, keyUser.ID)
+	require.NoError(t, err)
+	w := setup(keyUser)
 	assert.Equal(t, http.StatusForbidden, w.Code)
 	var body map[string]interface{}
 	testhelpers.ParseJSON(t, w, &body)
 	assert.Equal(t, true, body["mfa_required"])
+	assert.Equal(t, []interface{}{"webauthn"}, body["methods"])
+
+	appUser := ts.CreateTestUser(t, "totpsetupmfa")
+	enrollTOTP(t, ts, appUser)
+	w = setup(appUser)
+	assert.Equal(t, http.StatusConflict, w.Code, w.Body.String())
 }
 
 // --- TOTP Disable: Not enrolled (idempotent cleanup) ---

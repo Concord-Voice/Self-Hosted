@@ -78,6 +78,11 @@ func ResolveContexts(ctx context.Context, tx *sql.Tx, subject uuid.UUID) (Snapsh
 		return Snapshot{}, err
 	}
 
+	obligated, err := AccountObligations(ctx, tx, subject)
+	if err != nil {
+		return Snapshot{}, err
+	}
+
 	contexts := make([]Context, 0, len(servers)+len(channels)+len(dms))
 	contexts = append(contexts, servers...)
 	contexts = append(contexts, channels...)
@@ -98,10 +103,30 @@ func ResolveContexts(ctx context.Context, tx *sql.Tx, subject uuid.UUID) (Snapsh
 
 	blockers := append(serverBlockers, channelBlockers...)
 	blockers = append(blockers, dmBlockers...)
+	if obligated {
+		blockers = append(blockers, blocker("account-obligation"))
+	}
 	blockers = uniqueSorted(blockers)
 	snapshot := Snapshot{Contexts: contexts, Blockers: blockers}
 	snapshot.Revision = snapshotFingerprint(snapshot)
 	return snapshot, nil
+}
+
+// AccountObligations reports provider or billing state that erasure cannot hand
+// over yet: open seats, boost slots, an enrolled account key and stored feedback
+// screenshots. Such an account is refused before admission, because it could
+// lose its content and then never finish. Final removal checks again.
+func AccountObligations(ctx context.Context, tx *sql.Tx, subject uuid.UUID) (bool, error) {
+	var found bool
+	err := tx.QueryRowContext(ctx, `SELECT
+ EXISTS(SELECT FROM subscription_seats WHERE (payer_user_id=$1 OR holder_user_id=$1) AND state IN ('pending','active','leaving'))
+ OR EXISTS(SELECT FROM bundle_boost_slots WHERE owner_user_id=$1)
+ OR EXISTS(SELECT FROM account_key_bindings WHERE user_id=$1 AND status<>'unenrolled')
+ OR EXISTS(SELECT FROM feedback_screenshot_uploads WHERE user_id=$1 AND put_completed)`, subject).Scan(&found)
+	if err != nil {
+		return false, ErrUnavailable
+	}
+	return found, nil
 }
 
 func resolveServerContexts(ctx context.Context, tx *sql.Tx, subject uuid.UUID) ([]Context, map[uuid.UUID][]uuid.UUID, []string, error) {
@@ -109,8 +134,8 @@ func resolveServerContexts(ctx context.Context, tx *sql.Tx, subject uuid.UUID) (
 		SELECT s.id, s.owner_id,
 			EXISTS (SELECT 1 FROM server_members sm WHERE sm.server_id = s.id AND sm.user_id = $1),
 			EXISTS (SELECT 1 FROM server_members sm WHERE sm.server_id = s.id AND sm.user_id <> $1),
-			EXISTS (SELECT 1 FROM messages m JOIN channels c ON c.id = m.channel_id WHERE c.server_id = s.id AND m.user_id <> $1),
-			EXISTS (SELECT 1 FROM media_files mf JOIN channels c ON c.id = mf.channel_id WHERE c.server_id = s.id AND mf.uploader_id <> $1),
+			EXISTS (SELECT 1 FROM messages m JOIN channels c ON c.id = m.channel_id WHERE c.server_id = s.id AND m.user_id IS DISTINCT FROM $1),
+			EXISTS (SELECT 1 FROM media_files mf JOIN channels c ON c.id = mf.channel_id WHERE c.server_id = s.id AND mf.uploader_id IS DISTINCT FROM $1),
 			EXISTS (SELECT 1 FROM channel_keys ck JOIN channels c ON c.id = ck.channel_id WHERE c.server_id = s.id AND ck.user_id <> $1),
 			EXISTS (SELECT 1 FROM pending_key_requests pkr JOIN channels c ON c.id = pkr.channel_id WHERE c.server_id = s.id AND pkr.user_id <> $1),
 			EXISTS (SELECT 1 FROM channel_read_states crs JOIN channels c ON c.id = crs.channel_id WHERE c.server_id = s.id AND crs.user_id <> $1),
@@ -243,8 +268,8 @@ func resolveDMContexts(ctx context.Context, tx *sql.Tx, subject uuid.UUID) ([]Co
 		SELECT dc.id, dc.created_by, dc.is_group, dc.is_personal,
 			EXISTS (SELECT 1 FROM dm_participants dp WHERE dp.conversation_id = dc.id AND dp.user_id = $1),
 			EXISTS (SELECT 1 FROM dm_participants dp WHERE dp.conversation_id = dc.id AND dp.user_id <> $1),
-			EXISTS (SELECT 1 FROM dm_messages dm WHERE dm.conversation_id = dc.id AND dm.user_id <> $1),
-			EXISTS (SELECT 1 FROM media_files mf WHERE mf.conversation_id = dc.id AND mf.uploader_id <> $1),
+			EXISTS (SELECT 1 FROM dm_messages dm WHERE dm.conversation_id = dc.id AND dm.user_id IS DISTINCT FROM $1),
+			EXISTS (SELECT 1 FROM media_files mf WHERE mf.conversation_id = dc.id AND mf.uploader_id IS DISTINCT FROM $1),
 			EXISTS (SELECT 1 FROM dm_channel_keys dck WHERE dck.conversation_id = dc.id AND dck.user_id <> $1),
 			EXISTS (SELECT 1 FROM dm_pending_key_requests dpkr WHERE dpkr.conversation_id = dc.id AND dpkr.user_id <> $1),
 			EXISTS (SELECT 1 FROM dm_read_states drs WHERE drs.conversation_id = dc.id AND drs.user_id <> $1),

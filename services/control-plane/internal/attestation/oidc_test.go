@@ -946,8 +946,12 @@ func TestOIDCVerifier_JWKSCooldown_FailedFetchRespectsCooldown(t *testing.T) {
 
 	// After cooldown expires, fetch runs once and verifies.
 	advanceClock(cooldown + time.Second)
-	sub, err := v.VerifySPA(ctx, raw)
-	require.NoError(t, err)
+	// As above, the first call can still share the previous call's cooldown error.
+	var sub string
+	require.Eventually(t, func() bool {
+		sub, err = v.VerifySPA(ctx, raw)
+		return err == nil
+	}, 5*time.Second, time.Millisecond)
 	require.Equal(t, canonicalSubject, sub)
 	require.Equal(t, int64(2), jwksFetches.Load())
 }

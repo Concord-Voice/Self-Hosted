@@ -2,7 +2,7 @@
 
 GHSA-g3hv-75wg-m249 affects minimatch versions from 7.0.0 up to, but not including, 11.0.1, and is first fixed in 11.0.1. The 3.x line is outside the affected range. Self-Hosted CI found affected versions in the media-plane lint dependencies (`services/media-plane/package-lock.json`) and its license inventory tool (`.github/tools/license-checker/package-lock.json`). The media lockfile resolves minimatch 11.0.25 for ESLint and TypeScript-ESLint, inside the ranges they now declare.
 
-The old CI license checker depends on `glob@7`, which reads minimatch's `_glob` matcher field. Forcing minimatch 11 under that old glob crashes the checker during a real production inventory. The locked tool therefore uses `license-checker-rseidelsohn@5.0.1` with tool-local overrides: minimatch `^11.0.25` and glob `^14.0.3` (glob 14.0.3 also clears GHSA-3g3m-2fjr-6pw4), tar `8.2.2`, and node-gyp `^13.2.0`. node-gyp 13 moves undici off 6.29.2, which carries CVE-2026-133487 and has no patched 6.x release. The tree installs with `--ignore-scripts`, so node-gyp never runs. These overrides cross nine declared dependency ranges, recorded in the tool's `.override-range-baseline.json`; the linter must continue to expose any new consumer or range change.
+The old CI license checker depends on `glob@7`, which reads minimatch's `_glob` matcher field. Forcing minimatch 11 under that old glob crashes the checker during a real production inventory. The locked tool therefore uses `license-checker-rseidelsohn@5.0.1` with tool-local overrides: minimatch `^11.0.26` and glob `^15.0.14` (glob 15.0.14 is the first version that clears GHSA-w4g8-mp59-hhc3; it also clears GHSA-ph72-6qx5-m2gq, GHSA-c2rc-mfgr-7g6v, GHSA-hp5p-9wvv-f553 and GHSA-3g3m-2fjr-6pw4), tar `8.2.2`, and node-gyp `^13.2.0`. node-gyp 13 moves undici off 6.29.2, which carries CVE-2026-133487 and has no patched 6.x release. The tree installs with `--ignore-scripts`, so node-gyp never runs. These overrides cross nine declared dependency ranges, recorded in the tool's `.override-range-baseline.json`; the linter must continue to expose any new consumer or range change.
 
 The root workspace now resolves minimatch 11.0.25 within the ranges declared by ESLint 10.17.0, `@eslint/config-array` 0.23.7, and `@typescript-eslint/typescript-estree` 8.77.0. The two temporary scoped minimatch overrides and their three baseline rows have been removed.
 
@@ -10,11 +10,13 @@ The root workspace keeps the scoped `@microsoft/eslint-formatter-sarif` override
 
 The admin and media workspaces each retain their minimatch override as a version floor. Neither
 needs a baseline row for it, because their consumers now declare minimatch 11.
-Their lockfiles resolve ESLint 10.17.0 and TypeScript-ESLint 8.76.0. Both lockfiles resolve
-`@typescript/native` to 7.0.2. Each lockfile contains four nested
-`@typescript-eslint/typescript-estree` 8.76.0 entries. All eight entries declare the optional peer
-`npm:typescript@>=7.1.0-dev.20261009.1 || >=7.1.0-beta <7.1.0-dev`. The locked compiler version
-falls outside that range. Verify peer compatibility when a supported compiler is available.
+Their lockfiles resolve ESLint 10.17.0. The media lockfile resolves TypeScript-ESLint 8.77.0 and
+`@typescript/native` 7.1.2, with one `@typescript-eslint/typescript-estree` 8.77.0 entry. The admin
+lockfile resolves TypeScript-ESLint 8.76.0 and `@typescript/native` 7.0.2, with four nested
+`@typescript-eslint/typescript-estree` 8.76.0 entries. All five entries declare the optional peer
+`npm:typescript@>=7.1.0-dev.20261009.1 || >=7.1.0-beta <7.1.0-dev`. The media compiler is inside
+that range. The admin compiler is outside it. Verify peer compatibility in the admin workspace
+when it moves to a supported compiler.
 Before retiring either minimatch override, verify that workspace's dependency tree with the
 override-range check, a frozen npm install, and workspace lint.
 

@@ -93,6 +93,11 @@ func (s *AuthorizationStore) Begin(adminID, action string, req actionRequest) (s
 	if _, _, no := s.jobs.commands(action, req); no != nil {
 		return "", nil, no
 	}
+	if action == "update" {
+		if no := s.jobs.updateEligibility(); no != nil {
+			return "", nil, no
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.now()

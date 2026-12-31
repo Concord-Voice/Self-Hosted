@@ -20,27 +20,44 @@ func (e exitErr) Error() string { return fmt.Sprintf("exit %d", int(e)) }
 func (e exitErr) ExitCode() int { return int(e) }
 
 type fakeRunner struct {
-	mu   sync.Mutex
-	args [][]string
-	out  string
-	err  error
-	wait chan struct{}
+	mu           sync.Mutex
+	args         [][]string
+	out          string
+	err          error
+	checkOut     string
+	checkOutputs []string
+	checkErr     error
+	wait         chan struct{}
 }
 
 func (f *fakeRunner) Run(ctx context.Context, args []string, w io.Writer) error {
 	f.mu.Lock()
-	f.args = append(f.args, args)
+	check := len(args) == 2 && args[0] == "update" && args[1] == "--check"
+	if !check || f.checkOut != "" || len(f.checkOutputs) != 0 || f.checkErr != nil {
+		f.args = append(f.args, append([]string(nil), args...))
+	}
+	out, err, checkOut, checkErr, wait := f.out, f.err, f.checkOut, f.checkErr, f.wait
+	if check && len(f.checkOutputs) != 0 {
+		checkOut = f.checkOutputs[0]
+		f.checkOutputs = f.checkOutputs[1:]
+	}
 	f.mu.Unlock()
-	if _, err := io.WriteString(w, f.out); err != nil {
+	if check {
+		if checkOut == "" {
+			checkOut = "ready\n"
+		}
+		out, err = checkOut, checkErr
+	}
+	if _, err := io.WriteString(w, out); err != nil {
 		return err
 	}
-	if f.wait != nil {
+	if wait != nil {
 		select {
-		case <-f.wait:
+		case <-wait:
 		case <-ctx.Done():
 		}
 	}
-	return f.err
+	return err
 }
 
 func get(t *testing.T, s *Server, method, target string) *httptest.ResponseRecorder {

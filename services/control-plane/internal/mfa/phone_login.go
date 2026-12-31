@@ -11,7 +11,10 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/auth"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/config"
 	"github.com/gin-gonic/gin"
+	"github.com/redis/go-redis/v9"
 )
+
+const redisKeyRecoveryPhoneApproved = "mfa_recovery_phone_approved:%s"
 
 type phoneChallengeSendRequest struct {
 	ChallengeToken string `json:"mfa_challenge_token" binding:"required"`
@@ -128,12 +131,22 @@ func (h *Handler) verifyPhoneChallenge(ctx context.Context, c *gin.Context, req 
 	if state.purpose == PurposeLogin && !h.allowDelivery(c, claims, claims.EmailPhoneHardened, true) {
 		return
 	}
+	recovery, code := state.purpose == PurposeRecoveryChallenge, strings.TrimSpace(req.Code)
+	approvedKey, approved := fmt.Sprintf(redisKeyRecoveryPhoneApproved, claims.ID), ""
+	if recovery {
+		var err error
+		if approved, err = h.redis.Get(ctx, approvedKey).Result(); err != nil && !errors.Is(err, redis.Nil) {
+			h.verifyDependencyFailed(c, fmt.Errorf("read approved recovery code: %w", err))
+			return
+		}
+	}
 	proof, err := h.phone.CheckChallenge(ctx, PhoneChallengeCheck{
-		UserID:          claims.UserID,
-		ChallengeJTI:    claims.ID,
-		CredentialEpoch: claims.CredentialEpoch,
-		Purpose:         phonePurpose(state.purpose),
-		Code:            strings.TrimSpace(req.Code),
+		ApprovedCodeHash: approved,
+		UserID:           claims.UserID,
+		ChallengeJTI:     claims.ID,
+		CredentialEpoch:  claims.CredentialEpoch,
+		Purpose:          phonePurpose(state.purpose),
+		Code:             code,
 	})
 	if err != nil {
 		switch {
@@ -147,7 +160,14 @@ func (h *Handler) verifyPhoneChallenge(ctx context.Context, c *gin.Context, req 
 		}
 		return
 	}
-	if state.purpose == PurposeRecoveryChallenge {
+	if recovery {
+		// Kept for a repeat when a fault stops the proof below. Without it no code resumes.
+		// A value already there is this code: it keeps its end.
+		keepCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), postCommitTimeout)
+		if err := h.redis.SetNX(keepCtx, approvedKey, sha256Hex(code), phoneOperationTTL).Err(); err != nil {
+			h.log.Warn("Could not keep an approved recovery phone code", "error", err)
+		}
+		cancel()
 		h.completeVerifiedRecoveryPhone(ctx, c, claims, proof, req.IncludeRemainingMethods)
 		return
 	}

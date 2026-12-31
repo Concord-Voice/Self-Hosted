@@ -109,7 +109,7 @@ Migrations 000229 and 000230 add per-database runtime roles: a login role with r
 
 The [SQL migrations](../services/control-plane/migrations) also define roles, channel overrides, attachment records, retention rules and indexes. The `link_preview_policies` table stores each account’s encrypted link preview policy separately from general preferences. Media records identify the storage backend for each object. Backups need both the database records and the referenced objects.
 
-Migrations 273–275 add the disabled account-erasure-history schema. `internal/erasurehistory` holds the version 2 decision, receipt, revision, reader-grant, and durable-work records. The capability remains disabled until a separately approved deployment wires the verification, mail, worker, and recovery adapters. [Account-erasure history runbook](runbooks/account-erasure-history.md) documents the activation and rollback boundary.
+Migrations 273–275 and 291–295 stage the disabled account-erasure-history schema. Migrations 291–293 add detached attribution, independent item-audience limits, holds, and per-item progress. Migration 294 records payload-free local mutation receipts. Migration 295 fences media generations and persists leased reclaim obligations. `internal/erasurehistory`, `internal/erasurejournal`, `internal/erasurerecovery`, and `internal/erasuremedia` provide the corresponding staged logic. The capability remains unavailable until a separately approved deployment injects verification, mail, scheduler, storage-provider, and independent-witness adapters. The legacy backup and wrapper startup checks refuse scoped erasure state or a recovery marker. The standalone binary checks only the database state. An interrupted legacy restore can be retried with the same archive or another verified backup of the same release. [Account-erasure history runbook](runbooks/account-erasure-history.md) documents the staged boundary.
 
 ## Message delivery and key rotation
 
@@ -127,6 +127,8 @@ Clients use AES-256-GCM for messages and RSA-OAEP to wrap channel keys for recip
 The client encrypts a message attachment before upload. The control plane stores its object and records its placement. A recipient gets the ciphertext through the control plane and decrypts it locally.
 
 The server can decode profile images such as avatars and banners. It processes them before storage. The same bucket can therefore contain both ciphertext and server-readable images. [Upload and delivery](../services/control-plane/internal/media)
+
+Feedback screenshots are also server-readable. A pending one expires after 72 hours. On a self-hosted instance a submitted one stops being readable 45 days after its submission, or when its owner withdraws it. The [lifecycle worker](../services/control-plane/internal/feedbackscreenshots/service.go) then deletes the stored object, and after that its media record, so a failed deletion stays counted and is retried every hour. A marker without owner or image stays for another 45 days.
 
 The installer records `SELFHOST_STORAGE_MODE` during fresh configuration. Bundled mode uses MinIO and a named volume. In `byo-s3` mode, the [storage overlay](../docker-compose.byo-s3.yml) selects the external S3-compatible provider for the instance. Changing an endpoint does not move existing objects. [Storage guide](https://github.com/Concord-Voice/Self-Hosted/wiki/Storage)
 

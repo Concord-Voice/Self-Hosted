@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/loginfamily"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/erasureproof"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
@@ -55,7 +56,8 @@ func newOperationFixture(t *testing.T) operationFixture {
 	require.NoError(t, err)
 	authority := &testAuthority{}
 	service := &Service{
-		DB: db,
+		DB:      db,
+		Journal: erasureproof.FencedJournal(t, db),
 		Contract: Contract{
 			Realm: "test", Operator: "operator", PolicyURL: "https://policy.example.test",
 			CapabilityVersion: "2", DisclosureVersion: "2026-12-26", Key: make([]byte, 32),
@@ -135,6 +137,49 @@ func TestConfirmReplayDisablesOnlyOnce(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 1, f.authority.starts)
 	assert.Equal(t, 1, f.authority.disables)
+}
+
+func TestConfirmWithoutJournalFailsBeforeAuthorityOrAdmission(t *testing.T) {
+	f := newOperationFixture(t)
+	f.service.Journal = nil
+	review := prepare(t, f)
+
+	result, err := f.service.Confirm(f.ctx, f.actor, ConfirmRequest{
+		OperationID: review.OperationID, OperationNonce: review.OperationNonce, Action: review.Action,
+		ReviewRevision: review.ReviewRevision, ContextDecisions: review.ContextDecisions, Password: "proof",
+	})
+	require.ErrorIs(t, err, ErrUnavailable)
+	assert.Zero(t, result)
+	assert.Zero(t, f.authority.starts, "a disabled journal must reject before reserving a proof attempt")
+	assert.Zero(t, f.authority.disables, "a disabled journal must not disable the account")
+
+	var state string
+	require.NoError(t, f.db.QueryRow(`SELECT state FROM erasure_history_operations WHERE operation_id=$1`, review.OperationID).Scan(&state))
+	assert.Equal(t, string(Ready), state)
+	var jobs int
+	require.NoError(t, f.db.QueryRow(`SELECT count(*) FROM erasure_history_jobs WHERE operation_id=$1`, review.OperationID).Scan(&jobs))
+	assert.Zero(t, jobs)
+	var disabled bool
+	require.NoError(t, f.db.QueryRow(`SELECT disabled FROM users WHERE id=$1`, f.actor.UserID).Scan(&disabled))
+	assert.False(t, disabled)
+}
+
+func TestConfirmReplayRemainsAvailableAfterJournalIsDisabled(t *testing.T) {
+	f := newOperationFixture(t)
+	review := prepare(t, f)
+	request := ConfirmRequest{
+		OperationID: review.OperationID, OperationNonce: review.OperationNonce, Action: review.Action,
+		ReviewRevision: review.ReviewRevision, ContextDecisions: review.ContextDecisions, Password: "proof",
+	}
+	_, err := f.service.Confirm(f.ctx, f.actor, request)
+	require.NoError(t, err)
+	f.service.Journal = nil
+
+	result, err := f.service.Confirm(f.ctx, f.actor, request)
+	require.NoError(t, err)
+	assert.Equal(t, string(InProgress), result.State)
+	assert.Equal(t, 1, f.authority.starts, "replay must not reserve a new proof attempt")
+	assert.Equal(t, 1, f.authority.disables, "replay must not repeat account disablement")
 }
 
 func TestScopedAndLegacyQueuesExcludeEachOther(t *testing.T) {

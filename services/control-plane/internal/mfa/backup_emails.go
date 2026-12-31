@@ -267,7 +267,8 @@ func (h *Handler) VerifyBackupEmail(c *gin.Context) {
 	actualHash := hashCodeSHA256(code)
 	if subtle.ConstantTimeCompare([]byte(expectedHash), []byte(actualHash)) != 1 {
 		h.recordWrongOTPAttempt(ctx, fmt.Sprintf(redisKeyBackupEmailVerifyCode, backupID))
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "Incorrect verification code"})
+		// Not a 401: the apps read that as an ended session and send the code again.
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Incorrect verification code"})
 		return
 	}
 
@@ -283,6 +284,10 @@ func (h *Handler) VerifyBackupEmail(c *gin.Context) {
 		return
 	}
 	if _, err := stepup.LockSubjectTx(ctx, tx, userID, stepup.LockForShare, middleware.TokenCredentialEpoch(c)); err != nil {
+		if err.Status >= http.StatusInternalServerError {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedVerifyBackupEmail})
+			return
+		}
 		c.JSON(http.StatusUnauthorized, gin.H{"error": stepup.ErrMsgAuthenticationRequired})
 		return
 	}
@@ -725,7 +730,8 @@ func (h *Handler) consumePrimaryEmailChangeCode(ctx context.Context, userID, cha
 	parts := strings.SplitN(stored, ":", 3)
 	if len(parts) != 3 || parts[0] != userID || subtle.ConstantTimeCompare([]byte(parts[2]), []byte(hashCodeSHA256(code))) != 1 {
 		h.recordWrongOTPAttempt(ctx, key)
-		return "", "", http.StatusUnauthorized, "Incorrect verification code"
+		// Not a 401, for the same reason as in VerifyBackupEmail.
+		return "", "", http.StatusBadRequest, "Incorrect verification code"
 	}
 	return parts[1], mfaProof, 0, ""
 }

@@ -312,6 +312,7 @@ graphify-out/*
 /backups/
 # An interrupted restore can leave its staged .env copy behind.
 /.env.restore.*
+/.concord-erasure-recovery-quarantine*
 
 # A stray `go build ./cmd/concord-agent` output.
 services/control-plane/concord-agent

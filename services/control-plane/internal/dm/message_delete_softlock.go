@@ -365,7 +365,7 @@ func (h *Handler) deleteDMMessageTx(ctx context.Context, t dmMessageDeleteTarget
 			var locked dmDeletedMessage
 			//nolint:gosec // G202: the filter is a compile-time constant; all values are parameterized.
 			if err := tx.QueryRowContext(ctx,
-				`SELECT m.user_id, m.created_at, m.pinned_at FROM dm_messages m WHERE m.id = $1 AND m.conversation_id = $2`+hiddenRangeFilter(3)+` FOR UPDATE`,
+				`SELECT m.user_id, m.created_at, m.pinned_at FROM dm_messages m WHERE m.id = $1 AND m.conversation_id = $2 AND m.user_id IS NOT NULL`+hiddenRangeFilter(3)+` FOR UPDATE`,
 				t.messageID, t.convID, t.userID,
 			).Scan(&locked.authorID, &locked.createdAt, &locked.pinnedAt); err != nil {
 				return fmt.Errorf("recheck DM message author: %w", err)
