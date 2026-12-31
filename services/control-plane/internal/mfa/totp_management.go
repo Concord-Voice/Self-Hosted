@@ -1246,7 +1246,6 @@ func (h *Handler) TOTPRotateFinish(c *gin.Context) {
 		return
 	}
 
-	h.invalidatePermissionState(ctx, userID)
 	h.delBestEffort(ctx, "Could not clear a finished TOTP rotation", userID, fmt.Sprintf(redisKeyTOTPRotate, userID, req.RotationID), attemptsKey)
 	h.emitHTTPEvent(c, securityevent.Event{EventType: securityevent.EventMFA, Outcome: securityevent.OutcomeSuccess, Severity: securityevent.SeverityInformational, ReasonCode: securityevent.ReasonFactorRotated, AuthMethod: totpRotateAuthMethod(pending.Proof)})
 
@@ -1345,7 +1344,11 @@ func (h *Handler) commitTOTPRotation(c *gin.Context, userID string, pending totp
 		h.failTOTPRotate(c, http.StatusInternalServerError, "swap secret", err)
 		return "", false
 	}
-	if err := tx.Commit(); err != nil {
+	err = tx.Commit()
+	// Whatever Commit returned, as in withMFAFactorWriteTx: an error does not
+	// prove a rollback.
+	h.invalidatePermissionState(ctx, userID)
+	if err != nil {
 		h.failTOTPRotate(c, http.StatusInternalServerError, "commit rotation", err)
 		return "", false
 	}

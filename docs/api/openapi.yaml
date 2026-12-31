@@ -16884,8 +16884,10 @@ paths:
                 $ref: '#/components/schemas/Error'
         '403':
           description: >-
-            The password or the second factor is missing or wrong. When it is missing, the
-            body sets `mfa_required` and `methods`, the factors this account can use here:
+            The password or the second factor is missing or wrong. When it is missing, when a
+            security-key token is invalid or already used, or when an Email or Phone code comes
+            from an account whose sign-in requires both together, the body sets `mfa_required`
+            and `methods`, the factors this account can use here:
             `webauthn` alone, or `totp`, `backup_code` and any usable `email` and `phone`.
           content:
             application/json:

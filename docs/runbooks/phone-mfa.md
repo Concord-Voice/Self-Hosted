@@ -287,7 +287,9 @@ before changing the key.
 
 To rotate the MFA encryption key, roll the new active key and the old
 decrypt-only key to every serving replica and drain writers that still use the
-old active version. Run `mfa-rekey` from the same release as the server or
+old active version. Then wait 10 minutes, because an authenticator replacement
+started before the change can still be finished with the old key version until it
+expires. Run `mfa-rekey` from the same release as the server or
 later, because an older one does not know about consent records and can report
 success too early. It re-encrypts verified phone factors and the numbers in
 consent records, including records whose account is gone. A pending phone

@@ -317,3 +317,22 @@ func TestTOTPRotate_ExpiredPhoneApprovalFreesTheNumber(t *testing.T) {
 
 	require.Equal(t, http.StatusOK, send.Code, send.Body.String())
 }
+
+// A phone kept for recovery only still approves a replacement, for the login
+// that asked for the code and no other.
+func TestTOTPRotate_RecoveryOnlyPhoneAndAnotherLogin(t *testing.T) {
+	provider := &toggleablePhoneProvider{status: phoneverify.StatusApproved}
+	ts, user, challengeID, _ := sentPhoneRotation(t, provider)
+	_, err := ts.DB.Exec(`UPDATE users SET recovery_only_methods = '{sms}' WHERE id = $1`, user.ID)
+	require.NoError(t, err)
+	begin := func(access string) *httptest.ResponseRecorder {
+		return ts.DoRequest(http.MethodPost, "/api/v1/mfa/totp/rotate/begin", map[string]any{
+			"password": testPassword, "method": "phone", "challenge_id": challengeID, "mfa_code": "123456",
+		}, testhelpers.AuthHeaders(access))
+	}
+
+	other := begin(ts.RenewedAccessToken(t, user.ID))
+	require.Equal(t, http.StatusForbidden, other.Code, other.Body.String())
+	own := begin(user.AccessToken)
+	require.Equal(t, http.StatusOK, own.Code, own.Body.String())
+}
