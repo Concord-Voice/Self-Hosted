@@ -56,6 +56,12 @@ type Runner interface {
 	Run(ctx context.Context, args []string, w io.Writer) error
 }
 
+// WriteRunner also passes input to the CLI on standard input.
+type WriteRunner interface {
+	Runner
+	RunInput(ctx context.Context, args []string, input string, w io.Writer) error
+}
+
 // Server serves the agent's HTTP API on the unix socket.
 type Server struct {
 	run             Runner

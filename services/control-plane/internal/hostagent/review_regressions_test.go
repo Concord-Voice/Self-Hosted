@@ -143,7 +143,7 @@ func TestJobAuditFailuresAreLoggedWithJobID(t *testing.T) {
 	server.audit.syncFile = func(*os.File) error { return errors.New("injected fsync failure") }
 	list, err := server.authorizations.authorizers.List()
 	require.NoError(t, err)
-	_, err = server.writes.start("stop", list[0].AdminID, actionRequest{}, [][]string{{"stop"}}, shortJobBudget)
+	_, err = server.writes.start("stop", list[0].AdminID, actionRequest{}, [][]string{{"stop"}}, shortJobBudget, "")
 	require.Error(t, err)
 	require.Regexp(t, `host-agent audit admission event failed job=[0-9a-f]{32}`, logs.String())
 }

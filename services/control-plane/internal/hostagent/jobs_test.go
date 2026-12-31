@@ -136,7 +136,7 @@ func setRunnerOutputs(f *fakeRunner, outputs ...string) {
 }
 
 func TestUpdateEligibilityRefusesBeforeProofWithoutSpendingBackup(t *testing.T) {
-	for _, reason := range []string{"update_requires_checkout", "update_requires_signers", "update_check_failed"} {
+	for _, reason := range []string{"update_requires_checkout", "update_requires_signers", "update_requires_backup_key", "update_check_failed"} {
 		t.Run(reason, func(t *testing.T) {
 			output := reason + "\n"
 			if reason == "update_check_failed" {
@@ -170,7 +170,7 @@ func TestUpdateEligibilityRefusesBeforeProofWithoutSpendingBackup(t *testing.T) 
 }
 
 func TestUpdateEligibilityIsRecheckedAfterProofBeforeAdmission(t *testing.T) {
-	for _, reason := range []string{"update_requires_checkout", "update_requires_signers", "update_check_failed"} {
+	for _, reason := range []string{"update_requires_checkout", "update_requires_signers", "update_requires_backup_key", "update_check_failed"} {
 		t.Run(reason, func(t *testing.T) {
 			runner := &fakeRunner{}
 			server, _ := writeServer(t, runner)
@@ -486,7 +486,7 @@ func TestBackupAdmissionDoesNotSpendWindowWithoutAJob(t *testing.T) {
 			} else {
 				s.writes.marker = filepath.Join(t.TempDir(), "missing", "write-in-progress")
 			}
-			job, err := s.writes.start("backup", list[0].AdminID, actionRequest{}, [][]string{{"backup", jsonFlag}}, longJobBudget)
+			job, err := s.writes.start("backup", list[0].AdminID, actionRequest{}, [][]string{{"backup", jsonFlag}}, longJobBudget, "")
 			require.Error(t, err)
 			require.Nil(t, job)
 			_, err = os.Stat(s.writes.admission)
@@ -507,7 +507,7 @@ func TestBackupAdmissionDoesNotSpendWindowWithoutAJob(t *testing.T) {
 				replacement.writes.now = s.writes.now
 				s = replacement
 			}
-			job, err = s.writes.start("backup", list[0].AdminID, actionRequest{}, [][]string{{"backup", jsonFlag}}, longJobBudget)
+			job, err = s.writes.start("backup", list[0].AdminID, actionRequest{}, [][]string{{"backup", jsonFlag}}, longJobBudget, "")
 			require.NoError(t, err)
 			require.NotNil(t, job)
 			waitJob(t, s, job.ID)
@@ -533,7 +533,7 @@ func TestBackupAdmissionCommitFailureRemovesMarker(t *testing.T) {
 		}
 		return f.Sync()
 	}
-	job, err := s.writes.start("backup", list[0].AdminID, actionRequest{}, [][]string{{"backup", jsonFlag}}, longJobBudget)
+	job, err := s.writes.start("backup", list[0].AdminID, actionRequest{}, [][]string{{"backup", jsonFlag}}, longJobBudget, "")
 	require.ErrorContains(t, err, "publish backup admission state")
 	require.Nil(t, job)
 	lines := readAuditLines(t, s.audit.path)
@@ -548,7 +548,7 @@ func TestBackupAdmissionCommitFailureRemovesMarker(t *testing.T) {
 
 	require.NoError(t, os.Remove(s.writes.admission))
 	s.audit.syncFile = func(f *os.File) error { return f.Sync() }
-	job, err = s.writes.start("backup", list[0].AdminID, actionRequest{}, [][]string{{"backup", jsonFlag}}, longJobBudget)
+	job, err = s.writes.start("backup", list[0].AdminID, actionRequest{}, [][]string{{"backup", jsonFlag}}, longJobBudget, "")
 	require.NoError(t, err)
 	require.NotNil(t, job)
 	waitJob(t, s, job.ID)
@@ -611,7 +611,7 @@ func TestBackupAdmissionConcurrent(t *testing.T) {
 	for range 2 {
 		go func() {
 			<-start
-			job, err := s.writes.start("backup", list[0].AdminID, actionRequest{}, [][]string{{"backup", jsonFlag}}, longJobBudget)
+			job, err := s.writes.start("backup", list[0].AdminID, actionRequest{}, [][]string{{"backup", jsonFlag}}, longJobBudget, "")
 			results <- result{job: job, err: err}
 		}()
 	}
@@ -634,7 +634,7 @@ func TestBackupAdmissionConcurrent(t *testing.T) {
 	for range 4 {
 		go func() {
 			<-start
-			job, err := s.writes.start("backup", list[0].AdminID, actionRequest{}, [][]string{{"backup", jsonFlag}}, longJobBudget)
+			job, err := s.writes.start("backup", list[0].AdminID, actionRequest{}, [][]string{{"backup", jsonFlag}}, longJobBudget, "")
 			results <- result{job: job, err: err}
 		}()
 	}

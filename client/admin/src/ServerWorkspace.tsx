@@ -36,6 +36,22 @@ function errorCopy(error: unknown): string {
   return "The host agent could not answer this request.";
 }
 
+// Warnings leave `ok` true. An unknown one is shown by its name.
+const WARNINGS: Record<string, string> = {
+  authority_delegation_expiring:
+    "The account-key delegation expires within 21 days. Renew it on the host.",
+  nats_certificate_expiring:
+    "The message broker certificate expires soon. Renew it on the host.",
+  backup_key_missing:
+    "Backups and updates are off until a host-root operator runs concord-selfhost backup-key init and confirm.",
+  backup_expiry_failed:
+    "Old backups were not checked in the last three hours. Check concord-backup-expiry.service on the host.",
+  backup_review_needed:
+    "An unencrypted, damaged or missing backup needs attention on the host.",
+  backup_coverage_ending:
+    "The newest usable backup expires within seven days, or there is none. Take a backup.",
+};
+
 function serviceStatus({ state, health }: ServerService): DisplayStatus {
   if (state === "restarting") return "degraded";
   if (state === "exited" || state === "dead") return "stopped";
@@ -223,6 +239,14 @@ export function ServerWorkspace({
               <li key={check.name}>
                 <Status state={check.ok ? "healthy" : "degraded"} />
                 <span>{check.name}</span>
+              </li>
+            ))}
+            {health.warnings.map((name) => (
+              <li key={name}>
+                <Status state="degraded" />
+                <span>
+                  {Object.hasOwn(WARNINGS, name) ? WARNINGS[name] : name}
+                </span>
               </li>
             ))}
           </ul>

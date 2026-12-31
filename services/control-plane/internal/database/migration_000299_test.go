@@ -1,333 +1,113 @@
 package database_test
 
 import (
-	"database/sql"
-	"strings"
 	"testing"
 
-	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
-	"github.com/google/uuid"
-	"github.com/stretchr/testify/assert"
+	"github.com/lib/pq"
 	"github.com/stretchr/testify/require"
 )
 
-const migration000299Check = "23514" // check_violation
+// m299Items makes one item for each combination of the rules: erasure choice,
+// authorship, grant, a second admitted erasure, message state, audience limit
+// and hold. Without a grant or a listing, another viewer has it.
+const m299Items = `CREATE TEMP TABLE m299 AS
+	SELECT gen_random_uuid() AS item, gen_random_uuid() AS context, gen_random_uuid() AS audience, *
+	FROM unnest(ARRAY['channel','dm','file']) kind,
+	     unnest(ARRAY['none','keep_eligible','purge_authored']) action,
+	     unnest(ARRAY[true,false]) admitted, unnest(ARRAY[true,false]) authored, unnest(ARRAY[true,false]) granted,
+	     unnest(ARRAY['none','granted','other']) second,
+	     unnest(ARRAY['live','timed','expired','moved','missing']) message,
+	     unnest(ARRAY['none','denied','listed','unlisted']) audience_limit,
+	     unnest(ARRAY['none','active','released']) hold`
 
-func migration000299SQL(t *testing.T, direction string) string {
-	t.Helper()
-	recovery := migrationReadFile(t, "../../migrations/000299_account_recovery_window."+direction+".sql")
-	validate := migrationReadFile(t, "../../migrations/000300_validate_phone_mfa_secondary_purpose."+direction+".sql")
-	if direction == "down" {
-		return validate + "\n" + recovery
-	}
-	return recovery + "\n" + validate
-}
-
-func migration000299Fresh(t *testing.T, db *sql.DB) *sql.Tx {
-	t.Helper()
+// Migration 000299 keeps every access decision, the owner and the rights of
+// the reader function, and stops the nested call that PostgreSQL plans again
+// for each message.
+func TestMigration000299_KeepsReaderRules(t *testing.T) {
+	db, cleanup := setupOwnerDB(t)
+	defer cleanup()
 	tx, err := db.Begin()
 	require.NoError(t, err)
-	t.Cleanup(func() { migrationRollback(t, tx) })
-	_, err = tx.Exec(migration000299SQL(t, "down"))
-	require.NoError(t, err, "down must run on the migrated schema")
-	_, err = tx.Exec(migration000299SQL(t, "up"))
-	require.NoError(t, err, "up must run after down")
-	return tx
-}
-
-func migration000299TableExists(t *testing.T, tx *sql.Tx, name string) bool {
-	t.Helper()
-	var exists bool
-	require.NoError(t, tx.QueryRow(`SELECT to_regclass($1) IS NOT NULL`, name).Scan(&exists))
-	return exists
-}
-
-func migration000299ConstraintDef(t *testing.T, tx *sql.Tx, table, conname string) (def string, validated bool) {
-	t.Helper()
-	err := tx.QueryRow(`
-		SELECT pg_get_constraintdef(c.oid), c.convalidated
-		FROM pg_constraint c
-		JOIN pg_class r ON r.oid = c.conrelid
-		WHERE r.relname = $1 AND c.conname = $2
-	`, table, conname).Scan(&def, &validated)
-	if err == sql.ErrNoRows {
-		return "", false
-	}
-	require.NoError(t, err)
-	return def, validated
-}
-
-func migration000299ExpectCheck(t *testing.T, tx *sql.Tx, query string, args ...any) {
-	t.Helper()
-	_, err := tx.Exec(`SAVEPOINT m299`)
-	require.NoError(t, err)
-	_, err = tx.Exec(query, args...)
-	migrationRequirePQError(t, err, migration000299Check, "")
-	_, err = tx.Exec(`ROLLBACK TO SAVEPOINT m299`)
-	require.NoError(t, err)
-}
-
-func migration000299SeedPhoneGeneration(t *testing.T, tx *sql.Tx) uuid.UUID {
-	t.Helper()
-	var genID uuid.UUID
-	err := tx.QueryRow(`
-		INSERT INTO phone_mfa_provider_generations (service_namespace, provider_service_sid, state)
-		VALUES ($1, $2, 'active')
-		RETURNING generation_id
-	`, "m299-ns-"+uuid.NewString(), "VA00000000000000000000000000000000").Scan(&genID)
-	require.NoError(t, err)
-	return genID
-}
-
-func TestMigration000299_StaticInvariants(t *testing.T) {
-	files := []string{
-		"../../migrations/000299_account_recovery_window.up.sql",
-		"../../migrations/000299_account_recovery_window.down.sql",
-		"../../migrations/000300_validate_phone_mfa_secondary_purpose.up.sql",
-		"../../migrations/000300_validate_phone_mfa_secondary_purpose.down.sql",
-	}
-	forbiddenCols := []string{"enrolled_at", "enrol_class", "matures_at"}
-	for _, f := range files {
-		content := strings.ToLower(migrationReadFile(t, f))
-		assert.NotContains(t, content, "alter table users", "%s must not alter users table", f)
-		for _, col := range forbiddenCols {
-			assert.NotContains(t, content, col, "%s must not use forbidden column name %q", f, col)
-		}
-	}
-
-	up000299 := migrationReadFile(t, "../../migrations/000299_account_recovery_window.up.sql")
-	assert.Contains(t, up000299, "SET LOCAL lock_timeout = '3s';")
-	assert.Contains(t, up000299, "phone_mfa_operations_purpose_check_v2")
-	assert.Contains(t, up000299, "'secondary_mfa'")
-	assert.Contains(t, up000299, "NOT VALID")
-
-	down000299 := migrationReadFile(t, "../../migrations/000299_account_recovery_window.down.sql")
-	assert.Contains(t, down000299, "SET LOCAL lock_timeout = '3s';")
-	assert.Contains(t, down000299, "to_regclass('account_recovery_states')")
-	assert.Contains(t, down000299, "to_regclass('phone_mfa_operations')")
-	assert.Contains(t, down000299, "LOCK TABLE account_recovery_states IN ACCESS EXCLUSIVE MODE")
-	assert.Contains(t, down000299, "LOCK TABLE phone_mfa_operations IN ACCESS EXCLUSIVE MODE")
-	assert.Contains(t, down000299, "RAISE EXCEPTION")
-	assert.Contains(t, down000299, "VALIDATE CONSTRAINT phone_mfa_operations_purpose_check")
-
-	up000300 := migrationReadFile(t, "../../migrations/000300_validate_phone_mfa_secondary_purpose.up.sql")
-	assert.Contains(t, up000300, "SET LOCAL lock_timeout = '3s';")
-	assert.Contains(t, up000300, "VALIDATE CONSTRAINT phone_mfa_operations_purpose_check")
-
-	down000300 := strings.TrimSpace(migrationReadFile(t, "../../migrations/000300_validate_phone_mfa_secondary_purpose.down.sql"))
-	for _, line := range strings.Split(down000300, "\n") {
-		trimmed := strings.TrimSpace(line)
-		assert.True(t, trimmed == "" || strings.HasPrefix(trimmed, "--"),
-			"000300 down migration must be a comment-only no-op, got: %q", line)
-	}
-}
-
-func TestMigration000299_UpDownUpRoundTrip(t *testing.T) {
-	testhelpers.SetupTestServer(t)
-	tx := migration000299Fresh(t, testhelpers.AdminDB(t))
-
-	tables := []string{
-		"account_recovery_states",
-		"account_recovery_snapshots",
-		"account_change_challenges",
-		"sso_reauth_proofs",
-		"account_factor_removals",
-	}
-	for _, tbl := range tables {
-		assert.True(t, migration000299TableExists(t, tx, tbl), "table %s should exist after up", tbl)
-	}
-
-	def, validated := migration000299ConstraintDef(t, tx, "phone_mfa_operations", "phone_mfa_operations_purpose_check")
-	assert.Contains(t, def, "secondary_mfa")
-	assert.True(t, validated, "000300 must leave purpose CHECK validated")
-
-	_, err := tx.Exec(migration000299SQL(t, "down"))
-	require.NoError(t, err)
-	for _, tbl := range tables {
-		assert.False(t, migration000299TableExists(t, tx, tbl), "table %s should be dropped after down", tbl)
-	}
-	def, validated = migration000299ConstraintDef(t, tx, "phone_mfa_operations", "phone_mfa_operations_purpose_check")
-	assert.NotEmpty(t, def)
-	assert.NotContains(t, def, "secondary_mfa")
-	assert.True(t, validated, "down must leave original 5-value CHECK validated")
-
-	_, err = tx.Exec(migration000299SQL(t, "up"))
-	require.NoError(t, err, "up must reapply cleanly after down")
-	for _, tbl := range tables {
-		assert.True(t, migration000299TableExists(t, tx, tbl), "table %s should exist after reapply", tbl)
-	}
-	def, validated = migration000299ConstraintDef(t, tx, "phone_mfa_operations", "phone_mfa_operations_purpose_check")
-	assert.Contains(t, def, "secondary_mfa")
-	assert.True(t, validated)
-}
-
-func TestMigration000299_RefusesRollbackWithActiveRecoveryState(t *testing.T) {
-	cases := []struct {
-		name  string
-		query string
-	}{
-		{
-			name: "recovery_eligible",
-			query: `INSERT INTO account_recovery_states
-				(user_id, state, eligible_opened_at, eligible_expires_at, last_trigger_kind)
-				VALUES ($1, 'recovery_eligible', now(), now() + interval '48 hours', 'email_change')`,
-		},
-		{
-			name: "in_recovery",
-			query: `INSERT INTO account_recovery_states
-				(user_id, state, recovery_started_at, last_trigger_kind)
-				VALUES ($1, 'in_recovery', now(), 'password_change')`,
-		},
-		{
-			name: "future_post_recovery",
-			query: `INSERT INTO account_recovery_states
-				(user_id, state, post_recovery_until, last_trigger_kind)
-				VALUES ($1, 'post_recovery', now() + interval '24 hours', 'forgot_password_reset')`,
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			ts := testhelpers.SetupTestServer(t)
-			user := ts.CreateTestUser(t, "m299_"+tc.name)
-			tx := migration000299Fresh(t, testhelpers.AdminDB(t))
-
-			_, err := tx.Exec(tc.query, user.ID)
-			require.NoError(t, err)
-
-			_, err = tx.Exec(migration000299SQL(t, "down"))
-			require.ErrorContains(t, err, "refusing downgrade")
-		})
-	}
-}
-
-func TestMigration000299_RefusesRollbackWithSecondaryMFAPurpose(t *testing.T) {
-	ts := testhelpers.SetupTestServer(t)
-	user := ts.CreateTestUser(t, "m299_sec_mfa")
-	tx := migration000299Fresh(t, testhelpers.AdminDB(t))
-
-	genID := migration000299SeedPhoneGeneration(t, tx)
-	_, err := tx.Exec(`
-		INSERT INTO phone_mfa_operations
-			(user_id, purpose, factor_revision, destination_digest, provider_generation, expires_at)
-		VALUES
-			($1, 'secondary_mfa', $2, $3, $4, now() + interval '10 minutes')
-	`, user.ID, uuid.New(), strings.Repeat("a", 64), genID)
-	require.NoError(t, err)
-
-	_, err = tx.Exec(migration000299SQL(t, "down"))
-	require.ErrorContains(t, err, "refusing downgrade")
-}
-
-func TestMigration000299_Constraints(t *testing.T) {
-	ts := testhelpers.SetupTestServer(t)
-	user := ts.CreateTestUser(t, "m299_constraints")
-	tx := migration000299Fresh(t, testhelpers.AdminDB(t))
-
-	// account_recovery_states: recovery_eligible requires valid window timestamps.
-	migration000299ExpectCheck(t, tx, `
-		INSERT INTO account_recovery_states (user_id, state)
-		VALUES ($1, 'recovery_eligible')
-	`, user.ID)
-
-	// account_recovery_snapshots: TOTP tuple must be all-or-nothing with key_version > 0.
-	migration000299ExpectCheck(t, tx, `
-		INSERT INTO account_recovery_snapshots (
-			user_id, trigger_kind, old_username, new_username,
-			old_primary_email, new_primary_email,
-			old_primary_email_norm, new_primary_email_norm,
-			old_password_hash,
-			totp_secret_enc, expires_at
-		) VALUES (
-			$1, 'email_change', 'olduser', 'newuser',
-			'old@example.com', 'new@example.com',
-			'old@example.com', 'new@example.com',
-			'oldhash',
-			decode('0102', 'hex'), now() + interval '48 hours'
-		)
-	`, user.ID)
-
-	// account_recovery_snapshots: JSONB fields must be arrays.
-	migration000299ExpectCheck(t, tx, `
-		INSERT INTO account_recovery_snapshots (
-			user_id, trigger_kind, old_username, new_username,
-			old_primary_email, new_primary_email,
-			old_primary_email_norm, new_primary_email_norm,
-			old_password_hash,
-			backup_emails_snapshot, expires_at
-		) VALUES (
-			$1, 'email_change', 'olduser', 'newuser',
-			'old@example.com', 'new@example.com',
-			'old@example.com', 'new@example.com',
-			'oldhash',
-			'{}'::jsonb, now() + interval '48 hours'
-		)
-	`, user.ID)
-
-	// account_change_challenges: code_hash must be 32 bytes when present.
-	migration000299ExpectCheck(t, tx, `
-		INSERT INTO account_change_challenges (
-			user_id, action_kind, login_family_id, code_hash, expires_at
-		) VALUES (
-			$1, 'email_change_secondary', $2, decode('010203', 'hex'), now() + interval '10 minutes'
-		)
-	`, user.ID, uuid.New())
-
-	// account_change_challenges: send_count bounded to 0..3.
-	migration000299ExpectCheck(t, tx, `
-		INSERT INTO account_change_challenges (
-			user_id, action_kind, login_family_id, send_count, expires_at
-		) VALUES (
-			$1, 'email_change_secondary', $2, 4, now() + interval '10 minutes'
-		)
-	`, user.ID, uuid.New())
-
-	// sso_reauth_proofs: token_hash must be 32 bytes.
-	migration000299ExpectCheck(t, tx, `
-		INSERT INTO sso_reauth_proofs (
-			token_hash, user_id, provider, purpose, login_family_id, expires_at
-		) VALUES (
-			decode('010203', 'hex'), $1, 'google', 'account.email_change', $2, now() + interval '5 minutes'
-		)
-	`, user.ID, uuid.New())
-}
-
-func TestMigration000299_RecordsFactorRemovals(t *testing.T) {
-	ts := testhelpers.SetupTestServer(t)
-	const totp = `INSERT INTO user_mfa_totp (user_id, totp_secret_enc, totp_secret_nonce, enabled, confirmed) VALUES ($1, '\x01', '\x02', true, $2)`
-	const backup = `INSERT INTO user_backup_emails (user_id, email, normalized_email, mailbox_key, verified_at) VALUES ($1, 'b@example.test', 'b@example.test', 'b@example.test', CASE WHEN $2 THEN now() END)`
-	const passkey = `INSERT INTO user_mfa_webauthn (user_id, credential_id, public_key, credential_name) SELECT $1, '\x01', '\x02', 'key' WHERE $2`
-	for _, tc := range []struct {
-		name, add, remove string
-		usable, recorded  bool
-	}{
-		{"authenticator deleted", totp, `DELETE FROM user_mfa_totp WHERE user_id = $1`, true, true},
-		{"authenticator switched off", totp, `UPDATE user_mfa_totp SET enabled = false WHERE user_id = $1`, true, true},
-		{"authenticator used", totp, `UPDATE user_mfa_totp SET enabled = true, last_used_step = 1 WHERE user_id = $1`, true, false},
-		{"unfinished authenticator deleted", totp, `DELETE FROM user_mfa_totp WHERE user_id = $1`, false, false},
-		{"passkey deleted", passkey, `DELETE FROM user_mfa_webauthn WHERE user_id = $1`, true, true},
-		{"backup email deleted", backup, `DELETE FROM user_backup_emails WHERE user_id = $1`, true, true},
-		{"unverified backup email deleted", backup, `DELETE FROM user_backup_emails WHERE user_id = $1`, false, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			user := ts.CreateTestUser(t, "m299"+uuid.NewString()[:8])
-			_, err := ts.DB.Exec(tc.add, user.ID, tc.usable)
-			require.NoError(t, err)
-			_, err = ts.DB.Exec(tc.remove, user.ID)
-			require.NoError(t, err)
-			var recorded bool
-			require.NoError(t, ts.DB.QueryRow(`SELECT EXISTS (SELECT 1 FROM account_factor_removals WHERE user_id = $1)`, user.ID).Scan(&recorded))
-			require.Equal(t, tc.recorded, recorded)
-		})
-	}
-
-	t.Run("deleting the account records nothing", func(t *testing.T) {
-		tx := migration000299Fresh(t, testhelpers.AdminDB(t))
-		var id string
-		require.NoError(t, tx.QueryRow(`INSERT INTO users (username, email, password_hash) VALUES ('m299gone', 'm299gone@example.test', 'x') RETURNING id::text`).Scan(&id))
-		_, err := tx.Exec(totp, id, true)
+	defer migrationRollback(t, tx)
+	exec := func(query string, args ...any) {
+		t.Helper()
+		_, err := tx.Exec(query, args...)
 		require.NoError(t, err)
-		_, err = tx.Exec(`DELETE FROM users WHERE id = $1`, id)
-		require.NoError(t, err)
-	})
+	}
+	const viewer = "00000000-0000-4000-8000-000000000299"
+	const other = "00000000-0000-4000-8000-000000000300"
+	exec(`SET LOCAL session_replication_role = replica`) // no parent rows
+	exec(m299Items)
+	exec(`CREATE TEMP TABLE m299_ops AS SELECT gen_random_uuid() AS id, *
+		FROM (SELECT * FROM unnest(ARRAY['keep_eligible','purge_authored']) action, unnest(ARRAY[true,false]) admitted
+			UNION ALL SELECT 'second', true) o`)
+	exec(`INSERT INTO erasure_history_operations (operation_id, nonce, action, review_revision, scope_revision,
+			capability_version, disclosure_version, receipt_digest, state, expires_at, receipt_expires_at,
+			admitted_at, resolved_at, active_done)
+		SELECT id, gen_random_uuid(), CASE action WHEN 'second' THEN 'keep_eligible' ELSE action END, 'r', 's', 'c', 'd', decode(repeat('00', 32), 'hex'),
+			CASE WHEN admitted THEN 'completed' ELSE 'expired' END, now() + interval '1 hour', now() + interval '1 hour',
+			CASE WHEN admitted THEN now() END, CASE WHEN admitted THEN now() END, admitted FROM m299_ops`)
+	exec(`INSERT INTO erasure_history_items (operation_id, kind, item_id, context_id, authored)
+		SELECT o.id, kind, item, context, authored FROM m299 JOIN m299_ops o USING (action, admitted)
+		UNION ALL SELECT o.id, kind, item, context, authored FROM m299 JOIN m299_ops o ON o.action = 'second' WHERE second <> 'none'`)
+	exec(`INSERT INTO erasure_history_reader_grants (operation_id, kind, item_id, viewer_id)
+		SELECT o.id, kind, item, CASE WHEN granted THEN $1::uuid ELSE $2 END FROM m299 JOIN m299_ops o USING (action, admitted)
+		UNION ALL SELECT o.id, kind, item, CASE second WHEN 'granted' THEN $1::uuid ELSE $2 END
+		FROM m299 JOIN m299_ops o ON o.action = 'second' WHERE second <> 'none'`, viewer, other)
+	exec(`INSERT INTO messages (id, channel_id, user_id, content, key_version, expires_at)
+		SELECT item, CASE message WHEN 'moved' THEN gen_random_uuid() ELSE context END, $1, 'x', 1,
+			CASE message WHEN 'expired' THEN now() - interval '1 hour' WHEN 'timed' THEN now() + interval '1 hour' END
+		FROM m299 WHERE kind = 'channel' AND message <> 'missing'`, viewer)
+	exec(`INSERT INTO dm_messages (id, conversation_id, user_id, content, key_version, expires_at)
+		SELECT item, CASE message WHEN 'moved' THEN gen_random_uuid() ELSE context END, $1, 'x', 1,
+			CASE message WHEN 'expired' THEN now() - interval '1 hour' WHEN 'timed' THEN now() + interval '1 hour' END
+		FROM m299 WHERE kind = 'dm' AND message <> 'missing'`, viewer)
+	exec(`INSERT INTO erasure_history_item_audience_limits (audience_id, kind, item_id, context_id, deny_all)
+		SELECT audience, kind, item, context, audience_limit = 'denied' FROM m299 WHERE audience_limit <> 'none'`)
+	exec(`INSERT INTO erasure_history_item_audience_viewers (audience_id, viewer_id)
+		SELECT audience, CASE audience_limit WHEN 'unlisted' THEN $2 ELSE $1::uuid END
+		FROM m299 WHERE audience_limit <> 'none'`, viewer, other)
+	exec(`INSERT INTO erasure_history_holds (operation_id, kind, item_id, basis, custodian, review_at, released_at)
+		SELECT gen_random_uuid(), kind, item, 'case', 'lead', now(), CASE hold WHEN 'released' THEN now() END
+		FROM m299 WHERE hold <> 'none'`)
+
+	readable := func() (items []string) {
+		t.Helper()
+		require.NoError(t, tx.QueryRow(`SELECT COALESCE(array_agg(concat_ws(' ', kind, action, admitted, authored, granted, second,
+				message, audience_limit, hold) ORDER BY item), '{}')
+			FROM m299 WHERE erasure_history_can_read(kind, item, $1)`, viewer).Scan(pq.Array(&items)))
+		return items
+	}
+	identity := func() (s string) {
+		t.Helper()
+		require.NoError(t, tx.QueryRow(`SELECT concat_ws('|', oid, proowner, proacl, proconfig, provolatile, proisstrict,
+			prosecdef, proparallel) FROM pg_proc WHERE proname = 'erasure_history_can_read'`).Scan(&s))
+		return s
+	}
+	nested := func() (n bool) {
+		t.Helper()
+		require.NoError(t, tx.QueryRow(`SELECT prosrc LIKE '%erasure_history_reader_eligible(%'
+			FROM pg_proc WHERE proname = 'erasure_history_can_read'`).Scan(&n))
+		return n
+	}
+	up := migrationReadFile(t, "../../migrations/000299_erasure_reader_single_plan.up.sql")
+	down := migrationReadFile(t, "../../migrations/000299_erasure_reader_single_plan.down.sql")
+
+	require.False(t, nested())
+	newRules := readable()
+	id := identity()
+	exec(down)
+	require.True(t, nested())
+	oldRules := readable()
+	require.Equal(t, id, identity())
+	exec(up)
+	require.False(t, nested())
+	require.Equal(t, id, identity())
+
+	require.Equal(t, oldRules, newRules)
+	var total int
+	require.NoError(t, tx.QueryRow(`SELECT count(*) FROM m299`).Scan(&total))
+	t.Logf("%d of %d combinations are readable", len(newRules), total)
+	require.NotEmpty(t, newRules)
+	require.Less(t, len(newRules), total)
 }

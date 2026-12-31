@@ -41,7 +41,7 @@ atomically under the user lock, and simple-mode revocation authorization windows
 are keyed per logical login family and versioned by `session_revoke_auth_gen`.
 
 **Implementation note (2026-12-29, account email and password updates, risky-device secondary MFA, 24-hour recovery window, and SSO re-auth):**
-migrations `000299` (`account_recovery_window`) and `000300`
+migrations `000300` (`account_recovery_window`) and `000301`
 (`validate_phone_mfa_secondary_purpose`) introduce the schema backing
 `internal/accountrecovery`, `account_change_challenges`, `sso_reauth_proofs`,
 and the append-only recovery snapshot tables. Primary email changes

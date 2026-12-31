@@ -71,6 +71,36 @@ describe("ServerWorkspace", () => {
     ).toBeVisible();
   });
 
+  it("shows health warnings, and an unknown one by its name", async () => {
+    agentUp();
+    server.use(
+      http.get(`${base}/health`, () =>
+        HttpResponse.json({
+          ...healthBody,
+          ok: true,
+          warnings: ["backup_key_missing", "toString"],
+        }),
+      ),
+    );
+    renderWorkspace();
+    expect(
+      await screen.findByText(/^Backups and updates are off until/),
+    ).toBeVisible();
+    expect(screen.getByText("toString")).toBeVisible();
+  });
+
+  it("refuses a health reply with free text as a warning", async () => {
+    agentUp();
+    server.use(
+      http.get(`${base}/health`, () =>
+        HttpResponse.json({ ...healthBody, warnings: ["run this command"] }),
+      ),
+    );
+    renderWorkspace();
+    await screen.findByText("control-plane");
+    expect(screen.queryByText("run this command")).toBeNull();
+  });
+
   it("explains an unreachable agent", async () => {
     server.use(
       http.get(`${base}/status`, () =>

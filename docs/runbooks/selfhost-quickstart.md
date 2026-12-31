@@ -59,6 +59,8 @@ The authenticated broker requires Python 3, `flock` and OpenSSL with Ed25519 and
 ./infrastructure/deploy/concord-selfhost health
 ```
 
+Backups are off until you [set up the backup key](selfhost-backup-restore.md#set-up-the-backup-key). Do this before people use the server.
+
 From v0.7.2, nobody can register without a one-time invite. Create the first owner's invite on the server, then use the code to register your own account:
 
 ```sh
@@ -248,6 +250,10 @@ Never run `recover` while a media plane still runs. It could keep forwarding cal
 
 When updating from a release that predates broker authentication, keep the pre-update backup and NATS volume copy. Use the **new release’s** printed root command to provision the credentials, then rerun `up`. The wrapper verifies the set before building. For rollback, use the previous release with its corresponding pre-update backup and volume copy. Rehearse the exact release pair on a disposable host.
 
+### Backup encryption
+
+After you update to a release that encrypts backups, `backup` and the next `update` are refused until you [set up the backup key](selfhost-backup-restore.md#set-up-the-backup-key). It takes two commands and a second machine to hold the private key. From then on, every backup is deleted before it is 30 days old, so take backups regularly.
+
 ### Collection pagination and write limits
 
 New installations and upgrades default to `COLLECTION_LIMITS_ENABLED=false`. The installer writes this setting to the installation’s root configuration file. Both Compose configurations pass it to the control plane. A missing value also defaults to false. The server can advertise `features.collectionPagesV1` and serve paged reads while the write limits are off.
@@ -281,6 +287,15 @@ The update from v0.6.0 to v0.7.2 [passed](selfhost-release.md#v072-acceptance) o
 - If you use phone verification, set up the [restricted record files](phone-mfa.md#restricted-dispatch-evidence) and add the new consent fields to your privacy notice.
 - On a slow server, v0.6.0's `stop` can fail before the update, because closing the 2,000 voice ports takes longer than it waits. The server then stays on v0.6.0 with its data. To be safe, run `backup` while the server still runs, before you try `stop`. If `stop` fails, run `down`, which keeps the volumes (never add `-v`), then make the [copy of the NATS volume](selfhost-backup-restore.md#before-the-update-keep-a-rollback-point) before you start v0.7.2. This order is not tested. The backup and the NATS copy are then not from the same moment, so they are a weaker rollback point.
 - If accounts are bound to an account authority, keep the four `ACCOUNT_AUTHORITY_*` variables set. The first start stops without them.
+
+The update from v0.7.2 to v1.0.0 needs no new key or secret before it starts. It passed on a test server with a build from just before the release. Going back to v0.7.2 was not tested. Do or check these things first:
+
+- Keep a rollback point: a backup plus a copy of the NATS volume ([how](selfhost-backup-restore.md#before-the-update-keep-a-rollback-point)). After v1.0.0 has started once, the way back is to restore that rollback point with v0.7.2 in a fresh database, which loses everything newer. v1.0.0 refuses a v0.7.2 backup.
+- Administrator and moderation audit records now end 45 days after the event, and older ones go from the first start. Before the update, copy out what an open case still needs.
+- Submitted feedback screenshots older than 45 days stop being readable when the update runs and are then deleted. Copy any that you want to keep before the update.
+- After the update, `backup` and the next `update` are refused, and `health` warns `backup_key_missing`, until you [set up the backup key](selfhost-backup-restore.md#set-up-the-backup-key). Do it when you no longer expect to go back: `backup-key confirm` also encrypts the older backups in `./backups`, keeps the newest seven and deletes any that are 30 days old.
+- Update the Host Agent package too, if you use it. The older one does not know encrypted backups.
+- Ask everyone to update to Concord Desktop 1.0.0.
 
 ### Trusted proxy gateway provenance
 
