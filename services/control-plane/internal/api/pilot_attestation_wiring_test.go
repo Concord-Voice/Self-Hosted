@@ -28,8 +28,8 @@ func TestPilotTicketHandlers_AttestationWiring(t *testing.T) {
 
 	withAtt := pilotTicketHandlers(&config.Config{RequireClientAttestation: true, JWTSecret: "secret"}, rdb, nil, nil, l, h)
 	withoutAtt := pilotTicketHandlers(&config.Config{RequireClientAttestation: false, JWTSecret: "secret"}, rdb, nil, nil, l, h)
-	assert.Len(t, withAtt, 7)
-	assert.Len(t, withoutAtt, 6)
+	assert.Len(t, withAtt, 8)
+	assert.Len(t, withoutAtt, 7)
 
 	// Verify the attestation gate rejects missing X-Attestation-Token with 403.
 	r := gin.New()

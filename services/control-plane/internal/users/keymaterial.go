@@ -1,9 +1,30 @@
 package users
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
+
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/keystatus"
 )
+
+// ResetKeyMaterialForRecoveryTx atomically resets a user's E2EE identity inside
+// an open transaction for Step 4b recovery remediation. It enforces
+// keystatus.RefuseIfBoundTx under the caller's existing users row lock and
+// delegates the actual public_keys/user_keys rotation and wrapped-key purge to
+// replaceKeyMaterialTx, preserving the single-writer invariant.
+//
+// Callers MUST hold the users row lock (FOR NO KEY UPDATE) in tx and
+// commit/rollback around this call.
+func ResetKeyMaterialForRecoveryTx(ctx context.Context, tx *sql.Tx, userID string, wrappedPriv, salt []byte, alg string, publicKey []byte) error {
+	if tx == nil || userID == "" {
+		return fmt.Errorf("reset key material for recovery: missing transaction or user id")
+	}
+	if err := keystatus.RefuseIfBoundTx(ctx, tx, userID); err != nil {
+		return err
+	}
+	return replaceKeyMaterialTx(tx, userID, wrappedPriv, salt, alg, publicKey)
+}
 
 // replaceKeyMaterialTx atomically rotates a user's E2EE key material to a new
 // keypair and purges wrapped keys that were encrypted to the prior public key.

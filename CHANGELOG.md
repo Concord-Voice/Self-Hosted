@@ -30,6 +30,10 @@ belongs in it, and write it if the section has none. Do not edit the
 
 ## [Prerelease]
 
+### Added
+
+- **Accounts:** Added the self-service account recovery portal backend under `/api/v1/auth/recovery/portal/*` (tokenless Step 1 containment with up-front pre-change MFA and uniform `401` anti-enumeration, always-on fail-closed `in_recovery` lockdown, Authentication Crucible verification, 48-hour session-anomaly snapshots, remediation with E2EE key re-wrap or destructive reset, append-only IOC reporting with 90-day retention, and 72-hour `post_recovery` cooldown). Portal routes are registered only when `ACCOUNT_RECOVERY_WINDOW=true`, while `in_recovery` lockdown and expiry sweeping remain active regardless of the flag. Migrations `000305` and `000306`. ([#937](https://github.com/Concord-Voice/Self-Hosted/issues/937))
+
 ## [1.0.0] - 2027-01-01
 
 This is the 1.0 release of the server behind Concord Voice, for people who want to run it on their own machine. Backups are now encrypted with a key that you keep off the server, and the server makes none after the update until you set that key up. Personal records are deleted sooner, so copy out what you still need and take a rollback point before you update.

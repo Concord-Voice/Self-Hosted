@@ -11,7 +11,8 @@ import (
 const desktopAppOrigin = "app://concord"
 
 // LoginCSRF guards the public POST routes of the sign-in: the ones that can set
-// a refresh cookie, and the ones an app calls before or after them.
+// a refresh cookie, and the ones an app calls before or after them, plus the
+// recovery portal POST routes (#937).
 func LoginCSRF(allowedOrigins []string) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		if c.Request.Method != http.MethodPost || !signInRoute(c.FullPath()) {
@@ -90,6 +91,6 @@ func signInRoute(path string) bool {
 		"/api/v1/auth/sso/:provider/complete-registration":
 		return true
 	default:
-		return false
+		return strings.HasPrefix(path, "/api/v1/auth/recovery/portal/")
 	}
 }

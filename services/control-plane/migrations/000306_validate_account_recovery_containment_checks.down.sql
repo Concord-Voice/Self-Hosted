@@ -1,0 +1,4 @@
+-- 000306_validate_account_recovery_containment_checks.down.sql
+-- Deliberate no-op: 000305_account_recovery_containment_crucible.down.sql drops
+-- the constraints and columns added to account_recovery_states after verifying no
+-- active containment, crucible, portal session, IOC, or remediation data remains.
