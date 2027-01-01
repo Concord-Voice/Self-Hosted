@@ -89,8 +89,8 @@ func TestIntegrationSessionAnomalies(t *testing.T) {
 	if _, err := db.ExecContext(ctx, `
 		INSERT INTO refresh_tokens (id, user_id, token_hash, device_name, ip_address, user_agent, machine_id, expires_at, created_at, last_used_at)
 		VALUES
-			($1, $3, 'h-' || $1::text, 'Laptop', '192.0.2.55', 'UA/1', 'mach-old', NOW() + interval '7 days', NOW() - interval '10 hours', NOW() - interval '5 hours'),
-			($2, $3, 'h-' || $2::text, 'Unknown', '2001:db8:abcd:1234::9', 'UA/2', 'mach-new', NOW() + interval '7 days', NOW() - interval '10 minutes', NOW() - interval '5 minutes')`,
+			($1::uuid, $3, 'h-' || $1::text, 'Laptop', '192.0.2.55', 'UA/1', 'mach-old', NOW() + interval '7 days', NOW() - interval '10 hours', NOW() - interval '5 hours'),
+			($2::uuid, $3, 'h-' || $2::text, 'Unknown', '2001:db8:abcd:1234::9', 'UA/2', 'mach-new', NOW() + interval '7 days', NOW() - interval '10 minutes', NOW() - interval '5 minutes')`,
 		oldSID, newSID, userID,
 	); err != nil {
 		t.Fatalf("insert refresh_tokens: %v", err)

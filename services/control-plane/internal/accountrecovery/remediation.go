@@ -288,6 +288,7 @@ func CompleteRecoveryAffirmationTx(ctx context.Context, tx *sql.Tx, in CompleteA
 		UPDATE account_recovery_states
 		SET state = 'post_recovery',
 		    crucible_stage = 'completed',
+		    crucible_passed_at = COALESCE(crucible_passed_at, clock_timestamp()),
 		    remediation_completed_at = clock_timestamp(),
 		    recovery_completed_at = clock_timestamp(),
 		    post_recovery_until = clock_timestamp() + ($2 * interval '1 second'),

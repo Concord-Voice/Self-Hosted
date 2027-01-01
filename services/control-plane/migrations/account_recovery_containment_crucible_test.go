@@ -96,6 +96,12 @@ func TestAccountRecoveryContainmentMigrations_RoundTripAndGuards(t *testing.T) {
 	db := openTestDB(t)
 	ctx := context.Background()
 
+	var hasRecoveryStates bool
+	require.NoError(t, db.QueryRowContext(ctx, `SELECT to_regclass('account_recovery_states') IS NOT NULL`).Scan(&hasRecoveryStates))
+	if !hasRecoveryStates {
+		t.Skip("account_recovery_states not present; test requires a database migrated through 000301+")
+	}
+
 	// Ensure starting from 000302/000303 applied (or apply them idempotently if test DB stopped at 301).
 	var hasPortalSessions bool
 	require.NoError(t, db.QueryRowContext(ctx, `SELECT to_regclass('recovery_portal_sessions') IS NOT NULL`).Scan(&hasPortalSessions))
