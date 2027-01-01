@@ -17,8 +17,8 @@ func migration000300SQL(t *testing.T, direction string) string {
 	t.Helper()
 	recovery := migrationReadFile(t, "../../migrations/000300_account_recovery_window."+direction+".sql")
 	validate := migrationReadFile(t, "../../migrations/000301_validate_phone_mfa_secondary_purpose."+direction+".sql")
-	containment := migrationReadFile(t, "../../migrations/000302_account_recovery_containment_crucible."+direction+".sql")
-	validateContainment := migrationReadFile(t, "../../migrations/000303_validate_account_recovery_containment_checks."+direction+".sql")
+	containment := migrationReadFile(t, "../../migrations/000305_account_recovery_containment_crucible."+direction+".sql")
+	validateContainment := migrationReadFile(t, "../../migrations/000306_validate_account_recovery_containment_checks."+direction+".sql")
 	if direction == "down" {
 		return validateContainment + "\n" + containment + "\n" + validate + "\n" + recovery
 	}

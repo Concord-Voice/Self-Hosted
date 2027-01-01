@@ -102,12 +102,12 @@ func TestAccountRecoveryContainmentMigrations_RoundTripAndGuards(t *testing.T) {
 		t.Skip("account_recovery_states not present; test requires a database migrated through 000301+")
 	}
 
-	// Ensure starting from 000302/000303 applied (or apply them idempotently if test DB stopped at 301).
+	// Ensure starting from 000305/000306 applied (or apply them idempotently if test DB stopped at 304).
 	var hasPortalSessions bool
 	require.NoError(t, db.QueryRowContext(ctx, `SELECT to_regclass('recovery_portal_sessions') IS NOT NULL`).Scan(&hasPortalSessions))
 	if !hasPortalSessions {
-		require.NoError(t, execMigrationFile(t, db, "000302_account_recovery_containment_crucible.up.sql"))
-		require.NoError(t, execMigrationFile(t, db, "000303_validate_account_recovery_containment_checks.up.sql"))
+		require.NoError(t, execMigrationFile(t, db, "000305_account_recovery_containment_crucible.up.sql"))
+		require.NoError(t, execMigrationFile(t, db, "000306_validate_account_recovery_containment_checks.up.sql"))
 	}
 
 	// Verify append-only runtime grants on account_recovery_iocs and account_recovery_remediations.
@@ -131,7 +131,7 @@ func TestAccountRecoveryContainmentMigrations_RoundTripAndGuards(t *testing.T) {
 		}
 	}
 
-	// Verify all constraints added to account_recovery_states by 000302 are validated by 000303.
+	// Verify all constraints added to account_recovery_states by 000305 are validated by 000306.
 	for _, con := range []string{
 		"account_recovery_states_containment_snapshot_fkey",
 		"account_recovery_states_containment_device_hash_check",
@@ -160,7 +160,7 @@ func TestAccountRecoveryContainmentMigrations_RoundTripAndGuards(t *testing.T) {
 		) VALUES ($1, 'in_recovery', NOW(), $2, 'pending_channels')
 	`, userID, snapshotID)
 	require.NoError(t, err)
-	requirePQCode(t, execMigrationFile(t, db, "000302_account_recovery_containment_crucible.down.sql"), "55000")
+	requirePQCode(t, execMigrationFile(t, db, "000305_account_recovery_containment_crucible.down.sql"), "55000")
 
 	// Clear state guard.
 	_, err = db.Exec(`
@@ -181,7 +181,7 @@ func TestAccountRecoveryContainmentMigrations_RoundTripAndGuards(t *testing.T) {
 		) VALUES ($1, $2, $3, $4, $5, 'containment', NOW() + interval '30 minutes')
 	`, sessionID, tokenHash, userID, snapshotID, deviceHash)
 	require.NoError(t, err)
-	requirePQCode(t, execMigrationFile(t, db, "000302_account_recovery_containment_crucible.down.sql"), "55000")
+	requirePQCode(t, execMigrationFile(t, db, "000305_account_recovery_containment_crucible.down.sql"), "55000")
 
 	_, err = db.Exec(`UPDATE recovery_portal_sessions SET revoked_at = NOW() WHERE id = $1`, sessionID)
 	require.NoError(t, err)
@@ -194,7 +194,7 @@ func TestAccountRecoveryContainmentMigrations_RoundTripAndGuards(t *testing.T) {
 		) VALUES ($1, $2, $3, 'session', $4, '{"ip_prefix":"192.0.2.0/24"}'::jsonb, NOW() + interval '90 days')
 	`, iocID, userID, snapshotID, bytes.Repeat([]byte{0x33}, 32))
 	require.NoError(t, err)
-	requirePQCode(t, execMigrationFile(t, db, "000302_account_recovery_containment_crucible.down.sql"), "55000")
+	requirePQCode(t, execMigrationFile(t, db, "000305_account_recovery_containment_crucible.down.sql"), "55000")
 
 	_, err = db.Exec(`DELETE FROM account_recovery_iocs WHERE id = $1`, iocID)
 	require.NoError(t, err)
@@ -207,7 +207,7 @@ func TestAccountRecoveryContainmentMigrations_RoundTripAndGuards(t *testing.T) {
 		) VALUES ($1, $2, $3, $4, 'change_password')
 	`, remID, userID, snapshotID, sessionID)
 	require.NoError(t, err)
-	requirePQCode(t, execMigrationFile(t, db, "000302_account_recovery_containment_crucible.down.sql"), "55000")
+	requirePQCode(t, execMigrationFile(t, db, "000305_account_recovery_containment_crucible.down.sql"), "55000")
 
 	_, err = db.Exec(`DELETE FROM account_recovery_remediations WHERE id = $1`, remID)
 	require.NoError(t, err)
@@ -215,12 +215,12 @@ func TestAccountRecoveryContainmentMigrations_RoundTripAndGuards(t *testing.T) {
 	require.NoError(t, err)
 
 	// Full clean down -> up -> validate round-trip.
-	require.NoError(t, execMigrationFile(t, db, "000303_validate_account_recovery_containment_checks.down.sql"))
-	require.NoError(t, execMigrationFile(t, db, "000302_account_recovery_containment_crucible.down.sql"))
+	require.NoError(t, execMigrationFile(t, db, "000306_validate_account_recovery_containment_checks.down.sql"))
+	require.NoError(t, execMigrationFile(t, db, "000305_account_recovery_containment_crucible.down.sql"))
 
 	require.NoError(t, db.QueryRowContext(ctx, `SELECT to_regclass('recovery_portal_sessions') IS NOT NULL`).Scan(&hasPortalSessions))
 	require.False(t, hasPortalSessions, "recovery_portal_sessions should be dropped after 000302 down")
 
-	require.NoError(t, execMigrationFile(t, db, "000302_account_recovery_containment_crucible.up.sql"))
-	require.NoError(t, execMigrationFile(t, db, "000303_validate_account_recovery_containment_checks.up.sql"))
+	require.NoError(t, execMigrationFile(t, db, "000305_account_recovery_containment_crucible.up.sql"))
+	require.NoError(t, execMigrationFile(t, db, "000306_validate_account_recovery_containment_checks.up.sql"))
 }

@@ -700,3 +700,46 @@ func TestGetCapabilities_ContentReportingSupported_ClampedFalseOnSelfHosted(t *t
 		assert.Contains(t, w.Body.String(), `"contentReportingSupported":true`)
 	})
 }
+
+func TestGetCapabilities_CVNetSSODeploymentIsolation(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		cfg  *config.Config
+		want []string
+	}{
+		{
+			name: "self-hosted disabled",
+			cfg:  &config.Config{InstanceType: config.InstanceTypeSelfHosted, CVNetSSO: config.CVNetSSOConfig{Enabled: false}},
+			want: []string{},
+		},
+		{
+			name: "self-hosted enabled suppresses google and apple",
+			cfg: &config.Config{
+				InstanceType: config.InstanceTypeSelfHosted,
+				CVNetSSO:     config.CVNetSSOConfig{Enabled: true, ClientID: "cvrp_hidden"},
+				GoogleSSO:    config.GoogleSSOConfig{Enabled: true},
+				AppleSSO:     config.AppleSSOConfig{Enabled: true},
+			},
+			want: []string{"cvnet"},
+		},
+		{
+			name: "saas never advertises cvnet",
+			cfg: &config.Config{
+				InstanceType: config.InstanceTypeSaaS,
+				CVNetSSO:     config.CVNetSSOConfig{Enabled: true, ClientID: "cvrp_hidden"},
+				GoogleSSO:    config.GoogleSSOConfig{Enabled: true},
+			},
+			want: []string{"google"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w, c := newTestContext()
+			servercapabilities.NewHandler(tc.cfg).GetCapabilities(c)
+			require.Equal(t, http.StatusOK, w.Code)
+			var resp servercapabilities.Response
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+			assert.Equal(t, tc.want, resp.Auth.OAuthProviders)
+			assert.NotContains(t, w.Body.String(), "cvrp_hidden")
+		})
+	}
+}

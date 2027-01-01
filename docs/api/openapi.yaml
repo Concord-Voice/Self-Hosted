@@ -3293,6 +3293,145 @@ paths:
           description: Pending registration not found (no body)
         '429':
           $ref: '#/components/responses/RateLimited'
+  /oidc/.well-known/openid-configuration:
+    get:
+      tags:
+      - Auth
+      summary: CVNet OIDC discovery metadata
+      description: 'Publishes OIDC Discovery 1.0 metadata for the SaaS-only CVNet identity provider (`ES384`, pairwise subjects, PKCE `S256`). Returns `404 oidc_issuer_disabled` on self-hosted instances or when disabled.'
+      security: []
+      responses:
+        '200':
+          description: Discovery metadata document
+        '404':
+          description: OIDC issuer disabled on this deployment
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /oidc/jwks:
+    get:
+      tags:
+      - Auth
+      summary: CVNet OIDC public JSON Web Key Set
+      description: 'Returns public ECDSA P-384 (`ES384`) signing keys for `staged`, `active`, and `verify_only` key statuses. Never exposes private key material or revoked keys.'
+      security: []
+      responses:
+        '200':
+          description: RFC 7517 public JWK set
+        '404':
+          description: OIDC issuer disabled on this deployment
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /oidc/authorize/preview:
+    post:
+      tags:
+      - Auth
+      summary: Preview CVNet OIDC consent details
+      description: 'Validates an authorization request for an authenticated CVNet user, checks client status, redirect URI, PKCE `S256` challenge, and requested scopes, and returns a server-computed consent summary with a single-use `consent_ticket` and privacy disclosure.'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [client_id, redirect_uri, response_type, scope, state, nonce, code_challenge, code_challenge_method]
+              properties:
+                client_id:
+                  type: string
+                redirect_uri:
+                  type: string
+                response_type:
+                  type: string
+                  enum: [code]
+                scope:
+                  type: string
+                state:
+                  type: string
+                nonce:
+                  type: string
+                code_challenge:
+                  type: string
+                code_challenge_method:
+                  type: string
+                  enum: [S256]
+      responses:
+        '200':
+          description: Consent summary and single-use consent ticket
+        '400':
+          description: Invalid authorization request, client, redirect URI, or scope
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Disabled account, unverified email, or incomplete setup
+        '404':
+          description: OIDC issuer disabled on this deployment
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /oidc/authorize:
+    post:
+      tags:
+      - Auth
+      summary: Submit CVNet OIDC consent decision
+      description: 'Consumes a single-use `consent_ticket` bound to the authenticated CVNet user and session. Returns an `access_denied` redirect on refusal, or mints a 60-second single-use authorization code on approval.'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [consent_ticket, approved]
+              properties:
+                consent_ticket:
+                  type: string
+                approved:
+                  type: boolean
+      responses:
+        '200':
+          description: Redirect target carrying authorization code or access_denied error
+        '400':
+          description: Invalid, expired, or replayed consent ticket
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Ticket session mismatch or disabled account
+        '404':
+          description: OIDC issuer disabled on this deployment
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /oidc/token:
+    post:
+      tags:
+      - Auth
+      summary: Exchange CVNet OIDC authorization code for ID token
+      description: 'Public-client PKCE (`S256`) token endpoint per RFC 6749 section 4.1.3. Returns a signed `ES384` `id_token` with a service-specific pairwise `sub` and an inert opaque `access_token` carrying zero CVNet API privilege.'
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              required: [grant_type, code, client_id, redirect_uri, code_verifier]
+              properties:
+                grant_type:
+                  type: string
+                  enum: [authorization_code]
+                code:
+                  type: string
+                client_id:
+                  type: string
+                redirect_uri:
+                  type: string
+                code_verifier:
+                  type: string
+      responses:
+        '200':
+          description: Signed ES384 ID token and inert opaque access token
+        '400':
+          description: RFC 6749 token error (`invalid_request`, `invalid_client`, `unsupported_grant_type`, or `invalid_grant`)
+        '404':
+          description: OIDC issuer disabled on this deployment
+        '429':
+          $ref: '#/components/responses/RateLimited'
   /auth/sso/{provider}/initiate:
     post:
       tags:

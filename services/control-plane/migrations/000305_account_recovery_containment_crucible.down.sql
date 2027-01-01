@@ -1,4 +1,4 @@
--- 000302_account_recovery_containment_crucible.down.sql
+-- 000305_account_recovery_containment_crucible.down.sql
 -- Guarded rollback: refuse downgrade while any account is in_recovery or mid-crucible,
 -- any unexpired unrevoked recovery portal session exists, or any append-only IOC or
 -- remediation record exists. Stop the control plane first.

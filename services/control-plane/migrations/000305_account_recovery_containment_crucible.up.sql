@@ -1,4 +1,4 @@
--- 000302_account_recovery_containment_crucible.up.sql
+-- 000305_account_recovery_containment_crucible.up.sql
 -- Hardened containment gate, authentication crucible, remediation ledger,
 -- durable anti-griefing attempt budgets, 48h session anomaly snapshots, and
 -- append-only IOC evidence tables for Self-Hosted #937.

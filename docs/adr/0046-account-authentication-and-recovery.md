@@ -83,7 +83,7 @@ record of known devices. An email change begun while the switch was off cannot b
 after it is turned on: the user starts again.
 
 **Implementation note (2026-12-31, hardened containment gate, Authentication Crucible, remediation, 72-hour post-recovery, and IOCs — #937):**
-migrations `000302` (`account_recovery_containment_crucible`) and `000303`
+migrations `000305` (`account_recovery_containment_crucible`) and `000306`
 (`validate_account_recovery_containment_checks`) extend `internal/accountrecovery`
 with the self-service recovery portal. Step 1 containment is tokenless
 (notices link only to `RECOVERY_PORTAL_URL`) and requires up-front pre-change

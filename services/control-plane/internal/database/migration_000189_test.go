@@ -312,6 +312,24 @@ func migration000189Seeded(t *testing.T) agFixture {
 	t.Helper()
 	db, _ := setupOwnerDB(t)
 	tx := migration000189Fresh(t, db)
+	return migration000189SeedFixture(t, tx)
+}
+
+// migration000189SeededLive opens a rolled-back transaction directly on the
+// migrated schema (preserving later trigger updates such as 000302's
+// provider_issuer addition) and seeds the same three-user fixture as
+// migration000189Seeded.
+func migration000189SeededLive(t *testing.T) agFixture {
+	t.Helper()
+	db, _ := setupOwnerDB(t)
+	tx, err := db.Begin()
+	require.NoError(t, err)
+	t.Cleanup(func() { migrationRollback(t, tx) })
+	return migration000189SeedFixture(t, tx)
+}
+
+func migration000189SeedFixture(t *testing.T, tx *sql.Tx) agFixture {
+	t.Helper()
 	f := agFixture{
 		Tx:    tx,
 		User:  migration000189SeedUser(t, tx),

@@ -60,8 +60,8 @@ func (r *lcsrfRows) Next(dest []driver.Value) error {
 func (lcsrfConn) QueryContext(_ context.Context, q string, _ []driver.NamedValue) (driver.Rows, error) {
 	switch {
 	case strings.Contains(q, "trust_sso_security"):
-		// respondExistingSSO: the attacker's own account, trust_sso_security=TRUE.
-		return &lcsrfRows{cols: []string{"id", "trust", "mfa_enabled_at"}, vals: [][]driver.Value{{loginCSRFAttackerUID, true, nil}}}, nil
+		// respondExistingSSO: the attacker's own account, trust_sso_security=TRUE, disabled=FALSE.
+		return &lcsrfRows{cols: []string{"id", "trust", "mfa_enabled_at", "disabled"}, vals: [][]driver.Value{{loginCSRFAttackerUID, true, nil, false}}}, nil
 	case strings.Contains(q, "FROM user_sso_identities"):
 		// classifyCallback: attacker's provider identity is already linked.
 		return &lcsrfRows{cols: []string{"user_id"}, vals: [][]driver.Value{{loginCSRFAttackerUID}}}, nil
