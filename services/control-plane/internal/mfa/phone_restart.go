@@ -13,7 +13,7 @@ import (
 
 // replaceExpiredApprovalTx is called with the destination locked after a claim
 // conflict. A provider approval is terminal, even if the local sign-in or
-// app rotation it was for never happened. Retire that expired operation and transfer its reservation in the
+// app rotation (or account change) it was for never happened. Retire that expired operation and transfer its reservation in the
 // same transaction as the fresh send. Never resume the old proof.
 func (p *PhoneOperations) replaceExpiredApprovalTx(ctx context.Context, tx *sql.Tx, f phoneMaterial, operationID string, r phoneSendRequest) error {
 	res, err := tx.ExecContext(ctx, `
@@ -24,7 +24,7 @@ func (p *PhoneOperations) replaceExpiredApprovalTx(ctx context.Context, tx *sql.
 				AND o.destination_digest=d.destination_digest AND o.provider_generation=d.owner_generation
 			WHERE d.service_namespace=$1 AND d.destination_digest=$2 AND d.owner_generation=$3
 				AND o.user_id=$4 AND o.factor_id=$5 AND o.factor_revision=$6
-				AND o.purpose IN ('login','mfa_upgrade') AND o.challenge_jti<>$7 AND o.credential_epoch=$8
+				AND o.purpose IN ('login','mfa_upgrade','secondary_mfa') AND o.challenge_jti<>$7 AND o.credential_epoch=$8
 				AND o.expires_at<=clock_timestamp() AND o.state='approved' AND o.consumed_at IS NULL
 				AND o.dispatch_state='completed' AND o.quarantine_until IS NULL
 				AND EXISTS (
@@ -79,7 +79,7 @@ func (p *PhoneOperations) reserveCancellationTx(ctx context.Context, tx *sql.Tx,
         WHERE d.service_namespace=$1 AND d.destination_digest=$2 AND d.owner_generation=$3
           AND d.safe_reuse_after>clock_timestamp()+interval '10 seconds'
           AND o.user_id=$4 AND o.factor_id=$5 AND o.factor_revision=$6
-          AND o.purpose IN ('login','recovery_challenge','mfa_upgrade') AND o.challenge_jti<>$7
+          AND o.purpose IN ('login','recovery_challenge','mfa_upgrade','secondary_mfa') AND o.challenge_jti<>$7
           AND o.expires_at<=clock_timestamp() AND o.state='pending' AND o.dispatch_state='completed'
         FOR UPDATE OF o SKIP LOCKED`,
 		phoneServiceNamespace, f.digest, p.generationID, d.userID, f.id, f.revision, jti).

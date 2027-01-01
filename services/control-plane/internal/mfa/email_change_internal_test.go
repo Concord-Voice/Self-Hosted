@@ -67,6 +67,8 @@ func newEmailChangeRig(t *testing.T) *emailChangeRig {
 	router := newBackupEmailInternalRouter(rig.h, rig.userID, "")
 	changeID := uuid.NewString()
 	rig.confirm = func() *httptest.ResponseRecorder {
+		// A new code gets its own attempts.
+		require.NoError(t, rdb.Del(t.Context(), redisKeyOTPAttemptsPfx+redisKeyPrimaryEmailChangePfx+changeID).Err())
 		require.NoError(t, rdb.Set(t.Context(), redisKeyPrimaryEmailChangePfx+changeID,
 			rig.userID+":"+rig.newEmail+":"+hashCodeSHA256("123456"), time.Minute).Err())
 		return doInternalReq(router, http.MethodPost, "/email/confirm", `{"change_id":"`+changeID+`","code":"123456"}`)
@@ -165,7 +167,7 @@ func TestEmailChangeRefusesAnUnknownUser(t *testing.T) {
 	for _, id := range []string{"not-a-uuid", uuid.NewString()} {
 		tx, err := db.Begin()
 		require.NoError(t, err)
-		_, status, _ := applyPrimaryEmailChangeTx(t.Context(), tx, id, "nobody@example.test", "", "", nil)
+		_, status, _ := (&Handler{}).applyPrimaryEmailChangeTx(t.Context(), tx, id, "nobody@example.test", "", "", nil)
 		require.Equal(t, http.StatusUnauthorized, status, id)
 		require.NoError(t, tx.Rollback())
 	}

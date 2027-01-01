@@ -79,7 +79,7 @@ func TestBackupEmailsInternalClosedDBAndHelperErrors(t *testing.T) {
 	assert.Equal(t, http.StatusInternalServerError, status)
 	status, _ = validateMatureBackupTargetTx(context.Background(), tx, userID, uuid.NewString())
 	assert.Equal(t, http.StatusInternalServerError, status)
-	_, status, _ = applyPrimaryEmailChangeTx(context.Background(), tx, userID, "a@b.test", "", "", nil)
+	_, status, _ = (&Handler{}).applyPrimaryEmailChangeTx(context.Background(), tx, userID, "a@b.test", "", "", nil)
 	assert.Equal(t, http.StatusInternalServerError, status)
 
 	mr := miniredis.RunT(t)
@@ -105,11 +105,13 @@ func TestBackupEmailsInternalClosedDBAndHelperErrors(t *testing.T) {
 	cid := uuid.NewString()
 	require.NoError(t, rdb.Set(context.Background(), redisKeyPrimaryEmailChangePfx+cid,
 		fmt.Sprintf("%s:new@b.test:%s", userID, hashCodeSHA256("123456")), time.Minute).Err())
+	// Live miniredis allows credepoch.Begin, so closed DB hits BeginTx -> 500.
 	assert.Equal(t, http.StatusInternalServerError, doInternalReq(r, http.MethodPost, "/email/confirm", `{"change_id":"`+cid+`","code":"123456"}`).Code)
 
-	// Closed DB with non-nil credFence hits beginEmailChangeFence -> 503.
-	hNilRedis := &Handler{log: logger.New("error")}
-	hNilRedis.recordWrongOTPAttempt(context.Background(), "k")
+	// Nil credFence fails closed in beginEmailChangeFence -> 503.
+	hNilFence := &Handler{db: db, redis: rdb, log: logger.New("error")}
+	rNilFence := newBackupEmailInternalRouter(hNilFence, userID, "")
+	assert.Equal(t, http.StatusServiceUnavailable, doInternalReq(rNilFence, http.MethodPost, "/email/confirm", `{"change_id":"`+cid+`","code":"123456"}`).Code)
 }
 
 func TestBackupEmailsInternalRedisAndValidationEdges(t *testing.T) {
@@ -159,13 +161,18 @@ func TestBackupEmailsInternalRedisAndValidationEdges(t *testing.T) {
 	require.NoError(t, rdb.Set(ctx, fmt.Sprintf(redisKeyBackupEmailVerifyCode, bid), otherID+":x@y.test:"+hashCodeSHA256("123456"), time.Minute).Err())
 	assert.Equal(t, http.StatusBadRequest, doInternalReq(r, http.MethodPost, "/backup-emails/"+bid+"/verify", `{"code":"123456"}`).Code)
 
-	// 5 wrong attempts trigger OTP deletion in recordWrongOTPAttempt.
+	// Five codes are judged; the sixth is refused unread and ends the code.
 	lockKey := fmt.Sprintf(redisKeyBackupEmailVerifyCode, bid)
 	require.NoError(t, rdb.Set(ctx, lockKey, userID+":x@y.test:"+hashCodeSHA256("123456"), time.Minute).Err())
-	for range 5 {
+	mr.Del(redisKeyOTPAttemptsPfx + lockKey)
+	for range maxOTPAttempts {
 		assert.Equal(t, http.StatusBadRequest, doInternalReq(r, http.MethodPost, "/backup-emails/"+bid+"/verify", `{"code":"000000"}`).Code)
 	}
-	assert.False(t, mr.Exists(lockKey), "5th wrong OTP attempt must delete code key")
+	wLocked := doInternalReq(r, http.MethodPost, "/backup-emails/"+bid+"/verify", `{"code":"123456"}`)
+	assert.Equal(t, http.StatusBadRequest, wLocked.Code, "the right code must not work once the attempts are spent")
+	assert.Contains(t, wLocked.Body.String(), "Too many incorrect codes")
+	assert.False(t, mr.Exists(lockKey), "a spent code must be deleted")
+	mr.Del(redisKeyOTPAttemptsPfx + lockKey)
 
 	// Valid code for non-existent backupID -> 404.
 	require.NoError(t, rdb.Set(ctx, lockKey, userID+":missing@y.test:"+hashCodeSHA256("123456"), time.Minute).Err())

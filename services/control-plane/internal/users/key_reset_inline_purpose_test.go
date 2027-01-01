@@ -157,6 +157,7 @@ func krChangePassword(t *testing.T, h *users.Handler, user testhelpers.TestUser,
 	c.Set("user_id", user.ID)
 	c.Request = httptest.NewRequest(http.MethodPost, "/api/v1/users/me/password", bytes.NewReader(body))
 	c.Request.Header.Set("Content-Type", "application/json")
+	testhelpers.AttachAccessIdentity(t, c, user)
 	h.ChangePassword(c)
 	return w
 }
