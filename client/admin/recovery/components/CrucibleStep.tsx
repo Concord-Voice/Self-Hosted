@@ -102,7 +102,8 @@ export function CrucibleStep({
   onPassed,
 }: CrucibleStepProps) {
   const headingRef = useRef<HTMLHeadingElement>(null);
-  const abortRef = useRef<AbortController | null>(null);
+  const mountedRef = useRef(true);
+  const controllersRef = useRef<Set<AbortController>>(new Set());
   const baseId = useId();
 
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -131,8 +132,14 @@ export function CrucibleStep({
   }, []);
 
   useEffect(() => {
+    mountedRef.current = true;
+    const controllers = controllersRef.current;
     return () => {
-      abortRef.current?.abort();
+      mountedRef.current = false;
+      for (const controller of controllers) {
+        controller.abort();
+      }
+      controllers.clear();
     };
   }, []);
 
@@ -166,11 +173,14 @@ export function CrucibleStep({
     verifiedSet.has("backup_code") ||
     verifiedSet.has("webauthn");
 
-  function nextAbortSignal(): AbortSignal {
-    abortRef.current?.abort();
+  function createRequestController(): AbortController {
     const controller = new AbortController();
-    abortRef.current = controller;
-    return controller.signal;
+    controllersRef.current.add(controller);
+    return controller;
+  }
+
+  function releaseRequestController(controller: AbortController) {
+    controllersRef.current.delete(controller);
   }
 
   async function handleReverify(event: FormEvent<HTMLFormElement>) {
@@ -179,7 +189,8 @@ export function CrucibleStep({
     setErrorMessage(null);
     setStatusMessage(null);
     setReverifying(true);
-    const signal = nextAbortSignal();
+    const controller = createRequestController();
+    const { signal } = controller;
 
     try {
       const res = await reverifyCrucible(
@@ -204,7 +215,8 @@ export function CrucibleStep({
       const mapped = mapCrucibleError(err);
       setErrorMessage(mapped.message);
     } finally {
-      if (!signal.aborted) {
+      releaseRequestController(controller);
+      if (mountedRef.current) {
         setReverifying(false);
       }
     }
@@ -218,7 +230,8 @@ export function CrucibleStep({
     setErrorMessage(null);
     setStatusMessage(null);
     setSendingChannel(channel);
-    const signal = nextAbortSignal();
+    const controller = createRequestController();
+    const { signal } = controller;
 
     try {
       await sendCrucibleCode({ channel }, { signal });
@@ -243,7 +256,8 @@ export function CrucibleStep({
       }
       setErrorMessage(mapped.message);
     } finally {
-      if (!signal.aborted) {
+      releaseRequestController(controller);
+      if (mountedRef.current) {
         setSendingChannel(null);
       }
     }
@@ -261,7 +275,8 @@ export function CrucibleStep({
     setErrorMessage(null);
     setStatusMessage(null);
     setVerifyingChannel(channel);
-    const signal = nextAbortSignal();
+    const controller = createRequestController();
+    const { signal } = controller;
 
     try {
       const res = await verifyCrucibleFactor({ channel, code }, { signal });
@@ -284,7 +299,8 @@ export function CrucibleStep({
       }
       setErrorMessage(mapped.message);
     } finally {
-      if (!signal.aborted) {
+      releaseRequestController(controller);
+      if (mountedRef.current) {
         setVerifyingChannel(null);
       }
     }
@@ -297,7 +313,8 @@ export function CrucibleStep({
     setErrorMessage(null);
     setStatusMessage(null);
     setVerifyingChannel("old_password");
-    const signal = nextAbortSignal();
+    const controller = createRequestController();
+    const { signal } = controller;
 
     try {
       const res = await verifyCrucibleFactor(
@@ -323,7 +340,8 @@ export function CrucibleStep({
       }
       setErrorMessage(mapped.message);
     } finally {
-      if (!signal.aborted) {
+      releaseRequestController(controller);
+      if (mountedRef.current) {
         setVerifyingChannel(null);
       }
     }
@@ -336,7 +354,8 @@ export function CrucibleStep({
     setErrorMessage(null);
     setStatusMessage(null);
     setVerifyingChannel(mfaMethod);
-    const signal = nextAbortSignal();
+    const controller = createRequestController();
+    const { signal } = controller;
 
     try {
       const res = await verifyCrucibleFactor(
@@ -362,7 +381,8 @@ export function CrucibleStep({
       }
       setErrorMessage(mapped.message);
     } finally {
-      if (!signal.aborted) {
+      releaseRequestController(controller);
+      if (mountedRef.current) {
         setVerifyingChannel(null);
       }
     }

@@ -51,7 +51,7 @@ The portal resumes automatically from your server-side recovery session cookie (
 
 Updating your password in the browser Account Recovery Portal updates your **sign-in password only**. Because the browser portal intentionally does not load client-side key-wrapping cryptography, **E2EE key re-wrap or reset occurs inside the Concord Voice desktop or mobile app on your next sign-in**.
 
-If you no longer have your E2EE recovery key or a trusted device, the portal also provides an explicit, irreversible destructive E2EE reset option during Remediation.
+If you no longer have your E2EE recovery key or a trusted device, the desktop or mobile app offers the E2EE reset option on your next sign-in; the browser portal does not reset E2EE keys.
 
 ## Current browser portal limitations
 
