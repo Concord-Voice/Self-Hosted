@@ -257,7 +257,7 @@ func (r *stubRows) Next(dest []driver.Value) error {
 
 func TestWSTicketIssue_BlocksInRecoveryAndDBError(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	const secret = "ws-ticket-recovery-test-secret"
+	const secret = "ws-ticket-recovery-test-secret" // #nosec G101 -- test-only signing key.
 
 	userID := uuid.New()
 	sid := uuid.New()
