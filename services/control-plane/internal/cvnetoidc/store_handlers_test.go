@@ -97,6 +97,13 @@ func newAuthedOIDCRouter(h *Handler, userID, sessionID string) *gin.Engine {
 	return r
 }
 
+func mustStringField(t *testing.T, m map[string]any, key string) string {
+	t.Helper()
+	v, ok := m[key].(string)
+	require.True(t, ok, "expected string field %q", key)
+	return v
+}
+
 func doJSONRequest(r *gin.Engine, method, path string, body any) *httptest.ResponseRecorder {
 	var buf bytes.Buffer
 	if body != nil {
@@ -362,7 +369,7 @@ func TestHandlers_DiscoveryJWKSPreviewAuthorizeAndToken(t *testing.T) {
 	require.Equal(t, http.StatusOK, w.Code)
 	var denyPreview map[string]any
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &denyPreview))
-	denyTicket := denyPreview["consent_ticket"].(string)
+	denyTicket := mustStringField(t, denyPreview, "consent_ticket")
 
 	otherR := newAuthedOIDCRouter(h, uuid.NewString(), uuid.NewString())
 	assert.Equal(t, http.StatusForbidden, doJSONRequest(otherR, http.MethodPost, "/authorize", map[string]any{
@@ -394,7 +401,7 @@ func TestHandlers_DiscoveryJWKSPreviewAuthorizeAndToken(t *testing.T) {
 	require.Equal(t, http.StatusOK, w.Code)
 	var okPreview map[string]any
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &okPreview))
-	okTicket := okPreview["consent_ticket"].(string)
+	okTicket := mustStringField(t, okPreview, "consent_ticket")
 
 	w = doJSONRequest(r, http.MethodPost, "/authorize", map[string]any{
 		"consent_ticket": okTicket, "approved": true,
@@ -402,7 +409,7 @@ func TestHandlers_DiscoveryJWKSPreviewAuthorizeAndToken(t *testing.T) {
 	require.Equal(t, http.StatusOK, w.Code)
 	var authResp map[string]any
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &authResp))
-	code := authResp["code"].(string)
+	code := mustStringField(t, authResp, "code")
 	require.NotEmpty(t, code)
 
 	// Token negative controls.
@@ -442,11 +449,11 @@ func TestHandlers_DiscoveryJWKSPreviewAuthorizeAndToken(t *testing.T) {
 	require.Equal(t, http.StatusOK, w.Code)
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &okPreview))
 	w = doJSONRequest(r, http.MethodPost, "/authorize", map[string]any{
-		"consent_ticket": okPreview["consent_ticket"].(string), "approved": true,
+		"consent_ticket": mustStringField(t, okPreview, "consent_ticket"), "approved": true,
 	})
 	require.Equal(t, http.StatusOK, w.Code)
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &authResp))
-	code = authResp["code"].(string)
+	code = mustStringField(t, authResp, "code")
 
 	w = postToken(url.Values{
 		"grant_type":    {"authorization_code"},
@@ -458,10 +465,12 @@ func TestHandlers_DiscoveryJWKSPreviewAuthorizeAndToken(t *testing.T) {
 	require.Equal(t, http.StatusOK, w.Code)
 	var tokResp map[string]any
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &tokResp))
-	assert.True(t, strings.HasPrefix(tokResp["access_token"].(string), "cvnet_inert_"))
-	assert.NotEmpty(t, tokResp["id_token"].(string))
+	accessToken := mustStringField(t, tokResp, "access_token")
+	idToken := mustStringField(t, tokResp, "id_token")
+	assert.True(t, strings.HasPrefix(accessToken, "cvnet_inert_"))
+	assert.NotEmpty(t, idToken)
 
-	parsed, err := jose.ParseSignedCompact(tokResp["id_token"].(string), []jose.SignatureAlgorithm{jose.ES384})
+	parsed, err := jose.ParseSignedCompact(idToken, []jose.SignatureAlgorithm{jose.ES384})
 	require.NoError(t, err)
 	payload, err := parsed.Verify(&jwks.Keys[0])
 	require.NoError(t, err)
@@ -469,5 +478,5 @@ func TestHandlers_DiscoveryJWKSPreviewAuthorizeAndToken(t *testing.T) {
 	require.NoError(t, json.Unmarshal(payload, &claims))
 	assert.Equal(t, "bob@cvnet.example", claims["email"])
 	assert.Equal(t, true, claims["email_verified"])
-	assert.True(t, strings.HasPrefix(claims["sub"].(string), "cvp1_"))
+	assert.True(t, strings.HasPrefix(mustStringField(t, claims, "sub"), "cvp1_"))
 }
