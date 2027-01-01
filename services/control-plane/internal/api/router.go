@@ -1674,10 +1674,9 @@ func NewRouter(
 		},
 		log,
 	)
-	if sid := serviceDescriptorHandler.ServiceID(); sid != uuid.Nil {
-		invitesHandler.SetServiceID(sid)
-		friendsHandler.SetServiceID(sid)
-	}
+	// uuid.Nil, the value without a service identity, leaves both unbound.
+	invitesHandler.SetServiceID(serviceDescriptorHandler.ServiceID())
+	friendsHandler.SetServiceID(serviceDescriptorHandler.ServiceID())
 	// #3454: the same predicate the boot guard above enforced, so the
 	// capability can never advertise a gate the guard would not have admitted.
 	serverCapabilitiesHandler.SetMFAEnforcedDangerousActions(
