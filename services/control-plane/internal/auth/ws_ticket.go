@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"crypto/rand"
+	"database/sql"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -28,6 +29,7 @@ const (
 // WSTicketHandler issues and validates short-lived, single-use WebSocket tickets.
 type WSTicketHandler struct {
 	redis     *redis.Client
+	db        *sql.DB
 	jwtSecret string
 	now       func() time.Time
 }
@@ -35,6 +37,12 @@ type WSTicketHandler struct {
 // NewWSTicketHandler creates a new handler for WebSocket ticket operations.
 func NewWSTicketHandler(redisClient *redis.Client, jwtSecret string) *WSTicketHandler {
 	return &WSTicketHandler{redis: redisClient, jwtSecret: jwtSecret, now: time.Now}
+}
+
+// SetRecoveryDB enables the fail-closed in_recovery containment check during
+// ticket issuance. Always active regardless of ACCOUNT_RECOVERY_WINDOW.
+func (h *WSTicketHandler) SetRecoveryDB(db *sql.DB) {
+	h.db = db
 }
 
 // IssueTicket creates a short-lived single-use ticket for WebSocket auth.
@@ -58,6 +66,17 @@ func (h *WSTicketHandler) IssueTicket(c *gin.Context) {
 		return
 	}
 	expiresAt := identity.AccessExpiresAt
+	if h.db != nil {
+		inRecovery, recErr := middleware.CheckInRecovery(c.Request.Context(), h.db, h.redis, identity.UserID.String())
+		if recErr != nil {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": errMsgAuthUnavailable})
+			return
+		}
+		if inRecovery {
+			writeAccountInRecovery(c)
+			return
+		}
+	}
 
 	// Generate a random ticket
 	b := make([]byte, wsTicketBytes)

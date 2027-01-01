@@ -395,7 +395,7 @@ func TestFriendCodeClaimAllowsStrangerUnderMutualServers(t *testing.T) {
 			refused := sendFriendRequest(t, ts, claimer, owner.ID)
 			require.Equal(t, http.StatusForbidden, refused.Code, refused.Body.String())
 
-			code := "CODEGATE"
+			code := "CQDEGATE"
 			createFriendCode(t, ts, owner.ID, code, nil, nil, autoAccept)
 			claim := ts.DoRequest(http.MethodPost, pathFriendCodes+"/"+code+pathClaim,
 				nil, testhelpers.AuthHeaders(claimer.AccessToken))
@@ -416,7 +416,7 @@ func TestFriendCodeClaimRejectsNobodyWithoutConsumingCode(t *testing.T) {
 	owner := ts.CreateTestUser(t, "codegateclosed")
 	claimer := ts.CreateTestUser(t, "codegateoutside")
 	setPrivacyMode(t, ts, owner.ID, wireModeNobody)
-	code := "CODESTOP"
+	code := "CQDESTQP"
 	codeID := createFriendCode(t, ts, owner.ID, code, nil, nil, true)
 
 	claim := ts.DoRequest(http.MethodPost, pathFriendCodes+"/"+code+pathClaim,

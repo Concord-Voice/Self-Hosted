@@ -103,8 +103,8 @@ func newM220Raw(t *testing.T) *m220Env {
 	var dbName string
 	require.NoError(t, tx.QueryRow(`SELECT current_database()`).Scan(&dbName))
 	rt, app := database.RuntimeRoleNames(dbName)
-	// 000306, 000305 and 000297 grant the runtime role a function, which would keep the role.
-	for _, name := range []string{"000306_expire_authority_requests", "000305_expire_local_recovery_tokens", "000297_audit_expiry"} {
+	// 000308, 000307 and 000297 grant the runtime role a function, which would keep the role.
+	for _, name := range []string{"000308_expire_authority_requests", "000307_expire_local_recovery_tokens", "000297_audit_expiry"} {
 		_, err = tx.Exec(migrationReadFile(t, "../../migrations/"+name+".down.sql"))
 		require.NoError(t, err)
 	}

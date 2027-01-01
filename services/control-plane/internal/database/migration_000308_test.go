@@ -8,8 +8,8 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/database"
 )
 
-// Migration 000306: only the database ends answered authority requests.
-func TestMigration000306RoundTrip(t *testing.T) {
+// Migration 000308: only the database ends answered authority requests.
+func TestMigration000308RoundTrip(t *testing.T) {
 	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 	tx, err := db.Begin()
@@ -23,7 +23,7 @@ func TestMigration000306RoundTrip(t *testing.T) {
 		file string
 		want bool
 	}{{"down", false}, {"up", true}} {
-		_, err = tx.Exec(migrationReadFile(t, "../../migrations/000306_expire_authority_requests."+step.file+".sql"))
+		_, err = tx.Exec(migrationReadFile(t, "../../migrations/000308_expire_authority_requests."+step.file+".sql"))
 		require.NoError(t, err)
 		require.Equal(t, step.want, exists())
 	}

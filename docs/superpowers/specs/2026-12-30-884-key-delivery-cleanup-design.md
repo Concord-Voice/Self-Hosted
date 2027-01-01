@@ -16,7 +16,7 @@ Finished requests stay linkable to an account. Keys that a member still needs mu
 
 ## Decision
 
-1. Migration 000306 adds `expire_authority_requests()`. It has no input. It deletes answered rows after 30 days unless their binding is pending.
+1. Migration 000308 adds `expire_authority_requests()`. It has no input. It deletes answered rows after 30 days unless their binding is pending.
 2. The age is the later of `created_at` and `resolved_at`. The runtime can write only the second one.
 3. The hourly pass runs it and deletes key requests of accounts that are not members, one hour after they were made.
 4. A request without an answer stays and is reported.
@@ -31,4 +31,4 @@ The enrollment design (2026-12-22, decision 8) kept the answered row of an erase
 
 ## Tests
 
-`internal/authorityclient/startup/retention_integration_test.go`, `internal/channels/pending_keys_retention_test.go` and `internal/database/migration_000306_test.go`.
+`internal/authorityclient/startup/retention_integration_test.go`, `internal/channels/pending_keys_retention_test.go` and `internal/database/migration_000308_test.go`.

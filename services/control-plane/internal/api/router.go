@@ -1657,6 +1657,7 @@ func NewRouter(
 	wsHandler.SetEmailPolicy(emailPolicy)
 	wsHandler.SetClientMinimums(middleware.ClientMinimumsFromConfig(cfg))
 	wsTicketHandler := auth.NewWSTicketHandler(redis, cfg.JWTSecret)
+	wsTicketHandler.SetRecoveryDB(db)
 	// The one endpoint an own-rule route's password reaches (#3509). It
 	// verifies through authHandler, so it counts against /login's lockout.
 	stepUpPasswordHandler := stepup.NewPasswordTokenHandler(db, authHandler, redis, log)
@@ -1673,6 +1674,9 @@ func NewRouter(
 		},
 		log,
 	)
+	// uuid.Nil, the value without a service identity, leaves both unbound.
+	invitesHandler.SetServiceID(serviceDescriptorHandler.ServiceID())
+	friendsHandler.SetServiceID(serviceDescriptorHandler.ServiceID())
 	// #3454: the same predicate the boot guard above enforced, so the
 	// capability can never advertise a gate the guard would not have admitted.
 	serverCapabilitiesHandler.SetMFAEnforcedDangerousActions(
@@ -2005,6 +2009,24 @@ func NewRouter(
 				authHandler.PollSocialRecoveryRequest,
 			)
 
+			// Account recovery containment & remediation portal (#937).
+			// Mounted on authRoutes so it inherits AuthBanCheck + LoginCSRF
+			// and remains reachable while the account is in_recovery lockdown.
+			wireRecoveryPortalRoutes(recoveryPortalWiring{
+				authRoutes:     authRoutes,
+				db:             db,
+				redis:          redis,
+				hub:            hub,
+				cfg:            cfg,
+				securityEvents: securityEvents,
+				log:            log,
+				authHandler:    authHandler,
+				credFence:      credFence,
+				emailSvc:       emailSvc,
+				mfaKeyring:     mfaKeyring,
+				oauthHandler:   oauthHandler,
+			})
+
 			// SSO endpoints (#270). All four are unauthenticated — the user is
 			// proving identity via the provider, not via an existing Concord
 			// session. Lockout posture matches /auth/login: per-IP rate limits
@@ -2214,6 +2236,7 @@ func NewRouter(
 		// closure since gin.HandlerFunc has a fixed signature.
 		v1.POST("/attestation/verify",
 			middleware.AuthRequired(cfg.JWTSecret, redis, db, credFence),
+			middleware.RequireInRecoveryLockdown(db, redis),
 			middleware.RequireSessionHeaderMatchesToken(),
 			middleware.RateLimitByUserFailClosed(redis, 30, 1*time.Minute),
 			func(c *gin.Context) { attestationHandler.Verify(c, cfg.AttestationTokenTTL) },
@@ -2223,6 +2246,7 @@ func NewRouter(
 		// short-lived Redis key, hence the per-user cap.
 		v1.POST("/attestation/challenge",
 			middleware.AuthRequired(cfg.JWTSecret, redis, db, credFence),
+			middleware.RequireInRecoveryLockdown(db, redis),
 			middleware.RequireSessionHeaderMatchesToken(),
 			middleware.RateLimitByUserFailClosed(redis, 30, 1*time.Minute),
 			attestationHandler.Challenge,
@@ -2286,6 +2310,7 @@ func NewRouter(
 		// defined and unit-tested but never registered on any route).
 		authRequired := v1.Group("/")
 		authRequired.Use(middleware.AuthRequired(cfg.JWTSecret, redis, db, credFence))
+		authRequired.Use(middleware.RequireInRecoveryLockdown(db, redis))
 		// Marks authenticated media-plane hops so RequireClientVersion below can
 		// exempt them. Ordered after AuthRequired (an unauthenticated request is
 		// rejected before any proof is examined) and before the gate it exempts;
@@ -3774,6 +3799,12 @@ func NewRouter(
 					invitesHandler.JoinServer,
 				)
 
+				// Preview invite via JSON body so secrets stay out of URL paths (30 requests per minute)
+				inviteRoutes.POST("/preview",
+					middleware.RateLimitByUser(redis, 30, 1*time.Minute),
+					invitesHandler.PreviewInvite,
+				)
+
 				// Get invite info / preview (30 requests per minute)
 				inviteRoutes.GET("/:code",
 					middleware.RateLimitByUser(redis, 30, 1*time.Minute),
@@ -4035,6 +4066,18 @@ func NewRouter(
 						friendsHandler.RevokeFriendCode,
 					)
 
+					// Preview friend code via JSON body (30 requests per minute)
+					codeRoutes.POST("/preview",
+						middleware.RateLimitByUser(redis, 30, 1*time.Minute),
+						friendsHandler.PreviewFriendCodeBody,
+					)
+
+					// Claim friend code via JSON body (10 requests per minute)
+					codeRoutes.POST("/claim",
+						middleware.RateLimitByUser(redis, 10, 1*time.Minute),
+						friendsHandler.ClaimFriendCodeBody,
+					)
+
 					// Preview friend code (30 requests per minute)
 					codeRoutes.GET("/:code",
 						middleware.RateLimitByUser(redis, 30, 1*time.Minute),
@@ -4090,6 +4133,7 @@ func NewRouter(
 	serviceInviteGroup.Use(
 		serviceinvites.RejectQuerySecretMiddleware(),
 		middleware.AuthRequired(cfg.JWTSecret, redis, db, credFence),
+		middleware.RequireInRecoveryLockdown(db, redis),
 		middleware.RequireVerifiedEmailForPolicy(emailPolicy),
 		middleware.RequireSetupCompleted(db),
 		serviceinvites.RequireServiceInviteIssuer(serviceInvitesSvc, config.IsSelfHostedInstance(cfg.InstanceType)),
@@ -4255,6 +4299,89 @@ func registerAccountRecoveryRoutes(protected *gin.RouterGroup, redis *redis.Clie
 	)
 }
 
+type recoveryPortalWiring struct {
+	authRoutes     *gin.RouterGroup
+	db             *sql.DB
+	redis          *redis.Client
+	hub            *websocket.Hub
+	cfg            *config.Config
+	securityEvents securityevent.Emitter
+	log            *logger.Logger
+	authHandler    *auth.Handler
+	credFence      *credepoch.Fence
+	emailSvc       *email.Service
+	mfaKeyring     *mfa.Keyring
+	oauthHandler   *oauth.Handler
+}
+
+// wireRecoveryPortalRoutes mounts the 14 #937 recovery portal endpoints under
+// /api/v1/auth/recovery/portal while ACCOUNT_RECOVERY_WINDOW is enabled. When
+// the flag is off, the routes are omitted and answer 404.
+func wireRecoveryPortalRoutes(w recoveryPortalWiring) {
+	if !w.cfg.AccountRecoveryWindow {
+		return
+	}
+	portalHandler := buildRecoveryPortalHandler(w)
+
+	authRoutes := w.authRoutes
+	authRoutes.POST("/recovery/portal/containment/descriptor",
+		middleware.RateLimitByIPFailClosed(w.redis, 10, 15*time.Minute),
+		gin.WrapF(portalHandler.ContainmentDescriptor),
+	)
+	authRoutes.POST("/recovery/portal/containment/confirm",
+		middleware.RateLimitByIPFailClosed(w.redis, 5, 15*time.Minute),
+		gin.WrapF(portalHandler.ContainmentConfirm),
+	)
+	authRoutes.GET("/recovery/portal/status",
+		middleware.RateLimitByIPFailClosed(w.redis, 30, 1*time.Minute),
+		gin.WrapF(portalHandler.PortalStatus),
+	)
+	authRoutes.POST("/recovery/portal/crucible/reverify",
+		middleware.RateLimitByIPFailClosed(w.redis, 10, 15*time.Minute),
+		gin.WrapF(portalHandler.CrucibleReverify),
+	)
+	authRoutes.POST("/recovery/portal/crucible/send-code",
+		middleware.RateLimitByIPFailClosed(w.redis, 5, 15*time.Minute),
+		gin.WrapF(portalHandler.CrucibleSendCode),
+	)
+	authRoutes.POST("/recovery/portal/crucible/verify",
+		middleware.RateLimitByIPFailClosed(w.redis, 10, 15*time.Minute),
+		gin.WrapF(portalHandler.CrucibleVerify),
+	)
+	authRoutes.GET("/recovery/portal/remediation/summary",
+		middleware.RateLimitByIPFailClosed(w.redis, 30, 1*time.Minute),
+		gin.WrapF(portalHandler.RemediationSummary),
+	)
+	authRoutes.POST("/recovery/portal/remediation/email",
+		middleware.RateLimitByIPFailClosed(w.redis, 5, 15*time.Minute),
+		gin.WrapF(portalHandler.RemediationEmail),
+	)
+	authRoutes.POST("/recovery/portal/remediation/phone",
+		middleware.RateLimitByIPFailClosed(w.redis, 5, 15*time.Minute),
+		gin.WrapF(portalHandler.RemediationPhone),
+	)
+	authRoutes.POST("/recovery/portal/remediation/password",
+		middleware.RateLimitByIPFailClosed(w.redis, 5, 15*time.Minute),
+		gin.WrapF(portalHandler.RemediationPassword),
+	)
+	authRoutes.POST("/recovery/portal/remediation/mfa",
+		middleware.RateLimitByIPFailClosed(w.redis, 5, 15*time.Minute),
+		gin.WrapF(portalHandler.RemediationMFA),
+	)
+	authRoutes.POST("/recovery/portal/remediation/ioc",
+		middleware.RateLimitByIPFailClosed(w.redis, 10, 15*time.Minute),
+		gin.WrapF(portalHandler.RemediationIOC),
+	)
+	authRoutes.POST("/recovery/portal/complete",
+		middleware.RateLimitByIPFailClosed(w.redis, 5, 15*time.Minute),
+		gin.WrapF(portalHandler.CompleteRecovery),
+	)
+	authRoutes.POST("/recovery/portal/logout",
+		middleware.RateLimitByIPFailClosed(w.redis, 10, 1*time.Minute),
+		gin.WrapF(portalHandler.PortalLogout),
+	)
+}
+
 // registerProtectedMediaRoutes registers the authenticated media upload,
 // download and delete routes, or their 503 fallbacks when media storage is not
 // configured. NewRouter calls it in place, so route registration order is
@@ -4387,34 +4514,48 @@ func nightwatchFallbackEvent(route securityevent.RouteTemplate) securityevent.Ev
 }
 
 var nightwatchFallbackEvents = map[securityevent.RouteTemplate]securityevent.Event{
-	securityevent.RouteAuthLogin:                 {EventType: securityevent.EventAuthentication, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonInvalidCredentials, RouteTemplate: securityevent.RouteAuthLogin},
-	securityevent.RouteAuthRefresh:               {EventType: securityevent.EventAuthentication, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonInvalidCredentials, RouteTemplate: securityevent.RouteAuthRefresh},
-	securityevent.RouteAuthMFAVerify:             {EventType: securityevent.EventMFA, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonChallengeInvalid, RouteTemplate: securityevent.RouteAuthMFAVerify},
-	securityevent.RouteAuthLogout:                {EventType: securityevent.EventSession, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonPermissionDenied, RouteTemplate: securityevent.RouteAuthLogout},
-	securityevent.RouteSessionDelete:             {EventType: securityevent.EventSession, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonPermissionDenied, RouteTemplate: securityevent.RouteSessionDelete},
-	securityevent.RouteSessionsRevokeAll:         {EventType: securityevent.EventSession, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonPermissionDenied, RouteTemplate: securityevent.RouteSessionsRevokeAll},
-	securityevent.RouteSessionsRevocationMode:    {EventType: securityevent.EventSession, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonPermissionDenied, RouteTemplate: securityevent.RouteSessionsRevocationMode},
-	securityevent.RouteRecoveryVerifyCode:        {EventType: securityevent.EventAuthentication, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonInvalidCredentials, AuthMethod: securityevent.AuthRecovery, RouteTemplate: securityevent.RouteRecoveryVerifyCode},
-	securityevent.RouteRecoveryResetPassword:     {EventType: securityevent.EventAuthentication, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonInvalidCredentials, AuthMethod: securityevent.AuthRecovery, RouteTemplate: securityevent.RouteRecoveryResetPassword},
-	securityevent.RouteRecoveryResetAccount:      {EventType: securityevent.EventAuthentication, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonInvalidCredentials, AuthMethod: securityevent.AuthRecovery, RouteTemplate: securityevent.RouteRecoveryResetAccount},
-	securityevent.RouteUserEmailBegin:            {EventType: securityevent.EventAuthentication, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonInvalidCredentials, RouteTemplate: securityevent.RouteUserEmailBegin},
-	securityevent.RouteUserEmailConfirm:          {EventType: securityevent.EventAuthentication, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonChallengeInvalid, RouteTemplate: securityevent.RouteUserEmailConfirm},
-	securityevent.RouteUserPasswordChange:        {EventType: securityevent.EventAuthentication, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonInvalidCredentials, RouteTemplate: securityevent.RouteUserPasswordChange},
-	securityevent.RouteServerMemberPatch:         {EventType: securityevent.EventPrivilegedAction, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonPrivilegedRouteDenied, RouteTemplate: securityevent.RouteServerMemberPatch},
-	securityevent.RouteServerMemberDelete:        {EventType: securityevent.EventPrivilegedAction, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonPrivilegedRouteDenied, RouteTemplate: securityevent.RouteServerMemberDelete},
-	securityevent.RouteServerBanCreate:           {EventType: securityevent.EventPrivilegedAction, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonPrivilegedRouteDenied, RouteTemplate: securityevent.RouteServerBanCreate},
-	securityevent.RouteServerBanDelete:           {EventType: securityevent.EventPrivilegedAction, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonPrivilegedRouteDenied, RouteTemplate: securityevent.RouteServerBanDelete},
-	securityevent.RouteServerRoleCreate:          {EventType: securityevent.EventPrivilegedAction, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonPrivilegedRouteDenied, RouteTemplate: securityevent.RouteServerRoleCreate},
-	securityevent.RouteServerRolePatch:           {EventType: securityevent.EventPrivilegedAction, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonPrivilegedRouteDenied, RouteTemplate: securityevent.RouteServerRolePatch},
-	securityevent.RouteServerRoleDelete:          {EventType: securityevent.EventPrivilegedAction, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonPrivilegedRouteDenied, RouteTemplate: securityevent.RouteServerRoleDelete},
-	securityevent.RouteServerMemberRoleCreate:    {EventType: securityevent.EventPrivilegedAction, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonPrivilegedRouteDenied, RouteTemplate: securityevent.RouteServerMemberRoleCreate},
-	securityevent.RouteServerMemberRoleDelete:    {EventType: securityevent.EventPrivilegedAction, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonPrivilegedRouteDenied, RouteTemplate: securityevent.RouteServerMemberRoleDelete},
-	securityevent.RouteServerMemberPrunePreview:  {EventType: securityevent.EventPrivilegedAction, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonPrivilegedRouteDenied, RouteTemplate: securityevent.RouteServerMemberPrunePreview},
-	securityevent.RouteServerMemberPruneConfirm:  {EventType: securityevent.EventPrivilegedAction, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonPrivilegedRouteDenied, RouteTemplate: securityevent.RouteServerMemberPruneConfirm},
-	securityevent.RouteServerTransferOwnership:   {EventType: securityevent.EventPrivilegedAction, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonPrivilegedRouteDenied, RouteTemplate: securityevent.RouteServerTransferOwnership},
-	securityevent.RouteServerTransferOwnershipOK: {EventType: securityevent.EventPrivilegedAction, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonPrivilegedRouteDenied, RouteTemplate: securityevent.RouteServerTransferOwnershipOK},
-	securityevent.RouteServerMFAEnforcement:      {EventType: securityevent.EventPrivilegedAction, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonPrivilegedRouteDenied, RouteTemplate: securityevent.RouteServerMFAEnforcement},
-	securityevent.RouteStepUpPassword:            {EventType: securityevent.EventAuthentication, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonInvalidCredentials, RouteTemplate: securityevent.RouteStepUpPassword},
+	securityevent.RouteAuthLogin:                           {EventType: securityevent.EventAuthentication, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonInvalidCredentials, RouteTemplate: securityevent.RouteAuthLogin},
+	securityevent.RouteAuthRefresh:                         {EventType: securityevent.EventAuthentication, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonInvalidCredentials, RouteTemplate: securityevent.RouteAuthRefresh},
+	securityevent.RouteAuthMFAVerify:                       {EventType: securityevent.EventMFA, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonChallengeInvalid, RouteTemplate: securityevent.RouteAuthMFAVerify},
+	securityevent.RouteAuthLogout:                          {EventType: securityevent.EventSession, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonPermissionDenied, RouteTemplate: securityevent.RouteAuthLogout},
+	securityevent.RouteSessionDelete:                       {EventType: securityevent.EventSession, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonPermissionDenied, RouteTemplate: securityevent.RouteSessionDelete},
+	securityevent.RouteSessionsRevokeAll:                   {EventType: securityevent.EventSession, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonPermissionDenied, RouteTemplate: securityevent.RouteSessionsRevokeAll},
+	securityevent.RouteSessionsRevocationMode:              {EventType: securityevent.EventSession, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonPermissionDenied, RouteTemplate: securityevent.RouteSessionsRevocationMode},
+	securityevent.RouteRecoveryVerifyCode:                  {EventType: securityevent.EventAuthentication, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonInvalidCredentials, AuthMethod: securityevent.AuthRecovery, RouteTemplate: securityevent.RouteRecoveryVerifyCode},
+	securityevent.RouteRecoveryResetPassword:               {EventType: securityevent.EventAuthentication, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonInvalidCredentials, AuthMethod: securityevent.AuthRecovery, RouteTemplate: securityevent.RouteRecoveryResetPassword},
+	securityevent.RouteRecoveryResetAccount:                {EventType: securityevent.EventAuthentication, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonInvalidCredentials, AuthMethod: securityevent.AuthRecovery, RouteTemplate: securityevent.RouteRecoveryResetAccount},
+	securityevent.RouteRecoveryPortalContainmentDescriptor: {EventType: securityevent.EventAuthentication, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonRecoveryContainmentDenied, AuthMethod: securityevent.AuthRecovery, RouteTemplate: securityevent.RouteRecoveryPortalContainmentDescriptor},
+	securityevent.RouteRecoveryPortalContainmentConfirm:    {EventType: securityevent.EventAuthentication, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonRecoveryContainmentDenied, AuthMethod: securityevent.AuthRecovery, RouteTemplate: securityevent.RouteRecoveryPortalContainmentConfirm},
+	securityevent.RouteRecoveryPortalStatus:                {EventType: securityevent.EventAuthentication, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonPermissionDenied, AuthMethod: securityevent.AuthRecovery, RouteTemplate: securityevent.RouteRecoveryPortalStatus},
+	securityevent.RouteRecoveryPortalCrucibleReverify:      {EventType: securityevent.EventAuthentication, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonRecoveryCrucibleFailed, AuthMethod: securityevent.AuthRecovery, RouteTemplate: securityevent.RouteRecoveryPortalCrucibleReverify},
+	securityevent.RouteRecoveryPortalCrucibleSend:          {EventType: securityevent.EventAuthentication, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonRecoveryCrucibleFailed, AuthMethod: securityevent.AuthRecovery, RouteTemplate: securityevent.RouteRecoveryPortalCrucibleSend},
+	securityevent.RouteRecoveryPortalCrucibleVerify:        {EventType: securityevent.EventAuthentication, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonRecoveryCrucibleFailed, AuthMethod: securityevent.AuthRecovery, RouteTemplate: securityevent.RouteRecoveryPortalCrucibleVerify},
+	securityevent.RouteRecoveryPortalRemediationSummary:    {EventType: securityevent.EventAuthentication, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonPermissionDenied, AuthMethod: securityevent.AuthRecovery, RouteTemplate: securityevent.RouteRecoveryPortalRemediationSummary},
+	securityevent.RouteRecoveryPortalRemediationEmail:      {EventType: securityevent.EventAuthentication, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonPermissionDenied, AuthMethod: securityevent.AuthRecovery, RouteTemplate: securityevent.RouteRecoveryPortalRemediationEmail},
+	securityevent.RouteRecoveryPortalRemediationPhone:      {EventType: securityevent.EventAuthentication, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonPermissionDenied, AuthMethod: securityevent.AuthRecovery, RouteTemplate: securityevent.RouteRecoveryPortalRemediationPhone},
+	securityevent.RouteRecoveryPortalRemediationPassword:   {EventType: securityevent.EventAuthentication, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonPermissionDenied, AuthMethod: securityevent.AuthRecovery, RouteTemplate: securityevent.RouteRecoveryPortalRemediationPassword},
+	securityevent.RouteRecoveryPortalRemediationMFA:        {EventType: securityevent.EventAuthentication, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonPermissionDenied, AuthMethod: securityevent.AuthRecovery, RouteTemplate: securityevent.RouteRecoveryPortalRemediationMFA},
+	securityevent.RouteRecoveryPortalRemediationIOC:        {EventType: securityevent.EventAuthentication, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonPermissionDenied, AuthMethod: securityevent.AuthRecovery, RouteTemplate: securityevent.RouteRecoveryPortalRemediationIOC},
+	securityevent.RouteRecoveryPortalComplete:              {EventType: securityevent.EventAuthentication, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonPermissionDenied, AuthMethod: securityevent.AuthRecovery, RouteTemplate: securityevent.RouteRecoveryPortalComplete},
+	securityevent.RouteRecoveryPortalLogout:                {EventType: securityevent.EventSession, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonPermissionDenied, AuthMethod: securityevent.AuthRecovery, RouteTemplate: securityevent.RouteRecoveryPortalLogout},
+	securityevent.RouteUserEmailBegin:                      {EventType: securityevent.EventAuthentication, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonInvalidCredentials, RouteTemplate: securityevent.RouteUserEmailBegin},
+	securityevent.RouteUserEmailConfirm:                    {EventType: securityevent.EventAuthentication, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonChallengeInvalid, RouteTemplate: securityevent.RouteUserEmailConfirm},
+	securityevent.RouteUserPasswordChange:                  {EventType: securityevent.EventAuthentication, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonInvalidCredentials, RouteTemplate: securityevent.RouteUserPasswordChange},
+	securityevent.RouteServerMemberPatch:                   {EventType: securityevent.EventPrivilegedAction, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonPrivilegedRouteDenied, RouteTemplate: securityevent.RouteServerMemberPatch},
+	securityevent.RouteServerMemberDelete:                  {EventType: securityevent.EventPrivilegedAction, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonPrivilegedRouteDenied, RouteTemplate: securityevent.RouteServerMemberDelete},
+	securityevent.RouteServerBanCreate:                     {EventType: securityevent.EventPrivilegedAction, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonPrivilegedRouteDenied, RouteTemplate: securityevent.RouteServerBanCreate},
+	securityevent.RouteServerBanDelete:                     {EventType: securityevent.EventPrivilegedAction, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonPrivilegedRouteDenied, RouteTemplate: securityevent.RouteServerBanDelete},
+	securityevent.RouteServerRoleCreate:                    {EventType: securityevent.EventPrivilegedAction, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonPrivilegedRouteDenied, RouteTemplate: securityevent.RouteServerRoleCreate},
+	securityevent.RouteServerRolePatch:                     {EventType: securityevent.EventPrivilegedAction, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonPrivilegedRouteDenied, RouteTemplate: securityevent.RouteServerRolePatch},
+	securityevent.RouteServerRoleDelete:                    {EventType: securityevent.EventPrivilegedAction, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonPrivilegedRouteDenied, RouteTemplate: securityevent.RouteServerRoleDelete},
+	securityevent.RouteServerMemberRoleCreate:              {EventType: securityevent.EventPrivilegedAction, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonPrivilegedRouteDenied, RouteTemplate: securityevent.RouteServerMemberRoleCreate},
+	securityevent.RouteServerMemberRoleDelete:              {EventType: securityevent.EventPrivilegedAction, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonPrivilegedRouteDenied, RouteTemplate: securityevent.RouteServerMemberRoleDelete},
+	securityevent.RouteServerMemberPrunePreview:            {EventType: securityevent.EventPrivilegedAction, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonPrivilegedRouteDenied, RouteTemplate: securityevent.RouteServerMemberPrunePreview},
+	securityevent.RouteServerMemberPruneConfirm:            {EventType: securityevent.EventPrivilegedAction, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonPrivilegedRouteDenied, RouteTemplate: securityevent.RouteServerMemberPruneConfirm},
+	securityevent.RouteServerTransferOwnership:             {EventType: securityevent.EventPrivilegedAction, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonPrivilegedRouteDenied, RouteTemplate: securityevent.RouteServerTransferOwnership},
+	securityevent.RouteServerTransferOwnershipOK:           {EventType: securityevent.EventPrivilegedAction, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonPrivilegedRouteDenied, RouteTemplate: securityevent.RouteServerTransferOwnershipOK},
+	securityevent.RouteServerMFAEnforcement:                {EventType: securityevent.EventPrivilegedAction, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonPrivilegedRouteDenied, RouteTemplate: securityevent.RouteServerMFAEnforcement},
+	securityevent.RouteStepUpPassword:                      {EventType: securityevent.EventAuthentication, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonInvalidCredentials, RouteTemplate: securityevent.RouteStepUpPassword},
 }
 
 var nightwatchRoutes = map[string]securityevent.RouteTemplate{
@@ -4422,7 +4563,21 @@ var nightwatchRoutes = map[string]securityevent.RouteTemplate{
 	"POST /api/v1/auth/logout": securityevent.RouteAuthLogout, "POST /api/v1/auth/mfa/verify": securityevent.RouteAuthMFAVerify,
 	"POST /api/v1/auth/recovery/verify-code": securityevent.RouteRecoveryVerifyCode, "POST /api/v1/auth/recovery/reset-password": securityevent.RouteRecoveryResetPassword,
 	"POST /api/v1/auth/recovery/reset-account": securityevent.RouteRecoveryResetAccount, "DELETE /api/v1/sessions/:id": securityevent.RouteSessionDelete,
-	"POST /api/v1/users/me/email/begin": securityevent.RouteUserEmailBegin, "POST /api/v1/users/me/email/confirm": securityevent.RouteUserEmailConfirm,
+	"POST /api/v1/auth/recovery/portal/containment/descriptor": securityevent.RouteRecoveryPortalContainmentDescriptor,
+	"POST /api/v1/auth/recovery/portal/containment/confirm":    securityevent.RouteRecoveryPortalContainmentConfirm,
+	"GET /api/v1/auth/recovery/portal/status":                  securityevent.RouteRecoveryPortalStatus,
+	"POST /api/v1/auth/recovery/portal/crucible/reverify":      securityevent.RouteRecoveryPortalCrucibleReverify,
+	"POST /api/v1/auth/recovery/portal/crucible/send-code":     securityevent.RouteRecoveryPortalCrucibleSend,
+	"POST /api/v1/auth/recovery/portal/crucible/verify":        securityevent.RouteRecoveryPortalCrucibleVerify,
+	"GET /api/v1/auth/recovery/portal/remediation/summary":     securityevent.RouteRecoveryPortalRemediationSummary,
+	"POST /api/v1/auth/recovery/portal/remediation/email":      securityevent.RouteRecoveryPortalRemediationEmail,
+	"POST /api/v1/auth/recovery/portal/remediation/phone":      securityevent.RouteRecoveryPortalRemediationPhone,
+	"POST /api/v1/auth/recovery/portal/remediation/password":   securityevent.RouteRecoveryPortalRemediationPassword,
+	"POST /api/v1/auth/recovery/portal/remediation/mfa":        securityevent.RouteRecoveryPortalRemediationMFA,
+	"POST /api/v1/auth/recovery/portal/remediation/ioc":        securityevent.RouteRecoveryPortalRemediationIOC,
+	"POST /api/v1/auth/recovery/portal/complete":               securityevent.RouteRecoveryPortalComplete,
+	"POST /api/v1/auth/recovery/portal/logout":                 securityevent.RouteRecoveryPortalLogout,
+	"POST /api/v1/users/me/email/begin":                        securityevent.RouteUserEmailBegin, "POST /api/v1/users/me/email/confirm": securityevent.RouteUserEmailConfirm,
 	"POST /api/v1/users/me/password":   securityevent.RouteUserPasswordChange,
 	"POST /api/v1/sessions/revoke-all": securityevent.RouteSessionsRevokeAll, "PUT /api/v1/sessions/revocation-mode": securityevent.RouteSessionsRevocationMode,
 	"PATCH /api/v1/servers/:id/members/:user_id": securityevent.RouteServerMemberPatch, "DELETE /api/v1/servers/:id/members/:user_id": securityevent.RouteServerMemberDelete,
@@ -4550,6 +4705,7 @@ func pilotTicketHandlers(
 ) []gin.HandlerFunc {
 	handlers := []gin.HandlerFunc{
 		middleware.AuthRequired(cfg.JWTSecret, redisClient, db, credFence),
+		middleware.RequireInRecoveryLockdown(db, redisClient),
 		middleware.RequireVerifiedEmailForPolicy(config.EffectiveEmailPolicy(cfg.InstanceType, cfg.EmailPolicy)),
 	}
 	if cfg.RequireClientAttestation {

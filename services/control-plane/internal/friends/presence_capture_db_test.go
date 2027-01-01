@@ -561,7 +561,7 @@ func TestHookedSitesGateTheSubjectTheyCapture(t *testing.T) {
 		ts := setupTS(t)
 		owner := ts.CreateTestUser(t, "gate_fc_owner")
 		claimer := ts.CreateTestUser(t, "gate_fc_claim")
-		createFriendCode(t, ts, owner.ID, "GATEAUTO", nil, nil, true)
+		createFriendCode(t, ts, owner.ID, "GATEAUTQ", nil, nil, true)
 
 		capture := &probingCapture{db: ts.DB}
 		engine := hookedHandler(t, ts, capture, claimer.ID, func(e *gin.Engine, h *friends.Handler) {
@@ -569,7 +569,7 @@ func TestHookedSitesGateTheSubjectTheyCapture(t *testing.T) {
 		})
 
 		w := httptest.NewRecorder()
-		engine.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/friends/codes/GATEAUTO/claim", nil))
+		engine.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/friends/codes/GATEAUTQ/claim", nil))
 		require.Equal(t, http.StatusOK, w.Code)
 
 		gated := capture.gated()
@@ -774,7 +774,7 @@ func TestFriendCodeClaimBroadcastCarriesTheCodeID(t *testing.T) {
 	ts := setupTS(t)
 	owner := ts.CreateTestUser(t, "bcast_owner")
 	claimer := ts.CreateTestUser(t, "bcast_claimer")
-	createFriendCode(t, ts, owner.ID, "BCASTID1", nil, nil, true)
+	createFriendCode(t, ts, owner.ID, "BCASTXD2", nil, nil, true)
 
 	broadcaster := &recordingBroadcaster{}
 	h := friends.NewHandler(ts.DB, logger.New("test"), broadcaster)
@@ -786,7 +786,7 @@ func TestFriendCodeClaimBroadcastCarriesTheCodeID(t *testing.T) {
 
 	w := httptest.NewRecorder()
 	engine.ServeHTTP(w, httptest.NewRequest(
-		http.MethodPost, "/friends/codes/BCASTID1/claim", nil))
+		http.MethodPost, "/friends/codes/BCASTXD2/claim", nil))
 	require.Equal(t, http.StatusOK, w.Code)
 
 	claimed := broadcaster.firstOfType(t, "friend_code_claimed")
@@ -803,7 +803,7 @@ func TestFriendCodeClaimBroadcastCarriesTheCodeID(t *testing.T) {
 	// hard-coded or stale id would satisfy NotEmpty and still be wrong.
 	var consumed string
 	require.NoError(t, ts.DB.QueryRow(
-		`SELECT id FROM friend_codes WHERE code = $1`, "BCASTID1").Scan(&consumed))
+		`SELECT id FROM friend_codes WHERE code = $1`, "BCASTXD2").Scan(&consumed))
 	assert.Equal(t, consumed, codeID, "and it must be the id of the code that was claimed")
 }
 
@@ -818,7 +818,7 @@ func TestNewHandlerNormalizesATypedNilHub(t *testing.T) {
 
 	user := ts.CreateTestUser(t, "typednil_a")
 	other := ts.CreateTestUser(t, "typednil_b")
-	createFriendCode(t, ts, other.ID, "TYPEDNIL", nil, nil, true)
+	createFriendCode(t, ts, other.ID, "TYPEDNXL", nil, nil, true)
 
 	gin.SetMode(gin.TestMode)
 	engine := gin.New()
@@ -828,7 +828,7 @@ func TestNewHandlerNormalizesATypedNilHub(t *testing.T) {
 	w := httptest.NewRecorder()
 	require.NotPanics(t, func() {
 		engine.ServeHTTP(w, httptest.NewRequest(
-			http.MethodPost, "/friends/codes/TYPEDNIL/claim", nil))
+			http.MethodPost, "/friends/codes/TYPEDNXL/claim", nil))
 	}, "a typed-nil hub must be treated as absent, not broadcast through")
 	assert.Equal(t, http.StatusOK, w.Code, "and the claim itself still succeeds")
 }

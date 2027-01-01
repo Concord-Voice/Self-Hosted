@@ -338,8 +338,8 @@ func TestPrimaryEmailHardened_InRecoveryBlocksMutations(t *testing.T) {
 	for _, tc := range checks {
 		t.Run(tc.name, func(t *testing.T) {
 			w := doAuthedJSONReq(t, ts, tc.method, tc.path, user.AccessToken, tc.body)
-			require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
-			assert.Contains(t, w.Body.String(), "account_recovery_in_progress")
+			require.Equal(t, http.StatusForbidden, w.Code, w.Body.String())
+			assert.Contains(t, w.Body.String(), "account_in_recovery")
 		})
 	}
 }

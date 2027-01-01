@@ -1592,6 +1592,590 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+  /auth/recovery/portal/containment/descriptor:
+    post:
+      tags:
+      - Auth
+      summary: Describe recovery containment options for a snapshot link
+      description: >-
+        Validates a pre-recovery email link token and returns the containment
+        summary without mutating account state. Available only when
+        ACCOUNT_RECOVERY_WINDOW is enabled (otherwise 404). Protected by
+        LoginCSRF (JSON content type, Fetch Metadata, and Origin checks).
+      operationId: recoveryPortalContainmentDescriptor
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RecoveryPortalContainmentDescriptorRequest'
+      responses:
+        '200':
+          description: Containment descriptor for the recovery snapshot
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RecoveryPortalContainmentDescriptorResponse'
+        '400':
+          description: Malformed request body
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Cross-site request, invalid origin, or expired/invalid snapshot token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Recovery portal disabled (ACCOUNT_RECOVERY_WINDOW=false)
+        '415':
+          description: Unsupported media type (application/json required)
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /auth/recovery/portal/containment/confirm:
+    post:
+      tags:
+      - Auth
+      summary: Confirm account containment and start a recovery portal session
+      description: >-
+        Enters the in_recovery containment lockdown, revokes active sessions,
+        and issues a recovery portal session via HttpOnly cookie and header
+        token. Available only when ACCOUNT_RECOVERY_WINDOW is enabled.
+        Protected by LoginCSRF.
+      operationId: recoveryPortalContainmentConfirm
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RecoveryPortalContainmentConfirmRequest'
+      responses:
+        '200':
+          description: Account contained and recovery portal session established
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RecoveryPortalContainmentConfirmResponse'
+        '400':
+          description: Malformed request body
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Cross-site request, invalid origin, or invalid containment token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Recovery portal disabled (ACCOUNT_RECOVERY_WINDOW=false)
+        '415':
+          description: Unsupported media type (application/json required)
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /auth/recovery/portal/status:
+    get:
+      tags:
+      - Auth
+      summary: Get current recovery portal session status
+      description: >-
+        Returns the recovery state, portal session purpose, and current step
+        for the authenticated recovery portal session.
+      operationId: recoveryPortalStatus
+      security:
+      - recoveryPortalCookie: []
+      - recoveryPortalHeader: []
+      responses:
+        '200':
+          description: Current recovery portal status
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RecoveryPortalStatusResponse'
+        '401':
+          description: Missing, expired, or revoked recovery portal session
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Recovery portal disabled (ACCOUNT_RECOVERY_WINDOW=false)
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /auth/recovery/portal/crucible/reverify:
+    post:
+      tags:
+      - Auth
+      summary: Begin or check crucible re-verification requirements
+      description: >-
+        Returns the crucible factors required for the current recovery portal
+        session to advance from containment to remediation. Protected by LoginCSRF.
+      operationId: recoveryPortalCrucibleReverify
+      security:
+      - recoveryPortalCookie: []
+      - recoveryPortalHeader: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RecoveryPortalCrucibleReverifyRequest'
+      responses:
+        '200':
+          description: Crucible verification requirements
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RecoveryPortalCrucibleReverifyResponse'
+        '401':
+          description: Invalid or expired recovery portal session
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Cross-site request, invalid origin, or session stage mismatch
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Recovery portal disabled (ACCOUNT_RECOVERY_WINDOW=false)
+        '415':
+          description: Unsupported media type (application/json required)
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /auth/recovery/portal/crucible/send-code:
+    post:
+      tags:
+      - Auth
+      summary: Send a crucible verification code for a channel
+      description: >-
+        Sends a short-lived verification code to the selected pre-recovery
+        crucible channel (primary email, backup email, or phone). Protected by LoginCSRF.
+      operationId: recoveryPortalCrucibleSendCode
+      security:
+      - recoveryPortalCookie: []
+      - recoveryPortalHeader: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RecoveryPortalCrucibleSendCodeRequest'
+      responses:
+        '204':
+          description: Verification code queued for delivery
+        '400':
+          description: Unsupported channel or malformed request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Invalid or expired recovery portal session
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Cross-site request, invalid origin, or session stage mismatch
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Recovery portal disabled (ACCOUNT_RECOVERY_WINDOW=false)
+        '415':
+          description: Unsupported media type (application/json required)
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /auth/recovery/portal/crucible/verify:
+    post:
+      tags:
+      - Auth
+      summary: Verify a crucible factor code or credential
+      description: >-
+        Verifies one crucible factor for the active recovery portal session.
+        When all required factors pass, promotes the session purpose to remediation.
+        Protected by LoginCSRF.
+      operationId: recoveryPortalCrucibleVerify
+      security:
+      - recoveryPortalCookie: []
+      - recoveryPortalHeader: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RecoveryPortalCrucibleVerifyRequest'
+      responses:
+        '200':
+          description: Factor accepted and updated crucible status returned
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RecoveryPortalCrucibleVerifyResponse'
+        '400':
+          description: Malformed request or unsupported channel
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Invalid code or expired portal session
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Cross-site request, invalid origin, or attempt budget exhausted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Recovery portal disabled (ACCOUNT_RECOVERY_WINDOW=false)
+        '415':
+          description: Unsupported media type (application/json required)
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /auth/recovery/portal/remediation/summary:
+    get:
+      tags:
+      - Auth
+      summary: Get remediation checklist summary for the contained account
+      description: >-
+        Returns completed and remaining remediation actions required before the
+        account can exit in_recovery into post_recovery.
+      operationId: recoveryPortalRemediationSummary
+      security:
+      - recoveryPortalCookie: []
+      - recoveryPortalHeader: []
+      responses:
+        '200':
+          description: Remediation summary
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RecoveryPortalRemediationSummaryResponse'
+        '401':
+          description: Invalid or expired recovery portal session
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Portal session has not passed crucible verification
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Recovery portal disabled (ACCOUNT_RECOVERY_WINDOW=false)
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /auth/recovery/portal/remediation/email:
+    post:
+      tags:
+      - Auth
+      summary: Remediate primary or backup email inside the recovery portal
+      description: >-
+        Reverts or updates the account email as part of post-containment
+        remediation. Protected by LoginCSRF.
+      operationId: recoveryPortalRemediationEmail
+      security:
+      - recoveryPortalCookie: []
+      - recoveryPortalHeader: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RecoveryPortalRemediationEmailRequest'
+      responses:
+        '204':
+          description: Email remediation recorded
+        '400':
+          description: Invalid email remediation request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Invalid or expired recovery portal session
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Cross-site request, invalid origin, or session stage mismatch
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Recovery portal disabled (ACCOUNT_RECOVERY_WINDOW=false)
+        '415':
+          description: Unsupported media type (application/json required)
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /auth/recovery/portal/remediation/phone:
+    post:
+      tags:
+      - Auth
+      summary: Remediate verified phone number inside the recovery portal
+      description: >-
+        Reverts or removes the account phone number as part of post-containment
+        remediation. Protected by LoginCSRF.
+      operationId: recoveryPortalRemediationPhone
+      security:
+      - recoveryPortalCookie: []
+      - recoveryPortalHeader: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RecoveryPortalRemediationPhoneRequest'
+      responses:
+        '204':
+          description: Phone remediation recorded
+        '400':
+          description: Invalid phone remediation request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Invalid or expired recovery portal session
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Cross-site request, invalid origin, or session stage mismatch
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Recovery portal disabled (ACCOUNT_RECOVERY_WINDOW=false)
+        '415':
+          description: Unsupported media type (application/json required)
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /auth/recovery/portal/remediation/password:
+    post:
+      tags:
+      - Auth
+      summary: Set a new password inside the recovery portal
+      description: >-
+        Rotates the account password and advances the credential epoch during
+        remediation. Protected by LoginCSRF.
+      operationId: recoveryPortalRemediationPassword
+      security:
+      - recoveryPortalCookie: []
+      - recoveryPortalHeader: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RecoveryPortalRemediationPasswordRequest'
+      responses:
+        '204':
+          description: Password remediation recorded
+        '400':
+          description: Invalid password remediation request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Invalid or expired recovery portal session
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Cross-site request, invalid origin, or session stage mismatch
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Recovery portal disabled (ACCOUNT_RECOVERY_WINDOW=false)
+        '415':
+          description: Unsupported media type (application/json required)
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /auth/recovery/portal/remediation/mfa:
+    post:
+      tags:
+      - Auth
+      summary: Remediate MFA factors inside the recovery portal
+      description: >-
+        Removes compromised MFA factors or resets recovery codes during
+        remediation. Protected by LoginCSRF.
+      operationId: recoveryPortalRemediationMFA
+      security:
+      - recoveryPortalCookie: []
+      - recoveryPortalHeader: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RecoveryPortalRemediationMFARequest'
+      responses:
+        '204':
+          description: MFA remediation recorded
+        '400':
+          description: Invalid MFA remediation request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Invalid or expired recovery portal session
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Cross-site request, invalid origin, or session stage mismatch
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Recovery portal disabled (ACCOUNT_RECOVERY_WINDOW=false)
+        '415':
+          description: Unsupported media type (application/json required)
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /auth/recovery/portal/remediation/ioc:
+    post:
+      tags:
+      - Auth
+      summary: Record suspected indicators of compromise during remediation
+      description: >-
+        Records operator-facing IOC metadata for suspected account compromise
+        sessions or devices. Protected by LoginCSRF.
+      operationId: recoveryPortalRemediationIOC
+      security:
+      - recoveryPortalCookie: []
+      - recoveryPortalHeader: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RecoveryPortalRemediationIOCRequest'
+      responses:
+        '204':
+          description: IOC recorded
+        '400':
+          description: Invalid IOC payload
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Invalid or expired recovery portal session
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Cross-site request, invalid origin, or session stage mismatch
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Recovery portal disabled (ACCOUNT_RECOVERY_WINDOW=false)
+        '415':
+          description: Unsupported media type (application/json required)
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /auth/recovery/portal/complete:
+    post:
+      tags:
+      - Auth
+      summary: Complete recovery portal remediation and enter post_recovery cooldown
+      description: >-
+        Transitions the account from in_recovery to post_recovery, revokes all
+        recovery portal sessions, and clears the in_recovery lockdown marker.
+        Protected by LoginCSRF.
+      operationId: recoveryPortalComplete
+      security:
+      - recoveryPortalCookie: []
+      - recoveryPortalHeader: []
+      responses:
+        '200':
+          description: Recovery completed and post_recovery cooldown started
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RecoveryPortalCompleteResponse'
+        '401':
+          description: Invalid or expired recovery portal session
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Cross-site request, invalid origin, or incomplete remediation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Recovery portal disabled (ACCOUNT_RECOVERY_WINDOW=false)
+        '415':
+          description: Unsupported media type (application/json required)
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /auth/recovery/portal/logout:
+    post:
+      tags:
+      - Auth
+      summary: Revoke the current recovery portal session
+      description: >-
+        Revokes the active recovery portal session and clears the portal cookie.
+        Does not exit in_recovery containment. Protected by LoginCSRF.
+      operationId: recoveryPortalLogout
+      security:
+      - recoveryPortalCookie: []
+      - recoveryPortalHeader: []
+      responses:
+        '204':
+          description: Recovery portal session revoked
+        '401':
+          description: Invalid or expired recovery portal session
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Cross-site request or invalid origin
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Recovery portal disabled (ACCOUNT_RECOVERY_WINDOW=false)
+        '415':
+          description: Unsupported media type (application/json required)
+        '429':
+          $ref: '#/components/responses/RateLimited'
   /auth/recovery/begin:
     post:
       tags:
@@ -11438,6 +12022,80 @@ paths:
                     type: array
                     items:
                       $ref: '#/components/schemas/FriendCode'
+  /friends/codes/preview:
+    post:
+      tags:
+      - FriendCodes
+      summary: Preview a friend code from the request body
+      operationId: previewFriendCodeBody
+      description: 'Same answer as `GET /friends/codes/{code}`. The code stays out of the URL.
+
+        Rate limit: 30 requests per minute (user-based).
+
+        '
+      security:
+      - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                code:
+                  type: string
+                  description: The code, alone or in the form that names its service.
+              required:
+              - code
+      responses:
+        '200':
+          description: Friend code owner info
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  user_id:
+                    type: string
+                    format: uuid
+                    description: Always present, including when valid is false.
+                  username:
+                    type: string
+                    description: Present only when valid is true; omitted otherwise (#945).
+                  display_name:
+                    type: string
+                    nullable: true
+                    description: Present only when valid is true; omitted otherwise (#945).
+                  avatar_url:
+                    type: string
+                    nullable: true
+                    description: Present only when valid is true; omitted otherwise (#945).
+                  valid:
+                    type: boolean
+                    description: >-
+                      False when revoked, expired, or at max uses. An hourly cleanup deletes such
+                      codes. After that the answer is 404.
+                  service_id:
+                    type: string
+                    format: uuid
+                    description: The service that owns the code. Absent when valid is false, or when the server has no service identity.
+                required:
+                - user_id
+                - valid
+        '400':
+          description: Body or code missing or malformed, or the code is not a friend code
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Code not found, or it names another service
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          $ref: '#/components/responses/RateLimited'
   /friends/codes/{code}:
     get:
       tags:
@@ -11533,6 +12191,93 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/SuccessMessage'
+  /friends/codes/claim:
+    post:
+      tags:
+      - FriendCodes
+      summary: Claim a friend code from the request body
+      operationId: claimFriendCodeBody
+      description: 'Same result as `POST /friends/codes/{code}/claim`. The code stays out of the URL.
+
+        Rate limit: 10 requests per minute (user-based).
+
+        '
+      security:
+      - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                code:
+                  type: string
+                  description: The code, alone or in the form that names its service.
+              required:
+              - code
+      responses:
+        '200':
+          description: Friend code claimed
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    enum:
+                    - pending
+                    - accepted
+                  friendship_id:
+                    type: string
+                    format: uuid
+                  user:
+                    type: object
+                    properties:
+                      user_id:
+                        type: string
+                        format: uuid
+                      username:
+                        type: string
+                      display_name:
+                        type: string
+                        nullable: true
+                      avatar_url:
+                        type: string
+                        nullable: true
+        '400':
+          description: Body or code missing or malformed, the code is not a friend code, or it is your own
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: This user cannot be added as a friend
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Code not found, or it names another service
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Already friends, or a friend request is pending
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '410':
+          description: Friend code revoked, expired or used up. An hourly cleanup deletes it. After that the answer is 404.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          $ref: '#/components/responses/RateLimited'
   /friends/codes/{code}/claim:
     post:
       tags:
@@ -12005,6 +12750,98 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+  /invites/preview:
+    post:
+      tags:
+      - Invites
+      summary: Preview an invite from the request body
+      operationId: previewInviteBody
+      description: 'Same answer as `GET /invites/{code}`. The code stays out of the URL.
+
+        Rate limit: 30 requests per minute (user-based).
+
+        '
+      security:
+      - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                code:
+                  type: string
+                  description: The code, alone or in the form that names its service.
+              required:
+              - code
+      responses:
+        '200':
+          description: >-
+            Invite info. For revoked, expired, or exhausted invites the endpoint returns
+            `200 {"valid": false}` without server metadata (after any directory NSFW gate).
+            An hourly cleanup deletes such invites. After that the answer is 404.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  server_id:
+                    type: string
+                    format: uuid
+                    description: >-
+                      The invited server's id, so an authenticated client can
+                      recognise an invite to a server it is already in and offer
+                      "Joined" rather than a Join that can only 409. Absent on a
+                      control plane predating this field; absent means "cannot
+                      tell", never "not a member". Deliberately NOT present on
+                      the anonymous /invites/{code}/preview response.
+                  server_name:
+                    type: string
+                  server_icon:
+                    type: string
+                    nullable: true
+                  server_tag:
+                    $ref: '#/components/schemas/ServerTag'
+                    description: >-
+                      Active server tag when the invite is valid, the server's tier allows server
+                      tags, and one is configured; omitted otherwise.
+                  member_count:
+                    type: integer
+                  server_banner:
+                    type: string
+                    nullable: true
+                  valid:
+                    type: boolean
+                  service_id:
+                    type: string
+                    format: uuid
+                    description: The service that owns the code. Absent when the server has no service identity.
+                  structured_code:
+                    type: string
+                    description: The code in the form that names its service. Absent when the server has no service identity.
+                required:
+                - valid
+        '400':
+          description: Body or code missing or malformed, or the code is not an invite code
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: The server is NSFW and this account has no NSFW access
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PolicyError'
+        '404':
+          description: Code not found, or it names another service
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          $ref: '#/components/responses/RateLimited'
   /invites/{code}:
     get:
       tags:
@@ -28586,6 +29423,16 @@ components:
       scheme: bearer
       bearerFormat: JWT
       description: Recovery-purpose JWT for the verified account and recovery JTI; access tokens are refused.
+    recoveryPortalCookie:
+      type: apiKey
+      in: cookie
+      name: concord_recovery_portal
+      description: HttpOnly opaque session cookie issued by POST /auth/recovery/portal/containment/confirm (30-minute sliding idle TTL, 2-hour max TTL).
+    recoveryPortalHeader:
+      type: apiKey
+      in: header
+      name: X-Recovery-Portal-Session
+      description: Explicit opaque recovery portal session token used by non-browser clients.
     CookieAuth:
       type: apiKey
       in: cookie
@@ -36785,3 +37632,245 @@ components:
           type: string
           maxLength: 65536
           description: Base64-encoded AES-256-GCM encrypted blob (max 64KB)
+    AccountInRecoveryError:
+      type: object
+      required:
+      - error
+      - error_code
+      properties:
+        error:
+          type: string
+          example: Account is currently in recovery
+        error_code:
+          type: string
+          enum:
+          - account_in_recovery
+          description: Returned with HTTP 403 by the always-on in_recovery containment lockdown middleware.
+    RecoveryPortalContainmentDescriptorRequest:
+      type: object
+      required:
+      - token
+      properties:
+        token:
+          type: string
+          description: Opaque containment token from the pre-recovery notification email.
+    RecoveryPortalContainmentDescriptorResponse:
+      type: object
+      required:
+      - state
+      - expires_at
+      properties:
+        state:
+          type: string
+          enum:
+          - recovery_eligible
+          - in_recovery
+        expires_at:
+          type: string
+          format: date-time
+        snapshot_created_at:
+          type: string
+          format: date-time
+    RecoveryPortalContainmentConfirmRequest:
+      type: object
+      required:
+      - token
+      properties:
+        token:
+          type: string
+          description: Opaque containment token from the pre-recovery notification email.
+    RecoveryPortalContainmentConfirmResponse:
+      type: object
+      required:
+      - portal_token
+      - purpose
+      - state
+      - expires_at
+      properties:
+        portal_token:
+          type: string
+        purpose:
+          type: string
+          enum:
+          - containment
+          - crucible
+          - remediation
+        state:
+          type: string
+          enum:
+          - in_recovery
+        expires_at:
+          type: string
+          format: date-time
+    RecoveryPortalStatusResponse:
+      type: object
+      required:
+      - state
+      - purpose
+      - crucible_verified
+      - password_remediated
+      - expires_at
+      properties:
+        state:
+          type: string
+          enum:
+          - none
+          - recovery_eligible
+          - in_recovery
+          - post_recovery
+        purpose:
+          type: string
+          enum:
+          - containment
+          - crucible
+          - remediation
+        crucible_verified:
+          type: boolean
+        password_remediated:
+          type: boolean
+        expires_at:
+          type: string
+          format: date-time
+    RecoveryPortalCrucibleReverifyRequest:
+      type: object
+      properties:
+        channel:
+          type: string
+          enum:
+          - primary_email
+          - backup_email
+          - phone
+          - old_password
+    RecoveryPortalCrucibleReverifyResponse:
+      type: object
+      required:
+      - required_channels
+      - verified_channels
+      properties:
+        required_channels:
+          type: array
+          items:
+            type: string
+            enum:
+            - primary_email
+            - backup_email
+            - phone
+            - old_password
+        verified_channels:
+          type: array
+          items:
+            type: string
+    RecoveryPortalCrucibleSendCodeRequest:
+      type: object
+      required:
+      - channel
+      properties:
+        channel:
+          type: string
+          enum:
+          - primary_email
+          - backup_email
+          - phone
+    RecoveryPortalCrucibleVerifyRequest:
+      type: object
+      required:
+      - channel
+      properties:
+        channel:
+          type: string
+          enum:
+          - primary_email
+          - backup_email
+          - phone
+          - old_password
+        code:
+          type: string
+        password:
+          type: string
+    RecoveryPortalCrucibleVerifyResponse:
+      type: object
+      required:
+      - passed
+      - purpose
+      properties:
+        passed:
+          type: boolean
+        purpose:
+          type: string
+          enum:
+          - containment
+          - crucible
+          - remediation
+    RecoveryPortalRemediationSummaryResponse:
+      type: object
+      required:
+      - password_remediated
+      - actions
+      properties:
+        password_remediated:
+          type: boolean
+        actions:
+          type: array
+          items:
+            type: string
+    RecoveryPortalRemediationEmailRequest:
+      type: object
+      required:
+      - action
+      properties:
+        action:
+          type: string
+          enum:
+          - revert_primary
+          - revert_backup
+          - remove_backup
+    RecoveryPortalRemediationPhoneRequest:
+      type: object
+      required:
+      - action
+      properties:
+        action:
+          type: string
+          enum:
+          - revert
+          - remove
+    RecoveryPortalRemediationPasswordRequest:
+      type: object
+      required:
+      - new_password
+      properties:
+        new_password:
+          type: string
+          minLength: 8
+    RecoveryPortalRemediationMFARequest:
+      type: object
+      required:
+      - action
+      properties:
+        action:
+          type: string
+          enum:
+          - disable_added_factors
+          - rotate_backup_codes
+    RecoveryPortalRemediationIOCRequest:
+      type: object
+      required:
+      - kind
+      properties:
+        kind:
+          type: string
+        detail:
+          type: string
+    RecoveryPortalCompleteResponse:
+      type: object
+      required:
+      - state
+      - post_recovery_until
+      properties:
+        state:
+          type: string
+          enum:
+          - post_recovery
+        post_recovery_until:
+          type: string
+          format: date-time

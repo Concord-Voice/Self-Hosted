@@ -41,6 +41,11 @@ func NewHandler(cfg *config.Config, serviceID uuid.UUID) *Handler {
 	return &Handler{cfg: cfg, serviceID: serviceID}
 }
 
+// ServiceID returns the immutable public service UUID bound to this handler.
+func (h *Handler) ServiceID() uuid.UUID {
+	return h.serviceID
+}
+
 // SetChunkedAttachmentUpload records whether chunked upload session routes are reachable.
 func (h *Handler) SetChunkedAttachmentUpload(v bool) {
 	h.chunkedAttachmentUpload = v

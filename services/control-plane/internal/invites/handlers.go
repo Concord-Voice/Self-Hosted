@@ -19,6 +19,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/presencehook"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/servertag"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/servicecodes"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/stepup"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/vanityinvite"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/websocket"
@@ -58,6 +59,34 @@ type Handler struct {
 	mfaVerifier  stepup.MFATxCodeVerifier
 	redis        *redis.Client
 	instanceType string
+	serviceID    uuid.UUID
+}
+
+// SetServiceID binds the immutable public service UUID used to mint and verify
+// structured cvci1 community invite codes (Self-Hosted#114).
+func (h *Handler) SetServiceID(id uuid.UUID) {
+	h.serviceID = id
+}
+
+func (h *Handler) enrichInvite(inv *models.ServerInvite) {
+	if h.serviceID == uuid.Nil {
+		return
+	}
+	inv.ServiceID = h.serviceID.String()
+	if formatted, err := servicecodes.FormatCommunityInvite(h.serviceID, inv.Code); err == nil {
+		inv.StructuredCode = formatted
+	}
+}
+
+func (h *Handler) parseCommunityCode(raw string, badStatusMsg string) (code string, status int, msg string) {
+	secret, _, err := servicecodes.ParseCommunityInvite(raw, h.serviceID)
+	if err == nil {
+		return secret, 0, ""
+	}
+	if errors.Is(err, servicecodes.ErrIssuerMismatch) {
+		return "", http.StatusNotFound, errMsgInvalidInviteCode
+	}
+	return "", http.StatusBadRequest, badStatusMsg
 }
 
 // NewHandler creates a new invite handler.
@@ -561,6 +590,7 @@ func (h *Handler) CreateInvite(c *gin.Context) {
 	if !ok {
 		return
 	}
+	h.enrichInvite(&invite)
 
 	h.log.Info("Invite created", "server_id", serverID, "created_by", userID)
 	c.JSON(http.StatusCreated, gin.H{"invite": invite})
@@ -607,6 +637,7 @@ func (h *Handler) ListInvites(c *gin.Context) {
 			h.log.Error("Failed to scan invite", "error", err)
 			continue
 		}
+		h.enrichInvite(&inv.ServerInvite)
 		invites = append(invites, inv)
 	}
 	if err := rows.Err(); err != nil {
@@ -690,8 +721,9 @@ func (h *Handler) JoinServer(c *gin.Context) {
 		return
 	}
 
-	if !IsValidServerInviteIdentifier(req.Code) {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid invite code format"})
+	code, errStatus, errMsg := h.parseCommunityCode(req.Code, "Invalid invite code format")
+	if errStatus != 0 {
+		c.JSON(errStatus, gin.H{"error": errMsg})
 		return
 	}
 
@@ -714,7 +746,7 @@ func (h *Handler) JoinServer(c *gin.Context) {
 	// no longer calls tx.Commit(): doing so would yield sql.ErrTxDone.
 	err := presencehook.WithGatedTx(ctx, h.graphPresence, h.db, h.log, spec, func(tx *sql.Tx) error {
 		var txErr error
-		joined, txErr = h.joinServerTx(ctx, tx, spec, req.Code, userID)
+		joined, txErr = h.joinServerTx(ctx, tx, spec, code, userID)
 		return txErr
 	})
 
@@ -1088,10 +1120,25 @@ func (h *Handler) GetPublicInviteIconFallback(c *gin.Context) {
 
 // GetInviteInfo returns a preview of the server for an invite code or vanity slug.
 func (h *Handler) GetInviteInfo(c *gin.Context) {
-	code := c.Param("code")
+	h.serveInviteInfo(c, c.Param("code"))
+}
 
-	if !IsValidServerInviteIdentifier(code) {
-		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgInvalidInviteCode})
+// PreviewInvite returns a preview of the server for an invite code passed in the
+// JSON request body so bearer-like secrets stay out of URL paths and logs.
+// POST /invites/preview
+func (h *Handler) PreviewInvite(c *gin.Context) {
+	var req joinServerRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Invite code is required"})
+		return
+	}
+	h.serveInviteInfo(c, req.Code)
+}
+
+func (h *Handler) serveInviteInfo(c *gin.Context, rawCode string) {
+	code, errStatus, errMsg := h.parseCommunityCode(rawCode, errMsgInvalidInviteCode)
+	if errStatus != 0 {
+		c.JSON(errStatus, gin.H{"error": errMsg})
 		return
 	}
 
@@ -1141,6 +1188,12 @@ func (h *Handler) GetInviteInfo(c *gin.Context) {
 		"server_banner": info.serverBanner,
 		"member_count":  info.memberCount,
 		"valid":         info.valid,
+	}
+	if h.serviceID != uuid.Nil {
+		body["service_id"] = h.serviceID.String()
+		if formatted, fmtErr := servicecodes.FormatCommunityInvite(h.serviceID, code); fmtErr == nil {
+			body["structured_code"] = formatted
+		}
 	}
 	if serverTag != nil {
 		body["server_tag"] = serverTag

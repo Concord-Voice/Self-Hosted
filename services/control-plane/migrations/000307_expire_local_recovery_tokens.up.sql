@@ -1,4 +1,4 @@
--- 000305_expire_local_recovery_tokens.up.sql
+-- 000307_expire_local_recovery_tokens.up.sql
 -- Operator-issued recovery tokens end one hour after their deadline (#882).
 -- 000285 keeps DELETE from the runtime, and that stays. This function takes no
 -- input and removes only tokens past their stored deadline. The issue of a token

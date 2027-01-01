@@ -1,4 +1,4 @@
--- 000306_expire_authority_requests.up.sql
+-- 000308_expire_authority_requests.up.sql
 -- Answered requests to the account authority end after 30 days (#884). The
 -- authority keeps its own record of an answered request for the same time.
 -- 000258 keeps DELETE from the runtime, and that stays. This function takes no

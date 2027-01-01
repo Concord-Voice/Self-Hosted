@@ -8,7 +8,7 @@ import (
 )
 
 // answeredLimit is how long an answered request stays. expire_authority_requests
-// (migration 000306) applies the same 30 days.
+// (migration 000308) applies the same 30 days.
 const answeredLimit = 30 * 24 * time.Hour
 
 // answeredBatch is how many rows one call of that function deletes at most.

@@ -1452,3 +1452,9 @@ Why the flush exists: without it, indirect Go modules in `services/control-plane
 - **MFA grace isolation:** Step-up grace generations use `permgen:mu:` / `permgen:ms:`, separate from permission-cache generations `permgen:u:` / `permgen:s:`.
 - **Shared advisory lock:** Use `rbac.WithServerAuthorizedWriteTx` (and never call `LockServerVisibilityCaptureShared` elsewhere — enforced within `internal/rbac` by `TestSharedLockCallers_Allowlist`) for concurrent server-scoped writes that need in-tx credential-epoch and permission re-checks. It does **not** serialize against the MFA enforcement toggle (`servers FOR NO KEY UPDATE`).
 - **Voice capture chunking:** `voicepresence` captures occupied voice channels in 64-channel chunks (up to 8 chunks / 512 channels) using `channelperm.FilterUsersByChannels`. `rbac.MaxChannelAuthorityChannels` is 500.
+
+## Always-On `In Recovery` Lockdown (`#937`)
+
+- `middleware.RequireInRecoveryLockdown` must stay active **regardless of `ACCOUNT_RECOVERY_WINDOW`** (asymmetric gating: portal routes are omitted when the flag is `false`, but lockdown enforcement and the expiry sweeper always run so no account can be stranded on flag rollback).
+- Check `in_recovery` **after** credential verification on login/refresh/remember-me so unauthenticated callers cannot probe account recovery state.
+- On Redis miss, read through to PostgreSQL and **fail closed with `503`** on database errors. Only T2b `/auth/backup-email/remove/*` remains exempt from `in_recovery` / `post_recovery` gating.
