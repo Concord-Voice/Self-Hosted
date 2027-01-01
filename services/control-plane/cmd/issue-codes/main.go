@@ -160,6 +160,12 @@ func buildSpec(opts issueOptions) (redemption.IssueSpec, error) {
 		return redemption.IssueSpec{}, fmt.Errorf("--days and --months are mutually exclusive")
 	}
 
+	if opts.Days < 0 {
+		return redemption.IssueSpec{}, fmt.Errorf("--days must be positive")
+	}
+	if opts.Months < 0 {
+		return redemption.IssueSpec{}, fmt.Errorf("--months must be positive")
+	}
 	var params map[string]any
 	if opts.Months > 0 || opts.Days > 0 || opts.Plan != "" {
 		params = map[string]any{}

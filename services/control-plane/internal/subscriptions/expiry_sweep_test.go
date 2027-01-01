@@ -478,3 +478,47 @@ func TestExpirySweeper_DetachesCodeBoostSlotOnExpiry(t *testing.T) {
 	assert.True(t, assigned2.Valid)
 	assert.Equal(t, serverID2.String(), assigned2.String)
 }
+
+func TestExpirySweeper_SelfHostedSuppressesServerTierDowngradeNotification(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	ctx := context.Background()
+
+	user := ts.CreateTestUser(t, "expiry_sh_srv")
+	userID := uuid.MustParse(user.ID)
+	var serverID uuid.UUID
+	require.NoError(t, ts.DB.QueryRow(`
+		INSERT INTO servers (name, owner_id)
+		VALUES ('SelfHost Boost Server', $1)
+		RETURNING id`, userID).Scan(&serverID))
+
+	expiredAt := time.Now().Add(-time.Hour)
+	var subID, slotID uuid.UUID
+	require.NoError(t, ts.DB.QueryRow(`
+		INSERT INTO subscriptions (user_id, tier, plan, status, source, current_period_end)
+		VALUES ($1, 'premium', 'hypersonic_mach1', 'active', 'code', $2)
+		RETURNING id`, userID, expiredAt).Scan(&subID))
+	require.NoError(t, ts.DB.QueryRow(`
+		INSERT INTO bundle_boost_slots (subscription_id, owner_user_id, tier, assigned_server_id, assigned_at)
+		VALUES ($1, $2, 'mach1', $3, NOW())
+		RETURNING id`, subID, userID, serverID).Scan(&slotID))
+	_, err := ts.DB.Exec(`
+		INSERT INTO server_subscriptions (server_id, payer_user_id, tier, status, source, bundle_slot_id, current_period_start, current_period_end)
+		VALUES ($1, $2, 'mach1', 'active', 'bundle_slot', $3, NOW() - INTERVAL '60 days', $4)`, serverID, userID, slotID, expiredAt)
+	require.NoError(t, err)
+
+	cache := entitlements.NewCacheForInstance(ts.Redis, ts.DB, config.InstanceTypeSelfHosted)
+	notifier := &fakeSessionNotifier{}
+	srvRec := &recordingServerTierChange{}
+	sweeper := subscriptions.NewExpirySweeper(ts.DB, logger.New("test"), cache, notifier)
+	sweeper.SetServerTierChanger(srvRec)
+
+	n, err := sweeper.SweepExpired(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, 1, n)
+	assert.Equal(t, "expired", statusOf(t, ts.DB, subID))
+	assert.Empty(t, srvRec.calls, "self-hosted mode must suppress server-tier downgrade notifications")
+
+	var assigned sql.NullString
+	require.NoError(t, ts.DB.QueryRow(`SELECT assigned_server_id FROM bundle_boost_slots WHERE id = $1`, slotID).Scan(&assigned))
+	assert.False(t, assigned.Valid)
+}

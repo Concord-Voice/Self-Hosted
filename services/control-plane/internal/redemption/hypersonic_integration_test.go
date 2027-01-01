@@ -136,3 +136,55 @@ func TestIssueDurationValidation(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "mutually exclusive")
 }
+
+type recordingServerNotifier struct {
+	calls [][3]string
+}
+
+func (r *recordingServerNotifier) OnServerTierChange(_ context.Context, serverID uuid.UUID, oldTier, newTier string) error {
+	r.calls = append(r.calls, [3]string{serverID.String(), oldTier, newTier})
+	return nil
+}
+
+func TestGrantHypersonicMach1_NotifiesServerTierChangeOnLapsedExtend(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	ctx := context.Background()
+	user := ts.CreateTestUser(t, "lapsed_hyp_user")
+	userID := uuid.MustParse(user.ID)
+	serverID := uuid.MustParse(ts.CreateTestServer(t, user.ID, "Lapsed Boosted"))
+
+	// Seed an unswept code subscription + assigned bundle_slot that lapsed >6h ago.
+	lapsedEnd := time.Now().Add(-12 * time.Hour)
+	var subID, slotID uuid.UUID
+	require.NoError(t, ts.DB.QueryRow(`
+		INSERT INTO subscriptions (user_id, tier, plan, status, source, current_period_end)
+		VALUES ($1, 'premium', 'hypersonic_mach1', 'active', 'code', $2)
+		RETURNING id`, userID, lapsedEnd).Scan(&subID))
+	require.NoError(t, ts.DB.QueryRow(`
+		INSERT INTO bundle_boost_slots (subscription_id, owner_user_id, tier, assigned_server_id, assigned_at)
+		VALUES ($1, $2, 'mach1', $3, NOW() - INTERVAL '30 days')
+		RETURNING id`, subID, userID, serverID).Scan(&slotID))
+	_, err := ts.DB.Exec(`
+		INSERT INTO server_subscriptions (server_id, payer_user_id, tier, status, source, bundle_slot_id, current_period_start, current_period_end)
+		VALUES ($1, $2, 'mach1', 'active', 'bundle_slot', $3, NOW() - INTERVAL '30 days', $4)`, serverID, userID, slotID, lapsedEnd)
+	require.NoError(t, err)
+
+	issuer := redemption.NewIssuer(ts.DB, redemption.NewCatalog(), redemption.NewDBAuditSink())
+	srvNotifier := &recordingServerNotifier{}
+	engine := redemption.NewEngine(ts.DB, redemption.NewCatalog(), nil)
+	engine.SetServerNotifier(srvNotifier)
+
+	codes, err := issuer.Issue(ctx, redemption.IssueSpec{
+		GrantKind:   redemption.GrantPremiumSubscription,
+		GrantParams: map[string]any{"plan": redemption.PlanHypersonicMach1, "days": 60},
+		Count:       1,
+		SingleUse:   true,
+		Context:     redemption.IssuerContextCLI,
+	})
+	require.NoError(t, err)
+	_, err = engine.Redeem(ctx, userID, codes[0].Plaintext)
+	require.NoError(t, err)
+
+	require.Len(t, srvNotifier.calls, 1)
+	assert.Equal(t, [3]string{serverID.String(), "groundspeed", "mach1"}, srvNotifier.calls[0])
+}

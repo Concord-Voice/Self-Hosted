@@ -605,7 +605,7 @@ func TestSendPromotionalGrant_ProdSanitizesAndEscapes(t *testing.T) {
 		Subject:       "Hello\r\nBcc: evil@example.com",
 		Username:      "<script>alert(1)</script>",
 		Headline:      "Welcome to v1.0",
-		Message:       "Enjoy 60 days on us.",
+		Message:       "Enjoy 60 days\r\non us.",
 		PlanLabel:     "Hypersonic (Mach 1)",
 		DurationLabel: "60 days",
 		ExpiresLabel:  "April 1, 2027",
@@ -616,6 +616,8 @@ func TestSendPromotionalGrant_ProdSanitizesAndEscapes(t *testing.T) {
 	assert.NotContains(t, msg, "\r\nBcc:")
 	assert.NotContains(t, msg, "<script>")
 	assert.Contains(t, msg, "&lt;script&gt;alert(1)&lt;/script&gt;")
+	assert.Contains(t, msg, "Enjoy 60 dayson us.")
+	assert.Contains(t, msg, "Your 60 days period starts when you redeem this code")
 	assert.Contains(t, msg, "V1-ABCDE-FGHIJ-KLMNP")
 	assert.Contains(t, msg, "Hypersonic (Mach 1)")
 	assert.Contains(t, msg, "April 1, 2027")

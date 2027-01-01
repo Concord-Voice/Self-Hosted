@@ -30,6 +30,13 @@ type GrantResult struct {
 	TierChanged      bool
 	OldTier, NewTier string
 	ChangeVersion    int64
+	// ServerID, OldServerTier, and NewServerTier feed post-commit
+	// OnServerTierChange when extending a code-sourced boost slot changes an
+	// assigned server's resolved tier (e.g. an unswept lapsed grant restored to
+	// mach1).
+	ServerID      uuid.NullUUID
+	OldServerTier string
+	NewServerTier string
 	// creditQueued is set when the grant became a billing_credit_outbox row
 	// (#2033 D1), for the engine to apply after the commit.
 	creditQueued bool
@@ -333,8 +340,14 @@ func grantPremiumSubscription(ctx context.Context, tx *sql.Tx, userID uuid.UUID,
 		}
 	}
 
+	var (
+		serverID      uuid.NullUUID
+		oldServerTier string
+		newServerTier string
+	)
 	if machTier := includedMachTierForPlan(effectivePlan); machTier != "" {
-		if err := syncCodeBoostSlotTx(ctx, tx, subID, userID, machTier, newEnd); err != nil {
+		serverID, oldServerTier, newServerTier, err = syncCodeBoostSlotTx(ctx, tx, subID, userID, machTier, newEnd)
+		if err != nil {
 			return GrantResult{}, err
 		}
 	}
@@ -363,10 +376,33 @@ func grantPremiumSubscription(ctx context.Context, tx *sql.Tx, userID uuid.UUID,
 		OldTier:        oldTier,
 		NewTier:        entitlements.TierPremium,
 		ChangeVersion:  changeVersion,
+		ServerID:       serverID,
+		OldServerTier:  oldServerTier,
+		NewServerTier:  newServerTier,
 	}, nil
 }
 
-func syncCodeBoostSlotTx(ctx context.Context, tx *sql.Tx, subID, userID uuid.UUID, machTier string, newEnd time.Time) error {
+func syncCodeBoostSlotTx(ctx context.Context, tx *sql.Tx, subID, userID uuid.UUID, machTier string, newEnd time.Time) (serverID uuid.NullUUID, oldServerTier, newServerTier string, err error) {
+	// Read the current assignment WITHOUT locking the slot so we can acquire
+	// the server lock before mutating bundle_boost_slots, matching server
+	// deletion's server -> slot lock order.
+	var preAssigned uuid.NullUUID
+	if scanErr := tx.QueryRowContext(ctx, `
+		SELECT assigned_server_id
+		  FROM bundle_boost_slots
+		 WHERE subscription_id = $1`, subID).Scan(&preAssigned); scanErr != nil && !errors.Is(scanErr, sql.ErrNoRows) {
+		return uuid.NullUUID{}, "", "", fmt.Errorf("redemption: read bundle boost slot assignment: %w", scanErr)
+	}
+	if preAssigned.Valid {
+		if _, err := tx.ExecContext(ctx, `SELECT 1 FROM servers WHERE id = $1 FOR SHARE`, preAssigned.UUID); err != nil {
+			return uuid.NullUUID{}, "", "", fmt.Errorf("redemption: lock assigned server: %w", err)
+		}
+		oldServerTier, err = entitlements.ResolveServerTierCheckedTx(ctx, tx, preAssigned.UUID.String())
+		if err != nil {
+			return uuid.NullUUID{}, "", "", fmt.Errorf("redemption: resolve boosted server tier before grant: %w", err)
+		}
+	}
+
 	var slotID uuid.UUID
 	var assignedServer uuid.NullUUID
 	if err := tx.QueryRowContext(ctx, `
@@ -377,14 +413,19 @@ func syncCodeBoostSlotTx(ctx context.Context, tx *sql.Tx, subID, userID uuid.UUI
 			updated_at = NOW()
 		RETURNING id, assigned_server_id`,
 		subID, userID, machTier).Scan(&slotID, &assignedServer); err != nil {
-		return fmt.Errorf("redemption: upsert bundle boost slot: %w", err)
+		return uuid.NullUUID{}, "", "", fmt.Errorf("redemption: upsert bundle boost slot: %w", err)
 	}
 	if !assignedServer.Valid {
-		return nil
+		return uuid.NullUUID{}, "", "", nil
 	}
-	// Preserve canonical users -> servers lock order before mutating server_subscriptions.
-	if _, err := tx.ExecContext(ctx, `SELECT 1 FROM servers WHERE id = $1 FOR SHARE`, assignedServer.UUID); err != nil {
-		return fmt.Errorf("redemption: lock assigned server: %w", err)
+	if !preAssigned.Valid || preAssigned.UUID != assignedServer.UUID {
+		if _, err := tx.ExecContext(ctx, `SELECT 1 FROM servers WHERE id = $1 FOR SHARE`, assignedServer.UUID); err != nil {
+			return uuid.NullUUID{}, "", "", fmt.Errorf("redemption: lock assigned server: %w", err)
+		}
+		oldServerTier, err = entitlements.ResolveServerTierCheckedTx(ctx, tx, assignedServer.UUID.String())
+		if err != nil {
+			return uuid.NullUUID{}, "", "", fmt.Errorf("redemption: resolve boosted server tier before grant: %w", err)
+		}
 	}
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE server_subscriptions
@@ -395,9 +436,13 @@ func syncCodeBoostSlotTx(ctx context.Context, tx *sql.Tx, subID, userID uuid.UUI
 		   AND source = 'bundle_slot'
 		   AND status IN ('active', 'trialing', 'past_due')`,
 		slotID, machTier, newEnd); err != nil {
-		return fmt.Errorf("redemption: extend bundle server subscription: %w", err)
+		return uuid.NullUUID{}, "", "", fmt.Errorf("redemption: extend bundle server subscription: %w", err)
 	}
-	return nil
+	newServerTier, err = entitlements.ResolveServerTierCheckedTx(ctx, tx, assignedServer.UUID.String())
+	if err != nil {
+		return uuid.NullUUID{}, "", "", fmt.Errorf("redemption: resolve boosted server tier after grant: %w", err)
+	}
+	return assignedServer, oldServerTier, newServerTier, nil
 }
 
 // grantFeatureFlag is the feature:<capability> effect. Beta scope: feature/

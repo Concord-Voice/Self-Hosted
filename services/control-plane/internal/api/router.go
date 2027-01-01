@@ -1789,7 +1789,7 @@ func NewRouter(
 	// Started after the last erasure setter above, so a resumed job runs with
 	// the same wiring as the request's own run.
 	go accountService.RunErasureWorker(lifecycleCtx, users.ErasureWorkerInterval)
-	redemptionHandler := buildRedemptionHandler(db, entCache, redemptionEntNotifier, billingSvc, cfg, log)
+	redemptionHandler := buildRedemptionHandler(db, entCache, serverEntCache, redemptionEntNotifier, billingSvc, cfg, log)
 
 	// DM-block convergence is pure SQL and must run on every Block-serving
 	// replica, including self-hosted deployments without NATS.

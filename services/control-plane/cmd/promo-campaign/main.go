@@ -154,6 +154,9 @@ func validateOptions(opts campaignOptions) (batchID string, expiresAt time.Time,
 	if err != nil {
 		return "", time.Time{}, uuid.NullUUID{}, fmt.Errorf("invalid --expires %q (want RFC3339): %w", opts.Expires, err)
 	}
+	if !expiresAt.After(time.Now()) {
+		return "", time.Time{}, uuid.NullUUID{}, fmt.Errorf("--expires %q must be in the future", opts.Expires)
+	}
 	if opts.OnlyUserID != "" {
 		id, parseErr := uuid.Parse(opts.OnlyUserID)
 		if parseErr != nil {
@@ -250,16 +253,21 @@ func listPendingRecipients(ctx context.Context, db *sql.DB, campaignID string, o
 	return out, rows.Err()
 }
 
-// prepareDeliveryTx locks/checks the user's delivery row, revokes any unredeemed
+// prepareDeliveryTx locks the user first (canonical users-first order matching
+// Engine.lockUser), checks the user's delivery row, revokes any unredeemed
 // prior code from an aborted attempt (or marks 'sent' and skips if the prior
 // code was already redeemed), mints one fresh account-bound code, and upserts
 // the delivery row as 'minted'. Returns skip=true when no email should be sent.
-func prepareDeliveryTx(ctx context.Context, db *sql.DB, issuer campaignIssuer, opts campaignOptions, batchID string, expiresAt time.Time, userID uuid.UUID) (plaintext string, skip bool, err error) {
+func prepareDeliveryTx(ctx context.Context, db *sql.DB, issuer campaignIssuer, opts campaignOptions, batchID string, expiresAt time.Time, userID uuid.UUID) (codeID uuid.UUID, plaintext string, skip bool, err error) {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
-		return "", false, fmt.Errorf("begin mint tx: %w", err)
+		return uuid.Nil, "", false, fmt.Errorf("begin mint tx: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx, `SELECT 1 FROM users WHERE id = $1 FOR UPDATE`, userID); err != nil {
+		return uuid.Nil, "", false, fmt.Errorf("lock user: %w", err)
+	}
 
 	var (
 		prevStatus string
@@ -275,13 +283,13 @@ func prepareDeliveryTx(ctx context.Context, db *sql.DB, issuer campaignIssuer, o
 	case errors.Is(scanErr, sql.ErrNoRows):
 		hasPrev = false
 	case scanErr != nil:
-		return "", false, fmt.Errorf("read delivery row: %w", scanErr)
+		return uuid.Nil, "", false, fmt.Errorf("read delivery row: %w", scanErr)
 	default:
 		hasPrev = true
 	}
 
 	if hasPrev && prevStatus == "sent" {
-		return "", true, nil
+		return uuid.Nil, "", true, nil
 	}
 	if hasPrev {
 		var redemptionCount int
@@ -290,7 +298,7 @@ func prepareDeliveryTx(ctx context.Context, db *sql.DB, issuer campaignIssuer, o
 			  FROM redemption_codes
 			 WHERE id = $1
 			 FOR UPDATE`, prevCodeID).Scan(&redemptionCount); err != nil {
-			return "", false, fmt.Errorf("read prior code: %w", err)
+			return uuid.Nil, "", false, fmt.Errorf("read prior code: %w", err)
 		}
 		if redemptionCount > 0 {
 			if _, err := tx.ExecContext(ctx, `
@@ -301,18 +309,18 @@ func prepareDeliveryTx(ctx context.Context, db *sql.DB, issuer campaignIssuer, o
 				       updated_at = NOW()
 				 WHERE campaign_id = $1 AND user_id = $2`,
 				opts.CampaignID, userID); err != nil {
-				return "", false, fmt.Errorf("mark redeemed delivery sent: %w", err)
+				return uuid.Nil, "", false, fmt.Errorf("mark redeemed delivery sent: %w", err)
 			}
 			if err := tx.Commit(); err != nil {
-				return "", false, fmt.Errorf("commit redeemed delivery skip: %w", err)
+				return uuid.Nil, "", false, fmt.Errorf("commit redeemed delivery skip: %w", err)
 			}
-			return "", true, nil
+			return uuid.Nil, "", true, nil
 		}
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE redemption_codes
 			   SET revoked_at = NOW()
 			 WHERE id = $1 AND revoked_at IS NULL`, prevCodeID); err != nil {
-			return "", false, fmt.Errorf("revoke unredeemed prior code: %w", err)
+			return uuid.Nil, "", false, fmt.Errorf("revoke unredeemed prior code: %w", err)
 		}
 	}
 
@@ -328,10 +336,10 @@ func prepareDeliveryTx(ctx context.Context, db *sql.DB, issuer campaignIssuer, o
 		Context:      redemption.IssuerContextCLI,
 	})
 	if err != nil {
-		return "", false, fmt.Errorf("mint code: %w", err)
+		return uuid.Nil, "", false, fmt.Errorf("mint code: %w", err)
 	}
 	if len(codes) != 1 {
-		return "", false, errors.New("mint code returned unexpected count")
+		return uuid.Nil, "", false, errors.New("mint code returned unexpected count")
 	}
 
 	if _, err := tx.ExecContext(ctx, `
@@ -342,36 +350,50 @@ func prepareDeliveryTx(ctx context.Context, db *sql.DB, issuer campaignIssuer, o
 			status = 'minted',
 			updated_at = NOW()`,
 		opts.CampaignID, userID, codes[0].ID); err != nil {
-		return "", false, fmt.Errorf("upsert minted delivery: %w", err)
+		return uuid.Nil, "", false, fmt.Errorf("upsert minted delivery: %w", err)
 	}
 
 	if err := tx.Commit(); err != nil {
-		return "", false, fmt.Errorf("commit mint tx: %w", err)
+		return uuid.Nil, "", false, fmt.Errorf("commit mint tx: %w", err)
 	}
-	return codes[0].Plaintext, false, nil
+	return codes[0].ID, codes[0].Plaintext, false, nil
 }
 
-func recordDeliveryOutcome(ctx context.Context, db *sql.DB, campaignID string, userID uuid.UUID, sendErr error) error {
+func recordDeliveryOutcome(ctx context.Context, db *sql.DB, campaignID string, userID, codeID uuid.UUID, sendErr error) error {
+	var (
+		res sql.Result
+		err error
+	)
 	if sendErr == nil {
-		_, err := db.ExecContext(ctx, `
+		res, err = db.ExecContext(ctx, `
 			UPDATE promo_campaign_deliveries
 			   SET status = 'sent',
 			       sent_at = NOW(),
 			       attempts = attempts + 1,
 			       last_error_class = NULL,
 			       updated_at = NOW()
-			 WHERE campaign_id = $1 AND user_id = $2`, campaignID, userID)
+			 WHERE campaign_id = $1 AND user_id = $2 AND code_id = $3`, campaignID, userID, codeID)
+	} else {
+		errClass := classifySendError(sendErr)
+		res, err = db.ExecContext(ctx, `
+			UPDATE promo_campaign_deliveries
+			   SET status = 'failed',
+			       attempts = attempts + 1,
+			       last_error_class = $4,
+			       updated_at = NOW()
+			 WHERE campaign_id = $1 AND user_id = $2 AND code_id = $3`, campaignID, userID, codeID, errClass)
+	}
+	if err != nil {
 		return err
 	}
-	errClass := classifySendError(sendErr)
-	_, err := db.ExecContext(ctx, `
-		UPDATE promo_campaign_deliveries
-		   SET status = 'failed',
-		       attempts = attempts + 1,
-		       last_error_class = $3,
-		       updated_at = NOW()
-		 WHERE campaign_id = $1 AND user_id = $2`, campaignID, userID, errClass)
-	return err
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return fmt.Errorf("delivery row mismatch for code_id=%s", codeID.String())
+	}
+	return nil
 }
 
 func runCampaign(ctx context.Context, db *sql.DB, issuer campaignIssuer, sender grantSender, opts campaignOptions, out io.Writer) error {
@@ -393,6 +415,26 @@ func runCampaign(ctx context.Context, db *sql.DB, issuer campaignIssuer, sender 
 			summary.Eligible, summary.AlreadySent, summary.Pending)
 		return nil
 	}
+
+	// Serialize campaign execution per campaign_id with a session-level
+	// advisory lock on a dedicated connection so overlapping runs cannot revoke
+	// a code mid-send or mint duplicate valid codes for first-time recipients.
+	lockConn, err := db.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("acquire lock connection: %w", err)
+	}
+	defer func() { _ = lockConn.Close() }()
+	lockKey := "promo-campaign:" + opts.CampaignID
+	var locked bool
+	if err := lockConn.QueryRowContext(ctx, `SELECT pg_try_advisory_lock(hashtextextended($1, 0))`, lockKey).Scan(&locked); err != nil {
+		return fmt.Errorf("acquire campaign lock: %w", err)
+	}
+	if !locked {
+		return fmt.Errorf("campaign %q is already running", opts.CampaignID)
+	}
+	defer func() {
+		_, _ = lockConn.ExecContext(context.Background(), `SELECT pg_advisory_unlock(hashtextextended($1, 0))`, lockKey)
+	}()
 
 	pending, err := listPendingRecipients(ctx, db, opts.CampaignID, onlyUser, opts.Limit)
 	if err != nil {
@@ -420,7 +462,7 @@ func runCampaign(ctx context.Context, db *sql.DB, issuer campaignIssuer, sender 
 			}
 		}
 
-		plaintext, skip, err := prepareDeliveryTx(ctx, db, issuer, opts, batchID, expiresAt, r.id)
+		codeID, plaintext, skip, err := prepareDeliveryTx(ctx, db, issuer, opts, batchID, expiresAt, r.id)
 		if err != nil {
 			summary.Failed++
 			_, _ = fmt.Fprintf(out, "warning: delivery preparation failed for user_id=%s\n", r.id.String())
@@ -446,8 +488,8 @@ func runCampaign(ctx context.Context, db *sql.DB, issuer campaignIssuer, sender 
 			Code:          plaintext,
 		})
 		lastSend = time.Now()
-		if err := recordDeliveryOutcome(ctx, db, opts.CampaignID, r.id, sendErr); err != nil {
-			_, _ = fmt.Fprintf(out, "warning: recording delivery outcome failed for user_id=%s email_sent=%t\n", r.id.String(), sendErr == nil)
+		if err := recordDeliveryOutcome(ctx, db, opts.CampaignID, r.id, codeID, sendErr); err != nil {
+			_, _ = fmt.Fprintf(out, "warning: recording delivery outcome failed for user_id=%s email_sent=%t: %v\n", r.id.String(), sendErr == nil, err)
 			summary.Failed++
 			continue
 		}

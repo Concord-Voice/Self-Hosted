@@ -30,6 +30,7 @@ var recoveryKeyTmpl = template.Must(template.ParseFS(templateFS, "templates/reco
 var ownershipTransferTmpl = template.Must(template.ParseFS(templateFS, "templates/ownership_transfer.html"))
 var accountErasureConfirmationTmpl = template.Must(template.ParseFS(templateFS, "templates/account_erasure_confirmation.html"))
 var promotionalGrantTmpl = template.Must(template.ParseFS(templateFS, "templates/promotional_grant.html"))
+var accountChangeRecoveryNoticeTmpl = template.Must(template.ParseFS(templateFS, "templates/account_change_recovery_notice.html"))
 
 // PromotionalGrantParams holds the rendered content for a promotional
 // redemption-code email. Code is secret-bearing and is never logged.
@@ -43,7 +44,6 @@ type PromotionalGrantParams struct {
 	ExpiresLabel  string
 	Code          string
 }
-var accountChangeRecoveryNoticeTmpl = template.Must(template.ParseFS(templateFS, "templates/account_change_recovery_notice.html"))
 
 const (
 	errInvalidFromAddr = "invalid from address: %w"
@@ -454,7 +454,7 @@ func (s *Service) SendPromotionalGrant(to string, p PromotionalGrantParams) erro
 		Subject:       safeSubject,
 		Username:      stripControlChars(p.Username),
 		Headline:      stripControlChars(p.Headline),
-		Message:       p.Message,
+		Message:       stripControlChars(p.Message),
 		PlanLabel:     stripControlChars(p.PlanLabel),
 		DurationLabel: stripControlChars(p.DurationLabel),
 		ExpiresLabel:  stripControlChars(p.ExpiresLabel),

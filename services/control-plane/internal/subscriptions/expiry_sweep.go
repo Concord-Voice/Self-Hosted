@@ -295,7 +295,7 @@ func (s *ExpirySweeper) expireOne(ctx context.Context, e expiredSubscription) er
 		// Commit already succeeded; log and continue so subsequent rows still sweep.
 		s.log.Warn("subscriptions: post-commit tier change notify failed", "error", notifyErr)
 	}
-	if s.serverChanger != nil && hasSlot && assignedServerID.Valid && oldServerTier != newServerTier {
+	if !s.selfHosted && s.serverChanger != nil && hasSlot && assignedServerID.Valid && oldServerTier != newServerTier {
 		if err := s.serverChanger.OnServerTierChange(ctx, assignedServerID.UUID, oldServerTier, newServerTier); err != nil {
 			s.log.Warn("subscriptions: post-commit server tier change notify failed", "error", err)
 		}

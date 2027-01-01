@@ -410,4 +410,12 @@ func TestBuildSpec_DaysAndHypersonicMach1(t *testing.T) {
 	})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "mutually exclusive")
+
+	_, err = buildSpec(issueOptions{
+		GrantKind:  redemption.GrantPremiumSubscription,
+		Days:       -1,
+		MaxRedeems: "1",
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "--days must be positive")
 }

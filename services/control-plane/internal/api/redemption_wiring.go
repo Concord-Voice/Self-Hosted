@@ -39,6 +39,17 @@ func (n *redemptionTierNotifier) OnTierChangeVersioned(ctx context.Context, user
 	return entitlements.OnTierChangeVersioned(ctx, n.cache, n.notifier, userID, oldTier, newTier, changeVersion)
 }
 
+type redemptionServerTierNotifier struct {
+	cache    *entitlements.ServerCache
+	notifier entitlements.ServerTierNotifier
+}
+
+var _ redemption.ServerNotifier = (*redemptionServerTierNotifier)(nil)
+
+func (n *redemptionServerTierNotifier) OnServerTierChange(ctx context.Context, serverID uuid.UUID, oldTier, newTier string) error {
+	return entitlements.OnServerTierChange(ctx, n.cache, n.notifier, serverID, oldTier, newTier)
+}
+
 // buildRedemptionHandler constructs the #1303 redemption HTTP handler: the
 // engine (atomic /redeem + grant catalog + post-commit tier notify), the issuer
 // (admin generation + DB audit sink), and the admin-token gate.
@@ -50,10 +61,15 @@ func (n *redemptionTierNotifier) OnTierChangeVersioned(ctx context.Context, user
 // endpoint (the AdminGate returns 503) — see redemption.NewHandler. billingSvc,
 // when not nil, turns a premium code redeemed on a live Stripe subscription
 // into customer-balance credit (#2033 D1).
-func buildRedemptionHandler(db *sql.DB, entCache *entitlements.Cache, entNotifier entitlements.SessionNotifier, billingSvc *billing.Service, cfg *config.Config, log *logger.Logger) *redemption.Handler {
+func buildRedemptionHandler(db *sql.DB, entCache *entitlements.Cache, serverCache *entitlements.ServerCache, entNotifier entitlements.SessionNotifier, billingSvc *billing.Service, cfg *config.Config, log *logger.Logger) *redemption.Handler {
 	catalog := redemption.NewCatalog()
 	tierNotifier := &redemptionTierNotifier{cache: entCache, notifier: entNotifier}
 	engine := redemption.NewEngine(db, catalog, tierNotifier)
+	if serverCache != nil && !config.IsSelfHostedInstance(cfg.InstanceType) {
+		if sn, ok := entNotifier.(entitlements.ServerTierNotifier); ok {
+			engine.SetServerNotifier(&redemptionServerTierNotifier{cache: serverCache, notifier: sn})
+		}
+	}
 	if billingSvc != nil { // a nil *Service in the interface would not read as nil
 		engine.SetCrediter(billingSvc)
 	}

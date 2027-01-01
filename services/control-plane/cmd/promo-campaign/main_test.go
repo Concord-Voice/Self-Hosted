@@ -237,6 +237,7 @@ func TestValidateOptions(t *testing.T) {
 		{"overlong prefix", func(o *campaignOptions) { o.Prefix = strings.Repeat("P", 17) }, "--prefix"},
 		{"rate zero", func(o *campaignOptions) { o.RatePerSec = 0 }, "--rate-per-sec"},
 		{"bad expires", func(o *campaignOptions) { o.Expires = "not-rfc3339" }, "--expires"},
+		{"expired deadline", func(o *campaignOptions) { o.Expires = "2020-01-01T00:00:00Z" }, "must be in the future"},
 		{"bad only-user-id", func(o *campaignOptions) { o.OnlyUserID = "not-a-uuid" }, "--only-user-id"},
 	}
 	for _, tc := range cases {
@@ -261,4 +262,58 @@ func TestClassifySendErrorAndLabels(t *testing.T) {
 
 	assert.Equal(t, "1 day", durationLabel(1))
 	assert.Equal(t, "60 days", durationLabel(60))
+}
+
+func TestRunCampaign_AdvisoryLockRejectsOverlap(t *testing.T) {
+	db, cleanup := testhelpers.SetupTestDB(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	lockConn, err := db.Conn(ctx)
+	require.NoError(t, err)
+	defer func() { _ = lockConn.Close() }()
+	var locked bool
+	require.NoError(t, lockConn.QueryRowContext(ctx, `SELECT pg_try_advisory_lock(hashtextextended($1, 0))`, "promo-campaign:camp-lock").Scan(&locked))
+	require.True(t, locked)
+	defer func() {
+		_, _ = lockConn.ExecContext(context.Background(), `SELECT pg_advisory_unlock(hashtextextended($1, 0))`, "promo-campaign:camp-lock")
+	}()
+
+	issuer := redemption.NewIssuer(db, redemption.NewCatalog(), redemption.NewDBAuditSink())
+	sender := &fakeGrantSender{}
+	var out bytes.Buffer
+	err = runCampaign(ctx, db, issuer, sender, defaultOpts("camp-lock", true), &out)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "already running")
+}
+
+func TestRecordDeliveryOutcome_MismatchedCodeID(t *testing.T) {
+	db, cleanup := testhelpers.SetupTestDB(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	u := seedUser(t, db, "mismatch@example.com", "mismatch", true, false)
+	issuer := redemption.NewIssuer(db, redemption.NewCatalog(), redemption.NewDBAuditSink())
+	codes, err := issuer.Issue(ctx, redemption.IssueSpec{
+		GrantKind:    redemption.GrantPremiumSubscription,
+		GrantParams:  map[string]any{"plan": redemption.PlanHypersonicMach1, "days": 60},
+		Count:        1,
+		SingleUse:    true,
+		TargetUserID: uuid.NullUUID{UUID: u, Valid: true},
+		BatchID:      "camp-mismatch",
+		Context:      redemption.IssuerContextCLI,
+	})
+	require.NoError(t, err)
+	_, err = db.Exec(`
+		INSERT INTO promo_campaign_deliveries (campaign_id, user_id, code_id, status)
+		VALUES ('camp-mismatch', $1, $2, 'minted')`, u, codes[0].ID)
+	require.NoError(t, err)
+
+	err = recordDeliveryOutcome(ctx, db, "camp-mismatch", u, uuid.New(), nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "delivery row mismatch")
+
+	var status string
+	require.NoError(t, db.QueryRow(`SELECT status FROM promo_campaign_deliveries WHERE campaign_id = 'camp-mismatch' AND user_id = $1`, u).Scan(&status))
+	assert.Equal(t, "minted", status)
 }
