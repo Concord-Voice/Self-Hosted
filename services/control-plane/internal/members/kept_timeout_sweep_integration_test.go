@@ -136,3 +136,45 @@ func TestSweepLapsedKeptTimeoutsSkipsHeldRows(t *testing.T) {
 	require.True(t, found)
 	assert.False(t, got.until.Valid, "the next pass must clear the released timeout")
 }
+
+// Each restriction ends on its own: a passed timeout goes, a mute stays.
+func TestSweepLapsedTimeouts_CurrentMembers(t *testing.T) {
+	ts := setupTS(t)
+	owner := ts.CreateTestUser(t, "lapsedOwner")
+	serverID := ts.CreateTestServer(t, owner.ID, "LapsedMembers")
+	lapsed := ts.CreateTestUser(t, "lapsedMember")
+	running := ts.CreateTestUser(t, "runningMember")
+	departed := ts.CreateTestUser(t, "lapsedDeparted")
+	for id, offset := range map[string]string{lapsed.ID: "-3 hours", running.ID: "1 hour"} {
+		_, err := ts.DB.Exec(`INSERT INTO server_members (server_id, user_id, server_muted, timed_out_until)
+			VALUES ($1, $2, TRUE, now() + $3::interval)`, serverID, id, offset)
+		require.NoError(t, err)
+	}
+	insertKeptServerRow(t, ts.DB, serverID, departed.ID, true, "-2 hours")
+
+	count, oldest, err := members.OverdueTimeouts(t.Context(), ts.DB)
+	require.NoError(t, err)
+	assert.EqualValues(t, 2, count)
+	assert.InDelta(t, 3, oldest.Hours(), 0.1)
+	changed, err := members.SweepLapsedTimeouts(t.Context(), ts.DB)
+	require.NoError(t, err)
+	assert.EqualValues(t, 2, changed)
+
+	for id, stays := range map[string]bool{lapsed.ID: false, running.ID: true} {
+		var muted, timedOut bool
+		require.NoError(t, ts.DB.QueryRow(`SELECT server_muted, timed_out_until IS NOT NULL FROM server_members
+			WHERE server_id = $1 AND user_id = $2`, serverID, id).Scan(&muted, &timedOut))
+		assert.True(t, muted)
+		assert.Equal(t, stays, timedOut)
+	}
+	count, _, err = members.OverdueTimeouts(t.Context(), ts.DB)
+	require.NoError(t, err)
+	assert.Zero(t, count)
+
+	ended, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err = members.SweepLapsedTimeouts(ended, ts.DB)
+	require.Error(t, err)
+	_, _, err = members.OverdueTimeouts(ended, ts.DB)
+	require.Error(t, err)
+}

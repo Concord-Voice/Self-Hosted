@@ -187,6 +187,16 @@ func TestRecordAuthFailureIncrementsCounter(t *testing.T) {
 	assert.Equal(t, 2, count)
 }
 
+func TestRecordAuthFailureRepairsLostWindow(t *testing.T) {
+	ts := setupTS(t)
+	key := "auth_failures:ip:10.0.0.77"
+	require.NoError(t, ts.Redis.Set(t.Context(), key, "1", 0).Err())
+
+	require.True(t, recordAuthFailure(t, ts.Redis, "10.0.0.77", testBanConfig))
+
+	assert.Positive(t, ts.Redis.TTL(t.Context(), key).Val())
+}
+
 func TestRecordAuthFailureSetsWindowTTL(t *testing.T) {
 	ts := setupTS(t)
 	ctx := context.Background()

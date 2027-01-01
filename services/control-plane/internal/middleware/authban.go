@@ -130,11 +130,10 @@ func recordAuthFailure(ctx context.Context, redisClient *redis.Client, bucket st
 		return AuthFailureBackendUnavailable
 	}
 
-	// Set TTL on first failure; bail if Expire fails to prevent permanent counters
-	if count == 1 {
-		if err := redisClient.Expire(ctx, failureKey, cfg.Window).Err(); err != nil {
-			return AuthFailureBackendUnavailable
-		}
+	// On every failure, not only the first: NX leaves a running window alone and
+	// repairs a counter whose first Expire was lost.
+	if err := redisClient.ExpireNX(ctx, failureKey, cfg.Window).Err(); err != nil {
+		return AuthFailureBackendUnavailable
 	}
 
 	if count >= int64(cfg.Threshold) {

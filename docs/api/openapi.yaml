@@ -1765,7 +1765,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '404':
-          description: Request missing or unowned
+          description: Request missing, unowned, or deleted by the hourly pass one hour after its deadline
           content:
             application/json:
               schema:
@@ -11346,7 +11346,9 @@ paths:
                     description: Present only when valid is true; omitted otherwise (#945).
                   valid:
                     type: boolean
-                    description: False when revoked, expired, or at max uses
+                    description: >-
+                      False when revoked, expired, or at max uses. An hourly cleanup deletes such
+                      codes. After that the answer is 404.
                 required:
                 - user_id
                 - valid
@@ -11441,6 +11443,18 @@ paths:
                       avatar_url:
                         type: string
                         nullable: true
+        '404':
+          description: Friend code not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '410':
+          description: Friend code revoked, expired or used up. An hourly cleanup deletes it. After that the answer is 404.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /friends/request:
     post:
       tags:
@@ -11829,7 +11843,13 @@ paths:
                     type: string
                     example: member
         '400':
-          description: Invalid, expired, or used-up invite
+          description: Invalid invite code format
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '410':
+          description: Invite revoked, expired or used up. An hourly cleanup deletes it. After that the answer is 404.
           content:
             application/json:
               schema:
@@ -11869,6 +11889,7 @@ paths:
           description: >-
             Invite info. For revoked, expired, or exhausted invites the endpoint returns
             `200 {"valid": false}` without server metadata (after any directory NSFW gate).
+            An hourly cleanup deletes such invites. After that the answer is 404.
           content:
             application/json:
               schema:
@@ -18830,7 +18851,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '410':
-          description: Reversal window has expired
+          description: Reversal window has expired. An hourly cleanup deletes the transfer. After that the answer is 404.
           content:
             application/json:
               schema:
@@ -22327,7 +22348,8 @@ paths:
       tags:
       - Invites
       summary: List server invites
-      description: 'List all invites for a server. Owner/admin only.
+      description: 'List all invites for a server. Owner/admin only. An invite that was revoked,
+        expired or used up leaves the list within about an hour.
 
         Rate limit: 30 requests per minute.
 
@@ -27083,6 +27105,7 @@ paths:
         reconsent state, and deletes the authenticated user's active-database
         history. The operation is idempotent and prevents new recording until
         a later explicit opt-in. It does not change the live Custom Status.
+        Server backups made earlier keep their copy until they expire.
         Rate limit: 10 requests per minute (user-based).
       security:
       - BearerAuth: []

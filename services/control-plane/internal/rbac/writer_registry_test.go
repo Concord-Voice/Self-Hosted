@@ -77,6 +77,10 @@ var knownPermissionInputWriters = map[writerSiteKey]writerEntry{
 		scope:  "exempt",
 		reason: "timed_out_until is checked independently of the RBAC permission cache",
 	},
+	{file: "internal/members/kept_timeout_sweep.go", fn: "clearLapsedMemberTimeoutSQL"}: {
+		scope:  "exempt",
+		reason: "clears only a timeout that has already passed; timed_out_until is checked independently of the RBAC permission cache",
+	},
 	{file: "internal/members/handlers.go", fn: "deleteMemberRowsTx"}: {
 		scope:  "user",
 		reason: "RemoveMember calls PublishPermissionInputChange(UserPermissionChange)",

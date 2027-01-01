@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"time"
 )
 
 // keptTimeoutSweepBatchSize bounds one sweep batch, and so what a context that
@@ -32,6 +33,17 @@ const (
 			WHERE (server_muted OR server_deafened) AND timed_out_until <= now()
 			LIMIT $1
 			FOR UPDATE SKIP LOCKED)`
+
+	// clearLapsedMemberTimeoutSQL sets a passed timeout to NULL on at most $1
+	// current members. Every check already compares the time, so this changes no
+	// permission.
+	clearLapsedMemberTimeoutSQL = `
+		UPDATE server_members SET timed_out_until = NULL
+		WHERE (server_id, user_id) IN (
+			SELECT server_id, user_id FROM server_members
+			WHERE timed_out_until <= now()
+			LIMIT $1
+			FOR UPDATE SKIP LOCKED) AND timed_out_until <= now()`
 )
 
 // SweepLapsedKeptTimeouts removes kept server timeouts that have passed
@@ -57,6 +69,35 @@ func SweepLapsedKeptTimeouts(ctx context.Context, db *sql.DB) (int64, error) {
 		return deleted + cleared, fmt.Errorf("sweep lapsed kept timeouts: clear flagged rows: %w", err)
 	}
 	return deleted + cleared, nil
+}
+
+// SweepLapsedTimeouts is SweepLapsedKeptTimeouts plus the passed timeouts of
+// current members.
+func SweepLapsedTimeouts(ctx context.Context, db *sql.DB) (int64, error) {
+	kept, err := SweepLapsedKeptTimeouts(ctx, db)
+	if err != nil {
+		return kept, err
+	}
+	members, err := sweepKeptTimeoutBatches(ctx, db, clearLapsedMemberTimeoutSQL)
+	if err != nil {
+		return kept + members, fmt.Errorf("sweep lapsed member timeouts: %w", err)
+	}
+	return kept + members, nil
+}
+
+// OverdueTimeouts counts the timeouts SweepLapsedTimeouts should have removed,
+// and how long ago the oldest passed.
+func OverdueTimeouts(ctx context.Context, db *sql.DB) (count int64, oldest time.Duration, err error) {
+	var seconds float64
+	if err := db.QueryRowContext(ctx, `
+		SELECT count(*), COALESCE(extract(epoch FROM now() - min(timed_out_until)), 0) FROM (
+			SELECT timed_out_until FROM server_members WHERE timed_out_until <= now()
+			UNION ALL
+			SELECT timed_out_until FROM departed_server_member_sanctions WHERE timed_out_until <= now()
+		) lapsed`).Scan(&count, &seconds); err != nil {
+		return 0, 0, fmt.Errorf("count lapsed timeouts: %w", err)
+	}
+	return count, time.Duration(seconds * float64(time.Second)), nil
 }
 
 // sweepKeptTimeoutBatches runs batchSQL until a batch comes up short or ctx
