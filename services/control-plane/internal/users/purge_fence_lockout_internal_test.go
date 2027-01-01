@@ -37,7 +37,7 @@ func purgeFenceReserveRig(t *testing.T) (*Handler, string, *miniredis.Miniredis,
 
 func TestReservePurgeFencePassword_LockedEmitsTheLockoutEvent(t *testing.T) {
 	h, userID, mr, c, w := purgeFenceReserveRig(t)
-	require.NoError(t, mr.Set("login_lockout:"+userID+"@test.local", "1"))
+	require.NoError(t, mr.Set("login_lockout:uid:"+userID, "1"))
 
 	_, ok := h.reservePurgeFencePassword(context.Background(), c, userID, "any-guess")
 

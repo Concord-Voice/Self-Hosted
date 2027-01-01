@@ -24,9 +24,18 @@ func emailPhoneHardenedTx(ctx context.Context, tx *sql.Tx, userID string) (bool,
 	return hardened, nil
 }
 
+// phoneAvailable reports whether phone verification is currently enabled on
+// this server process.
+func (h *Handler) phoneAvailable() bool {
+	return h.phone != nil && h.phone.PhoneAvailable()
+}
+
 // refuseEmailPhonePairedMutationTx prevents a removal or recovery-only
-// mutation from weakening an active paired sign-in factor. The policy must be
-// explicitly disabled first, which also bumps its challenge revision.
+// mutation from weakening an active paired sign-in factor while phone
+// verification is enabled. The policy must be explicitly disabled first, which
+// also bumps its challenge revision. When phone verification is disabled on the
+// server, Hardened Mode stays off in status and cannot be toggled off first, so
+// the mutation clears any stale pairing flag inside the caller's locked tx.
 func (h *Handler) refuseEmailPhonePairedMutationTx(c *gin.Context, tx *sql.Tx, userID string) bool {
 	hardened, err := emailPhoneHardenedTx(c.Request.Context(), tx, userID)
 	if err != nil {
@@ -35,6 +44,17 @@ func (h *Handler) refuseEmailPhonePairedMutationTx(c *gin.Context, tx *sql.Tx, u
 		return true
 	}
 	if !hardened {
+		return false
+	}
+	if !h.phoneAvailable() {
+		if _, err := tx.ExecContext(c.Request.Context(), `UPDATE users
+			SET email_phone_hardened = FALSE,
+				email_phone_revision = email_phone_revision + 1
+			WHERE id = $1 AND email_phone_hardened`, userID); err != nil {
+			h.log.Error("Failed to clear email/phone hardened policy while phone is disabled", "error", err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedUpdateSettings})
+			return true
+		}
 		return false
 	}
 	c.JSON(http.StatusConflict, gin.H{"error": "Disable Email + phone Hardened Mode before changing these MFA settings"})
@@ -78,7 +98,7 @@ func pairedFactorRemovalStrandsTx(ctx context.Context, tx *sql.Tx, userID string
 // matching the existing email/phone settings flows; the phone eligibility and
 // recovery-only state are rechecked under the lock.
 func (h *Handler) emailPhonePairReadyTx(ctx context.Context, tx *sql.Tx, userID string, emailEnabled bool) (bool, error) {
-	if !emailEnabled || !h.signInEmailAvailable() || h.phone == nil || !h.phone.PhoneAvailable() {
+	if !emailEnabled || !h.signInEmailAvailable() || !h.phoneAvailable() {
 		return false, nil
 	}
 	phoneEligible, err := h.phone.FactorEligibleTx(ctx, tx, userID)

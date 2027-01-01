@@ -41,6 +41,11 @@ func NewHandler(cfg *config.Config, serviceID uuid.UUID) *Handler {
 	return &Handler{cfg: cfg, serviceID: serviceID}
 }
 
+// ServiceID returns the immutable public service UUID bound to this handler.
+func (h *Handler) ServiceID() uuid.UUID {
+	return h.serviceID
+}
+
 // SetChunkedAttachmentUpload records whether chunked upload session routes are reachable.
 func (h *Handler) SetChunkedAttachmentUpload(v bool) {
 	h.chunkedAttachmentUpload = v
@@ -70,11 +75,15 @@ type CompatibilityInfo struct {
 
 // RegistrationInfo previews pre-auth registration policy metadata.
 type RegistrationInfo struct {
-	Mode                      string `json:"mode"`
-	EmailVerificationRequired bool   `json:"emailVerificationRequired"`
-	MFARequiredAtSignup       bool   `json:"mfaRequiredAtSignup"`
-	TermsURL                  string `json:"termsUrl,omitempty"`
-	PrivacyPolicyURL          string `json:"privacyPolicyUrl,omitempty"`
+	Mode                      string   `json:"mode"`
+	EmailVerificationRequired bool     `json:"emailVerificationRequired"`
+	ServiceInviteRequired     bool     `json:"serviceInviteRequired"`
+	EmailPolicy               string   `json:"emailPolicy"`
+	AgePolicy                 string   `json:"agePolicy"`
+	LocalRecoveryModes        []string `json:"localRecoveryModes"`
+	MFARequiredAtSignup       bool     `json:"mfaRequiredAtSignup"`
+	TermsURL                  string   `json:"termsUrl,omitempty"`
+	PrivacyPolicyURL          string   `json:"privacyPolicyUrl,omitempty"`
 }
 
 // PhoneMFAInfo exposes only delivery choices and legal disclosure material.
@@ -180,6 +189,8 @@ func (h *Handler) GetDescriptor(c *gin.Context) {
 	if selfHosted {
 		registrationMode = "invite_only"
 	}
+	emailPolicy := config.EffectiveEmailPolicy(instanceType, h.cfg.EmailPolicy)
+	agePolicy := config.EffectiveAgePolicy(instanceType, h.cfg.AgePolicy)
 
 	resp := Response{
 		SchemaVersion:   SchemaVersion,
@@ -199,7 +210,11 @@ func (h *Handler) GetDescriptor(c *gin.Context) {
 		},
 		Registration: RegistrationInfo{
 			Mode:                      registrationMode,
-			EmailVerificationRequired: true,
+			EmailVerificationRequired: emailPolicy == config.EmailPolicyRequired,
+			ServiceInviteRequired:     selfHosted,
+			EmailPolicy:               emailPolicy,
+			AgePolicy:                 agePolicy,
+			LocalRecoveryModes:        config.LocalRecoveryModes(selfHosted, emailPolicy),
 			MFARequiredAtSignup:       h.cfg.RequireMFAAtSignup,
 			TermsURL:                  h.cfg.TermsURL,
 			PrivacyPolicyURL:          h.cfg.PrivacyPolicyURL,
@@ -252,6 +267,9 @@ func resolveDisplayName(cfg *config.Config, selfHosted bool) string {
 func resolveOAuthProviders(cfg *config.Config, selfHosted bool) []string {
 	providers := []string{}
 	if selfHosted {
+		if cfg.CVNetSSO.Enabled {
+			providers = append(providers, "cvnet")
+		}
 		return providers
 	}
 	if cfg.GoogleSSO.Enabled {

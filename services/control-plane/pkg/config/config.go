@@ -31,7 +31,7 @@ import (
 const devJWTSecret = "dev_jwt_secret_change_in_production"                              // #nosec G101 -- Not a real secret, just the default placeholder
 const devMFAEncKey = "0000000000000000000000000000000000000000000000000000000000000000" // #nosec G101 -- 32-byte zero key, dev only
 const devMinIOSecretKey = "concord_dev_minio"                                           // #nosec G101 -- dev default, guarded by validate()
-const devTURNSecret = "concord_dev_turn_secret"                                         // #nosec G101 -- dev default, guarded by validate()
+const devTURNSecret = "concord_dev_turn_secret"                                         // #nosec G101 -- dev default, guarded by validate() // pragma: allowlist secret
 const httpsPrefix = "https://"
 
 const (
@@ -326,6 +326,19 @@ type Config struct {
 	// cannot accept a recovery key.
 	RecoveryLegacyCodeDisabled bool
 
+	// AccountRecoveryWindow turns on the hardened email and password changes
+	// (ACCOUNT_RECOVERY_WINDOW=true): the 24-hour recovery window and its notice,
+	// the second factor on a new device, SSO re-authentication and the signed-in
+	// forgot-password change. Off by default, because clients must understand the
+	// secondary_mfa_required answer first.
+	AccountRecoveryWindow bool
+
+	// RecoveryPortalURL is the static HTTPS URL linked in tokenless account
+	// change recovery notices. Defaults to "https://concordvoice.chat/recovery"
+	// on SaaS instances and "" on self-hosted instances. Empty omits the link
+	// and instructs the user to open the app's Recovery flow.
+	RecoveryPortalURL string
+
 	// Client config (#155 Tier 2 + Tier 3)
 	ClientMinVersion string // Minimum desktop client version allowed (e.g. "0.1.3"); empty = no enforcement
 	// Minimum mobile versions, selected by the X-Concord-Client-Platform header
@@ -383,6 +396,8 @@ type Config struct {
 	WebAuthnRPID             string   // Relying Party ID (domain, e.g. "concordvoice.chat")
 	WebAuthnRPOrigins        []string // Allowed origins for WebAuthn (e.g. "https://concordvoice.chat")
 	RequireMFAAtSignup       bool     // REQUIRE_MFA_AT_SIGNUP: true by default on saas, false by default on self-hosted
+	EmailPolicy              string   // EMAIL_POLICY: required|optional|disabled (required on saas; optional default on self-hosted)
+	AgePolicy                string   // AGE_POLICY: enabled|disabled (enabled on saas; disabled default on self-hosted)
 	TermsURL                 string   // TERMS_URL: public HTTPS Terms of Service URL
 	PrivacyPolicyURL         string   // PRIVACY_POLICY_URL: public HTTPS Privacy Policy URL
 	PhoneMFA                 PhoneMFAConfig
@@ -520,6 +535,12 @@ type Config struct {
 	// missing fields at once rather than failing on the first.
 	AppleSSO AppleSSOConfig
 
+	// CVNetOIDCIssuer configures the SaaS-only CVNet OIDC identity provider (Self-Hosted#117).
+	CVNetOIDCIssuer CVNetOIDCIssuerConfig
+
+	// CVNetSSO configures the self-hosted-only CVNet SSO relying party (Self-Hosted#117).
+	CVNetSSO CVNetSSOConfig
+
 	// CloudflareKVBridge holds the Workers KV write credentials for the
 	// apple-sso-bridge state→port mapping (#973). Disabled by default;
 	// Load() returns an error if Enabled=true but any required field is
@@ -574,6 +595,50 @@ func recoveryLegacyCodeDisabled(raw string) (bool, error) {
 	return !on, nil
 }
 
+// accountRecoveryWindow reads ACCOUNT_RECOVERY_WINDOW. Unset keeps it off. A
+// value that is not a boolean is an error, so a typo cannot leave the
+// protection off while the operator believes it is on.
+func accountRecoveryWindow(raw string) (bool, error) {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return false, nil
+	}
+	on, err := strconv.ParseBool(v)
+	if err != nil {
+		return false, fmt.Errorf("ACCOUNT_RECOVERY_WINDOW=%q is not true or false", v)
+	}
+	return on, nil
+}
+
+const defaultSaaSRecoveryPortalURL = "https://concordvoice.chat/recovery"
+
+// loadRecoveryPortalURL reads RECOVERY_PORTAL_URL. When unset, SaaS instances
+// default to defaultSaaSRecoveryPortalURL and self-hosted instances default to "".
+// Any non-empty value must be a static HTTPS URL without credentials, query
+// string, or fragment.
+func loadRecoveryPortalURL(raw, instanceType string) (string, error) {
+	portalURL := strings.TrimSpace(raw)
+	if portalURL == "" && !IsSelfHostedInstance(instanceType) {
+		portalURL = defaultSaaSRecoveryPortalURL
+	}
+	if err := validateRecoveryPortalURL(portalURL); err != nil {
+		return "", err
+	}
+	return portalURL, nil
+}
+
+func validateRecoveryPortalURL(raw string) error {
+	if raw == "" {
+		return nil
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Scheme != "https" || parsed.Host == "" ||
+		parsed.User != nil || parsed.RawQuery != "" || parsed.ForceQuery || parsed.Fragment != "" {
+		return fmt.Errorf("RECOVERY_PORTAL_URL must be an absolute https URL without userinfo, query, or fragment")
+	}
+	return nil
+}
+
 // Load reads configuration from environment variables
 func Load() (*Config, error) {
 	// Load .env file if it exists (development)
@@ -608,6 +673,14 @@ func Load() (*Config, error) {
 	}
 	instanceType := getEnv("INSTANCE_TYPE", "saas")
 	requireMFAAtSignup, err := loadRequireMFAAtSignup(os.LookupEnv, instanceType)
+	if err != nil {
+		return nil, err
+	}
+	emailPolicy, err := loadEmailPolicy(os.LookupEnv, instanceType)
+	if err != nil {
+		return nil, err
+	}
+	agePolicy, err := loadAgePolicy(os.LookupEnv, instanceType)
 	if err != nil {
 		return nil, err
 	}
@@ -676,6 +749,8 @@ func Load() (*Config, error) {
 		WebAuthnRPID:              getEnv("WEBAUTHN_RP_ID", "localhost"),
 		WebAuthnRPOrigins:         parseOrigins(getEnv("WEBAUTHN_RP_ORIGINS", "http://localhost:3001")),
 		RequireMFAAtSignup:        requireMFAAtSignup,
+		EmailPolicy:               emailPolicy,
+		AgePolicy:                 agePolicy,
 		TermsURL:                  termsURL,
 		PrivacyPolicyURL:          privacyPolicyURL,
 		PhoneMFA:                  phoneMFA,
@@ -736,10 +811,10 @@ func Load() (*Config, error) {
 			AccessKeyID:     getEnv("CLOUDFLARE_R2_PILOT_ID", ""),
 			SecretAccessKey: getEnv("CLOUDFLARE_R2_PILOT_ID_KEY", ""), // #nosec G101 -- env var name, not a secret
 		},
-		PurgeMaxBatch:      getEnvInt("PURGE_MAX_BATCH", 5000),
-		PurgeRateLimit:     getEnvInt("PURGE_RATE_LIMIT", 5),
-		PurgeRateWindowSec: getEnvInt("PURGE_RATE_WINDOW_SEC", 3600),
-		KlipyAPIKey:        getEnv("KLIPY_API_KEY", ""),
+		PurgeMaxBatch:        getEnvInt("PURGE_MAX_BATCH", 5000),
+		PurgeRateLimit:       getEnvInt("PURGE_RATE_LIMIT", 5),
+		PurgeRateWindowSec:   getEnvInt("PURGE_RATE_WINDOW_SEC", 3600),
+		KlipyAPIKey:          getEnv("KLIPY_API_KEY", ""),
 		KlipyCustomerIDKey:   getEnv("KLIPY_CUSTOMER_ID_KEY", ""),
 		AgeLevel2VerifierURL: strings.TrimSpace(getEnv("AGE_LEVEL2_VERIFIER_URL", "")),
 		GitHubFeedback: GitHubFeedbackConfig{
@@ -784,6 +859,12 @@ func Load() (*Config, error) {
 	if cfg.RecoveryLegacyCodeDisabled, err = recoveryLegacyCodeDisabled(os.Getenv("RECOVERY_LEGACY_CODE")); err != nil {
 		return nil, err
 	}
+	if cfg.AccountRecoveryWindow, err = accountRecoveryWindow(os.Getenv("ACCOUNT_RECOVERY_WINDOW")); err != nil {
+		return nil, err
+	}
+	if cfg.RecoveryPortalURL, err = loadRecoveryPortalURL(os.Getenv("RECOVERY_PORTAL_URL"), instanceType); err != nil {
+		return nil, err
+	}
 
 	if err := loadActivityHistoryConfig(cfg); err != nil {
 		return nil, err
@@ -822,6 +903,14 @@ func Load() (*Config, error) {
 	// accumulates ALL missing fields rather than failing on the first, so
 	// operators see every problem in one error.
 	if err := loadAppleSSOConfig(cfg); err != nil {
+		return nil, err
+	}
+
+	if err := loadCVNetOIDCIssuerConfig(cfg); err != nil {
+		return nil, err
+	}
+
+	if err := loadCVNetSSOConfig(cfg); err != nil {
 		return nil, err
 	}
 
@@ -1138,6 +1227,9 @@ func (c *Config) validate() error {
 		return err
 	}
 	if _, err := ValidateAgeLevel2VerifierURL(c.AgeLevel2VerifierURL); err != nil {
+		return err
+	}
+	if err := validateRecoveryPortalURL(c.RecoveryPortalURL); err != nil {
 		return err
 	}
 	// #1283 env-integrity invariant. CONCORD_ENV=test enables two test-only
@@ -1752,7 +1844,7 @@ func (c *Config) validateProduction() error {
 		// rejected earlier, regardless of environment.
 		{(c.TURNSecret == "") == (c.TURNSecretFile == ""),
 			"exactly one of TURN_SECRET or TURN_SECRET_FILE must be set in production. Neither leaves voice with no TURN credential source; both leaves the active key ambiguous."},
-		{c.SMTPHost == "",
+		{c.smtpHostMissingInProduction(),
 			"SMTP_HOST must be set in production. Email verification cannot fall back to dev mode (logging codes to stdout) in production."},
 		{c.StorageAccessKey == "",
 			"STORAGE_ACCESS_KEY (or MINIO_ACCESS_KEY alias) must be set in production."},
@@ -1879,10 +1971,40 @@ func (c *Config) validateProduction() error {
 		}
 	}
 
+	if err := c.validateRegistrationPolicyProduction(); err != nil {
+		return err
+	}
+
 	if err := c.validateAttestation(); err != nil {
 		return err
 	}
 
+	return nil
+}
+
+func (c *Config) smtpHostMissingInProduction() bool {
+	return c.SMTPHost == "" && (!IsSelfHostedInstance(c.InstanceType) || c.EmailPolicy != EmailPolicyDisabled)
+}
+
+func (c *Config) validateRegistrationPolicyProduction() error {
+	guards := []struct {
+		bad bool
+		msg string
+	}{
+		{c.EmailPolicy != "" && c.EmailPolicy != EmailPolicyRequired && c.EmailPolicy != EmailPolicyOptional && c.EmailPolicy != EmailPolicyDisabled,
+			"EMAIL_POLICY must be one of required, optional, or disabled."},
+		{!IsSelfHostedInstance(c.InstanceType) && c.EmailPolicy != "" && c.EmailPolicy != EmailPolicyRequired,
+			"EMAIL_POLICY must be required on SaaS deployments."},
+		{c.AgePolicy != "" && c.AgePolicy != AgePolicyEnabled && c.AgePolicy != AgePolicyDisabled,
+			"AGE_POLICY must be enabled or disabled."},
+		{!IsSelfHostedInstance(c.InstanceType) && c.AgePolicy != "" && c.AgePolicy != AgePolicyEnabled,
+			"AGE_POLICY must be enabled on SaaS deployments."},
+	}
+	for _, g := range guards {
+		if g.bad {
+			return fmt.Errorf("FATAL: %s", g.msg)
+		}
+	}
 	return nil
 }
 

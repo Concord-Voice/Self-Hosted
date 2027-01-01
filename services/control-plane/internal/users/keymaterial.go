@@ -1,15 +1,36 @@
 package users
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
+
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/keystatus"
 )
+
+// ResetKeyMaterialForRecoveryTx atomically resets a user's E2EE identity inside
+// an open transaction for Step 4b recovery remediation. It enforces
+// keystatus.RefuseIfBoundTx under the caller's existing users row lock and
+// delegates the actual public_keys/user_keys rotation and wrapped-key purge to
+// replaceKeyMaterialTx, preserving the single-writer invariant.
+//
+// Callers MUST hold the users row lock (FOR NO KEY UPDATE) in tx and
+// commit/rollback around this call.
+func ResetKeyMaterialForRecoveryTx(ctx context.Context, tx *sql.Tx, userID string, wrappedPriv, salt []byte, alg string, publicKey []byte) error {
+	if tx == nil || userID == "" {
+		return fmt.Errorf("reset key material for recovery: missing transaction or user id")
+	}
+	if err := keystatus.RefuseIfBoundTx(ctx, tx, userID); err != nil {
+		return err
+	}
+	return replaceKeyMaterialTx(tx, userID, wrappedPriv, salt, alg, publicKey)
+}
 
 // replaceKeyMaterialTx atomically rotates a user's E2EE key material to a new
 // keypair and purges wrapped keys that were encrypted to the prior public key.
 // This is the SOLE place the #1293 consistency invariant is enforced for the
 // authenticated key-replacement path: user_keys + public_keys rotate together
-// (matching key_version bump); stale channel_keys / dm_channel_keys are cleared.
+// (matching key_version bump); stale channel_keys / dm_channel_keys / user_recovery_keys are cleared.
 //
 // The public_keys UPDATE MUST affect exactly one row, else the transaction is
 // rolled back: the table has no UNIQUE(user_id) constraint (migration 000004),
@@ -60,6 +81,11 @@ func replaceKeyMaterialTx(tx *sql.Tx, userID any, wrappedPriv, salt []byte, alg 
 	}
 	if _, err := tx.Exec(`DELETE FROM dm_channel_keys WHERE user_id = $1`, userID); err != nil {
 		return fmt.Errorf("clear dm_channel_keys: %w", err)
+	}
+	// The recovery key wraps the old private key. A later recovery with it would
+	// store that key beside the new public key and lose the new one.
+	if _, err := tx.Exec(`DELETE FROM user_recovery_keys WHERE user_id = $1`, userID); err != nil {
+		return fmt.Errorf("clear user_recovery_keys: %w", err)
 	}
 	if _, err := tx.Exec(
 		`DELETE FROM presence_override_preferences WHERE user_id = $1`,

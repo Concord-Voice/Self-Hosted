@@ -33,8 +33,6 @@ const insertAuditLogQuery = `
 // value is inert.
 type AuditReceipt struct {
 	writer      *AuditWriter
-	serverID    string
-	actorID     *string
 	action      string
 	targetType  string
 	evidenceRef string
@@ -47,7 +45,7 @@ func (r AuditReceipt) Confirm(ctx context.Context) {
 		return
 	}
 	r.writer.emitAuditCommitted(ctx, r.action, r.evidenceRef)
-	r.writer.log.Info("Audit log entry created", "action", r.action, "server_id", r.serverID, "actor_id", r.actorID, "target_type", r.targetType)
+	r.writer.log.Info("Audit log entry created", "action", r.action, "target_type", r.targetType)
 }
 
 // AuditWriter logs permission-related administrative actions to the audit_log table
@@ -101,13 +99,13 @@ func (a *AuditWriter) Log(ctx context.Context, serverID string, actorID *string,
 	id := uuid.New().String()
 	_, err = a.db.ExecContext(ctx, insertAuditLogQuery, id, serverID, actorID, action, targetType, targetID, metadataJSON)
 	if err != nil {
-		a.log.Error("Failed to write audit log", "error", err, "action", action, "server_id", serverID)
+		a.log.Error("Failed to write audit log", "error", err, "action", action)
 		a.emitAuditWriteFailure(ctx)
 		return err
 	}
 
 	a.emitAuditCommitted(ctx, action, id)
-	a.log.Info("Audit log entry created", "action", action, "server_id", serverID, "actor_id", actorID, "target_type", targetType)
+	a.log.Info("Audit log entry created", "action", action, "target_type", targetType)
 	return nil
 }
 
@@ -139,15 +137,13 @@ func (a *AuditWriter) LogTx(ctx context.Context, tx *sql.Tx, entry AuditLogEntry
 
 	id := uuid.New().String()
 	if _, err := tx.ExecContext(ctx, insertAuditLogQuery, id, entry.ServerID, entry.ActorID, entry.Action, entry.TargetType, entry.TargetID, metadataJSON); err != nil {
-		a.log.Error("Failed to write audit log", "error", err, "action", entry.Action, "server_id", entry.ServerID)
+		a.log.Error("Failed to write audit log", "error", err, "action", entry.Action)
 		a.emitAuditWriteFailure(ctx)
 		return AuditReceipt{}, err
 	}
 
 	return AuditReceipt{
 		writer:      a,
-		serverID:    entry.ServerID,
-		actorID:     entry.ActorID,
 		action:      entry.Action,
 		targetType:  entry.TargetType,
 		evidenceRef: id,
@@ -200,12 +196,14 @@ type AuditEntry struct {
 	CreatedAt  string                 `json:"created_at"`
 }
 
-// GetAuditLog retrieves audit log entries for a server (paginated)
+// GetAuditLog retrieves audit log entries for a server (paginated). An entry
+// stops being readable 45 days after its event, before the hourly pass deletes
+// it (#875).
 func (a *AuditWriter) GetAuditLog(ctx context.Context, serverID string, limit, offset int) ([]AuditEntry, error) {
 	query := `
 		SELECT id, server_id, actor_id, action, target_type, target_id, metadata, created_at
 		FROM audit_log
-		WHERE server_id = $1
+		WHERE server_id = $1 AND (created_at > NOW() - INTERVAL '45 days') IS NOT FALSE
 		ORDER BY created_at DESC
 		LIMIT $2 OFFSET $3
 	`

@@ -15,7 +15,7 @@ COPY --from=admin_ui package.json package-lock.json ./
 RUN --mount=type=cache,target=/root/.npm \
     npm ci --ignore-scripts
 COPY --from=admin_ui . .
-RUN npm run build && test -f dist/index.html
+RUN npm run build && npm run build:recovery && test -f dist/index.html && test -f dist-recovery/index.html
 
 # Go build stage
 # Pin the patch tag and reviewed digest to go.mod's `toolchain` directive
@@ -77,6 +77,8 @@ COPY --from=builder /app/migrations ./migrations
 # The runtime serves these files through the injected admin fs.FS. Node and npm
 # remain confined to admin-ui-builder and are absent from this Alpine stage.
 COPY --chown=appuser:appuser --from=admin-ui-builder /src/dist ./admin-ui
+# The runtime serves these files through the injected recovery fs.FS.
+COPY --chown=appuser:appuser --from=admin-ui-builder /src/dist-recovery ./recovery-ui
 
 # GID 10001 is reserved for the host security-event bind mounts, and GID 10002
 # for host secret files under /opt/concord/etc (apple_signin.p8). Keep any

@@ -18,6 +18,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/accountrecovery"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/activepresence"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/admin"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/api"
@@ -34,7 +35,6 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/loginfamily"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/managedredis"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/media"
-	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/members"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/mfa"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/middleware"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/migrationrunner"
@@ -222,6 +222,14 @@ func runControlPlane() (runErr error) {
 		},
 	); err != nil {
 		return fmt.Errorf("run migrations: %w", err)
+	}
+	// Reject a recovered scoped writer even when started without the
+	// deployment wrapper. No production witness or release adapter exists.
+	scopeCtx, cancelScope := context.WithTimeout(context.Background(), migrationsStatusBudget)
+	err = verifyLegacyErasureState(scopeCtx, db)
+	cancelScope()
+	if err != nil {
+		return err
 	}
 	serverIdentity, err := ensureServerIdentity(db, authorityConfig, log.Logger)
 	if err != nil {
@@ -564,7 +572,7 @@ func runControlPlane() (runErr error) {
 	waitTier1ErasureReclaimer = tier1ErasureReclaimer.Start(cleanupCtx)
 	// The worker checks the shared-disk watermark before legacy-store PUTs.
 	// Pending uploads are staged in PostgreSQL and can expire without object I/O.
-	screenshots, screenshotWatermark := newScreenshotWorker(db, cfg, log)
+	screenshots, screenshotWatermark := newScreenshotWorker(db, cfg, storageRegistry, log)
 	screenshotWatermark.SetSecurityEvents(securityEvents)
 	resolveScreenshotStore := func(backend *string) (feedbackscreenshots.ObjectPutter, error) {
 		store, err := storageRegistry.ResolveRow(backend)
@@ -1148,6 +1156,22 @@ func startActivityHistoryWorkers(
 	return group.Wait
 }
 
+// verifyLegacyErasureState keeps unverified history closed before workers
+// or listeners start. A production recovery witness is still unavailable.
+func verifyLegacyErasureState(ctx context.Context, db *sql.DB) error {
+	var pending bool
+	if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT FROM erasure_history_mutations)
+        OR EXISTS(SELECT FROM erasure_history_operations WHERE admitted_at IS NOT NULL)
+        OR EXISTS(SELECT FROM erasure_history_item_audience_limits)
+        OR EXISTS(SELECT FROM erasure_media_reclaim_states)`).Scan(&pending); err != nil {
+		return fmt.Errorf("verify erasure recovery state: %w", err)
+	}
+	if pending {
+		return fmt.Errorf("scoped erasure recovery requires independent verification before startup")
+	}
+	return nil
+}
+
 // ensureServerIdentity creates the server's credential identity on the first
 // start. Verify mode runs it too: the process serves later, and a repeat
 // changes nothing.
@@ -1164,7 +1188,7 @@ func ensureServerIdentity(db *sql.DB, authority *authorityclient.Config, log *sl
 	}
 	log.Info("server identity ready", "credential_realm", id.CredentialRealm, "public_service_id", id.PublicServiceID)
 	if realm != "" && !strings.EqualFold(realm, id.CredentialRealm.String()) {
-		log.Warn("the account authority's realm is not the credential realm; this is normal after a second authority setup",
+		log.Warn("the account authority's realm is not the credential realm; this is normal after a second authority setup, or if the server id is older than migration 000288",
 			"credential_realm", id.CredentialRealm, "authority_realm", realm)
 	}
 	return id, nil
@@ -1268,10 +1292,6 @@ func runCleanupJob(ctx context.Context, db *sql.DB, redisClient *redis.Client, l
 // runCleanup's 30 s: what it has not drained by then waits for the next hour.
 const stepUpSweepBudget = 10 * time.Second
 
-// keptTimeoutSweepBudget is the lapsed kept-timeout sweep's share of
-// runCleanup's 30 s: what it has not removed by then waits for the next hour.
-const keptTimeoutSweepBudget = 5 * time.Second
-
 // loginFamilySweepBudget is the retired login-family evidence sweep's own
 // budget. It is derived from the caller's context rather than runCleanup's
 // 30 s task context, so the tasks before it cannot exhaust it, while parent
@@ -1284,12 +1304,19 @@ const loginFamilySweepBudget = 10 * time.Second
 // or starving the login-family sweep.
 const phoneMFACleanupBudget = 5 * time.Second
 
+// accountRecoverySweepBudget bounds the account recovery sweep. A backlog waits
+// for the next pass.
+const accountRecoverySweepBudget = 5 * time.Second
+
+// cleanupTaskBudget is the time that runCleanup's first six tasks share.
+const cleanupTaskBudget = 30 * time.Second
+
 func runCleanup(ctx context.Context, db *sql.DB, redisClient *redis.Client, log *logger.Logger, ownershipCleanup func(context.Context)) {
-	runCleanupWithLoginFamilySweep(ctx, db, redisClient, log, ownershipCleanup, loginfamily.SweepRetiredEvidence)
+	runCleanupWithLoginFamilySweep(ctx, db, redisClient, log, ownershipCleanup, cleanupTaskBudget, loginfamily.SweepRetiredEvidence)
 }
 
-func runCleanupWithLoginFamilySweep(ctx context.Context, db *sql.DB, redisClient *redis.Client, log *logger.Logger, ownershipCleanup func(context.Context), sweep func(context.Context, *sql.DB, int) (loginfamily.GCResult, error)) {
-	taskCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+func runCleanupWithLoginFamilySweep(ctx context.Context, db *sql.DB, redisClient *redis.Client, log *logger.Logger, ownershipCleanup func(context.Context), taskBudget time.Duration, sweep func(context.Context, *sql.DB, int) (loginfamily.GCResult, error)) {
+	taskCtx, cancel := context.WithTimeout(ctx, taskBudget)
 	defer cancel()
 
 	// Task 1: Purge naturally expired refresh tokens that were never cleaned up
@@ -1330,19 +1357,6 @@ func runCleanupWithLoginFamilySweep(ctx context.Context, db *sql.DB, redisClient
 		log.Info("Cleanup: purged expired step-up tokens", logKeyCount, n)
 	}
 
-	// Task 4: Remove kept server timeouts that have passed (migration 000213).
-	// A departed member who never rejoins never reaches restore, the only
-	// other place that drops one. The sweep locks only kept rows, skips a row
-	// a request holds, and runs on its own budget inside taskCtx.
-	keptCtx, keptCancel := context.WithTimeout(taskCtx, keptTimeoutSweepBudget)
-	n, err = members.SweepLapsedKeptTimeouts(keptCtx, db)
-	keptCancel()
-	if err != nil {
-		log.Error("Cleanup: failed to sweep lapsed kept timeouts", "error", err, logKeyCount, n)
-	} else if n > 0 {
-		log.Info("Cleanup: swept lapsed kept timeouts", logKeyCount, n)
-	}
-
 	// Task 5: Clean stale Redis presence keys
 	cleanupStalePresence(taskCtx, redisClient, log)
 
@@ -1355,21 +1369,38 @@ func runCleanupWithLoginFamilySweep(ctx context.Context, db *sql.DB, redisClient
 	// Task 7: Purge expired durable phone MFA artifacts. This remains active
 	// while phone MFA is disabled so stale enrollment data cannot accumulate;
 	// CleanupExpiredPhoneMFA retains active factors and any unexpired fence.
-	phoneCtx, phoneCancel := context.WithTimeout(taskCtx, phoneMFACleanupBudget)
+	phoneCtx, phoneCancel := context.WithTimeout(ctx, phoneMFACleanupBudget)
 	phoneResult, phoneErr := mfa.CleanupExpiredPhoneMFA(phoneCtx, db, mfa.PhoneMFACleanupBatch)
 	phoneCancel()
 	if phoneErr != nil {
-		log.Error("Cleanup: failed to purge expired phone MFA artifacts", "error", phoneErr)
+		log.Error("Cleanup: failed to purge expired phone MFA artifacts", "error", phoneErr, logKeyCount, phoneResult.Total())
 	} else if phoneResult.Total() > 0 {
 		log.Info("Cleanup: purged expired phone MFA artifacts", logKeyCount, phoneResult.Total())
 	}
 
-	// Task 8: Retire eligible login-family evidence on its own bounded budget.
+	// Task 8: Sweep expired account recovery artifacts on their own budget: they
+	// hold old credentials, so a backlog in the tasks above must not keep them.
+	recoveryCtx, recoveryCancel := context.WithTimeout(ctx, accountRecoverySweepBudget)
+	err = accountrecovery.SweepExpired(recoveryCtx, db)
+	recoveryCancel()
+	if err != nil {
+		log.Error("Cleanup: failed to sweep expired account recovery artifacts", "failure_class", "account_recovery_sweep_failed")
+	}
+
+	// Task 9: Retire eligible login-family evidence on its own bounded budget.
 	// The adapter owns bounded pages and complete-unit commits.
 	familyCtx, familyCancel := context.WithTimeout(ctx, loginFamilySweepBudget)
 	result, sweepErr := sweep(familyCtx, db, 100)
 	logLoginFamilyCleanup(familyCtx, log, result, sweepErr)
 	familyCancel()
+
+	// Task 9: Remove single fields and finished work at their own limits.
+	for _, pass := range retentionPasses {
+		pass.run(ctx, db, log)
+	}
+	redisCtx, redisCancel := context.WithTimeout(ctx, cleanupTaskBudget)
+	limitRedisKeys(redisCtx, db, redisClient, log)
+	redisCancel()
 
 	log.Debug("Cleanup pass finished")
 }

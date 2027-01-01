@@ -808,15 +808,8 @@ func (s *ActivityService) deleteAndDeliverActivityClear(
 	plan := DeliveryPlan{
 		SenderID: request.senderID, Category: request.category, ClearRecipients: audience,
 	}
-	if delivery, ok := s.delivery.(clearThenDisconnectDeliverer); ok {
-		if err := delivery.DeliverRichPresenceClearsThenDisconnect(ctx, []DeliveryPlan{plan}, audience); err != nil {
-			return errors.Join(
-				fmt.Errorf("deliver %s rich-presence clear and reconnect: %w", request.category, err),
-				s.disconnectKnown(ctx, audience),
-			)
-		}
-		return nil
-	}
+	// An ordinary end takes nobody's access away, so viewers stay connected. The hub
+	// still closes a connection that holds the badge and cannot take the clear.
 	if err := s.delivery.DeliverRichPresence(ctx, plan); err != nil {
 		return errors.Join(
 			fmt.Errorf("deliver %s rich-presence clear: %w", request.category, err),

@@ -9,6 +9,7 @@ import (
 	"maps"
 	"net/http"
 	"regexp"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -33,14 +34,15 @@ var serverActions = map[string]struct{}{
 // These mirror the agent's own checks; the agent re-checks them.
 var (
 	serverUpdateTag     = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$`)
-	serverBackupArchive = regexp.MustCompile(`^concord-backup-[0-9]{8}T[0-9]{6}Z\.tar\.gz$`)
+	serverBackupArchive = regexp.MustCompile(`^concord-backup-[0-9]{8}T[0-9]{6}Z\.tar\.gz(\.sealed)?$`)
+	serverArchiveKey    = regexp.MustCompile(`^[0-9a-f]{64}$`)
 	serverJobID         = regexp.MustCompile(`^[0-9a-f]{32}$`)
 	serverStepUpHandle  = regexp.MustCompile(`^[A-Za-z0-9_-]{43}$`)
 )
 
 // agentRefusals are the agent's own error codes, passed through unchanged.
 var agentRefusals = map[string]bool{
-	"invalid_tag": true, "invalid_archive": true, "unexpected_argument": true,
+	"invalid_tag": true, "invalid_archive": true, "invalid_archive_key": true, "unexpected_argument": true,
 	"invalid_body": true, "untrusted_backups": true, "unknown_archive": true,
 	"security_log_boundary_missing": true, "job_unavailable": true,
 	"write_in_progress": true, "unknown_action": true, "unknown_job": true,
@@ -49,12 +51,17 @@ var agentRefusals = map[string]bool{
 	"peer_forbidden": true, "authorization_busy": true, "invalid_authorization": true,
 	"writes_disabled": true, "alerts_not_configured": true,
 	"update_downgrade_refused": true, "running_version_unknown": true,
+	"update_requires_checkout": true, "update_requires_signers": true,
+	"update_requires_backup_key": true, "update_check_failed": true,
 }
 
 type serverActionRequest struct {
 	Tag     string `json:"tag,omitempty"`
 	Archive string `json:"archive,omitempty"`
-	StepUp  *struct {
+	// ArchiveKey opens one encrypted backup. It goes to the agent only: it is
+	// never an argument, so it cannot reach the audit log.
+	ArchiveKey string `json:"archive_key,omitempty"`
+	StepUp     *struct {
 		Handle    string          `json:"handle"`
 		Assertion json.RawMessage `json:"assertion"`
 	} `json:"stepup,omitempty"`
@@ -158,7 +165,8 @@ func (h *Handler) ServerAction(c *gin.Context) {
 		return
 	}
 	args, ok := serverActionArgs(action, req)
-	if !ok {
+	sealed := strings.HasSuffix(req.Archive, ".sealed")
+	if !ok || sealed != (req.ArchiveKey != "") || (sealed && !serverArchiveKey.MatchString(req.ArchiveKey)) {
 		deny(http.StatusBadRequest, "invalid_request")
 		return
 	}
@@ -182,7 +190,11 @@ func (h *Handler) ServerAction(c *gin.Context) {
 		return
 	}
 	detail["stepup"] = true
-	payload, err := json.Marshal(req.StepUp)
+	payload, err := json.Marshal(struct {
+		Handle     string          `json:"handle"`
+		Assertion  json.RawMessage `json:"assertion"`
+		ArchiveKey string          `json:"archive_key,omitempty"`
+	}{req.StepUp.Handle, req.StepUp.Assertion, req.ArchiveKey})
 	if err != nil {
 		deny(http.StatusInternalServerError, "internal_error")
 		return

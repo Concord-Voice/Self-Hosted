@@ -3,6 +3,7 @@ package media
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -13,11 +14,13 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 )
 
-// Orphan reclamation is restricted to per-upload UUID keys whose public/read
-// path requires a live media_files row: attachments and feedback screenshots.
-// Fixed-key avatars, banners and icons may outlive their uploader's row while
-// remaining referenced by another user or server; sweeping them would erase
-// live assets. A 24-hour age floor protects the PutObject-before-row window.
+// Orphan reclamation covers two kinds of object. Attachments, feedback
+// screenshots and emojis are orphans when no live row names them. Server and
+// group images sit under one fixed key and may outlive their uploader's row
+// while still in use, so for them the parent decides, never the row (see
+// sharedImages). Avatars and profile banners are never candidates: their own
+// reclaimer owns them. A 24-hour age floor protects the PutObject-before-row
+// window.
 // The attachment listing currently covers only the active attachment prefix;
 // a future prefix rename also needs its older prefixes listed (#1608).
 
@@ -132,11 +135,28 @@ type OrphanSweepResult struct {
 // but a batch in which EVERY delete failed is not a successful sweep and says so.
 func (r *OrphanReaper) SweepOrphans(ctx context.Context) (OrphanSweepResult, error) {
 	var res OrphanSweepResult
-	candidates, err := r.listCandidates(ctx)
-	if err != nil {
+	// The two halves are unrelated, so a failure in one does not stop the other.
+	if err := errors.Join(r.sweepUnclaimed(ctx, &res), r.sweepSharedImages(ctx, &res)); err != nil {
 		return res, err
 	}
-	res.Listed = len(candidates)
+	// This is the all-or-nothing case only. The partial case is caught by the
+	// WARN in the worker, not here -- returning an error on a partial failure
+	// would abort a sweep that is mostly working.
+	if res.Failed > 0 && res.Reaped == 0 {
+		return res, fmt.Errorf(
+			"every orphan delete failed (%d attempted); object-store reclaim is not working", res.Failed)
+	}
+	return res, nil
+}
+
+// sweepUnclaimed deletes the attachments, screenshots and emojis that no row
+// claims.
+func (r *OrphanReaper) sweepUnclaimed(ctx context.Context, res *OrphanSweepResult) error {
+	candidates, err := r.listCandidates(ctx)
+	if err != nil {
+		return err
+	}
+	res.Listed += len(candidates)
 
 	for start := 0; start < len(candidates); start += orphanClaimBatch {
 		end := min(start+orphanClaimBatch, len(candidates))
@@ -153,7 +173,7 @@ func (r *OrphanReaper) SweepOrphans(ctx context.Context) (OrphanSweepResult, err
 			// the worker logs this at Error every run -- but the message would
 			// not otherwise say that the tail of the bucket has been unreachable
 			// since the first occurrence, so it says it here.
-			return res, fmt.Errorf(
+			return fmt.Errorf(
 				"orphan sweep: claim check failed after %d of %d candidates; "+
 					"every key ordered after this batch is unreclaimed until it succeeds: %w",
 				start, len(candidates), err)
@@ -165,7 +185,7 @@ func (r *OrphanReaper) SweepOrphans(ctx context.Context) (OrphanSweepResult, err
 			// all-failed alarm below with "object-store reclaim is not working"
 			// -- an alertable line describing an orderly shutdown.
 			if ctx.Err() != nil {
-				return res, ctx.Err()
+				return ctx.Err()
 			}
 			if _, ok := claimed[key]; ok {
 				continue
@@ -181,16 +201,90 @@ func (r *OrphanReaper) SweepOrphans(ctx context.Context) (OrphanSweepResult, err
 		}
 	}
 
-	// `res.Failed == res.Orphaned` is implied by `res.Reaped == 0` (every orphan
-	// increments exactly one of the two), so this is the all-or-nothing case
-	// only. The partial case is caught by the WARN in the worker, not here --
-	// returning an error on a partial failure would abort a sweep that is
-	// mostly working.
-	if res.Orphaned > 0 && res.Reaped == 0 {
-		return res, fmt.Errorf(
-			"every orphan delete failed (%d attempted); object-store reclaim is not working", res.Failed)
+	return nil
+}
+
+// sharedImages are the server and group images, each under one fixed key. lock
+// reads whether the parent still shows the image and blocks an upload to the
+// key, which takes the same row FOR SHARE or stronger.
+var sharedImages = []struct{ prefix, lock string }{
+	{"server-icons/", `SELECT COALESCE(icon_url, '') <> '' FROM servers WHERE id = $1 FOR NO KEY UPDATE`},
+	{"server-banners/", `SELECT COALESCE(banner_url, '') <> '' FROM servers WHERE id = $1 FOR NO KEY UPDATE`},
+	{"dm-icons/", `SELECT COALESCE(icon_url, '') <> '' FROM dm_conversations WHERE id = $1 FOR NO KEY UPDATE`},
+}
+
+// sweepSharedImages deletes a server or group image that its parent no longer
+// shows, or whose parent is gone. The routes serve server images by key alone,
+// so one that a failed cleanup left behind would stay public.
+func (r *OrphanReaper) sweepSharedImages(ctx context.Context, res *OrphanSweepResult) error {
+	if r.backendArg() != nil {
+		return nil // these images are only ever on the legacy backend
 	}
-	return res, nil
+	for _, kind := range sharedImages {
+		objects, err := r.store.ListObjects(ctx, kind.prefix, time.Now().Add(-r.minAge))
+		if err != nil {
+			return err
+		}
+		res.Listed += len(objects)
+		for _, obj := range objects {
+			parent := strings.TrimPrefix(obj.Key, kind.prefix)
+			if !isCanonicalUUID(parent) {
+				continue
+			}
+			unused, err := r.reapSharedImage(ctx, kind.lock, parent, obj.Key)
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if err != nil {
+				// The storage error names the key, which holds a server or group ID.
+				r.log.Warn("orphan sweep: shared image left for the next sweep", "kind", kind.prefix,
+					"unused", unused, "timed_out", errors.Is(err, context.DeadlineExceeded))
+			}
+			res.countSharedImage(unused, err)
+		}
+	}
+	return nil
+}
+
+func (res *OrphanSweepResult) countSharedImage(unused bool, err error) {
+	if unused {
+		res.Orphaned++
+	}
+	if err != nil {
+		res.Failed++
+	} else if unused {
+		res.Reaped++
+	}
+}
+
+// reapSharedImage deletes one image under its parent's row lock and reports
+// whether it was unused. A new upload may wait for the client to set its URL,
+// so a record younger than minAge keeps the object.
+func (r *OrphanReaper) reapSharedImage(ctx context.Context, lock, parent, key string) (unused bool, err error) {
+	ctx, cancel := context.WithTimeout(ctx, tier1ErasureDeleteTimeout)
+	defer cancel()
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback() //nolint:errcheck // no effect after the commit
+	var keep bool
+	if err := tx.QueryRowContext(ctx, lock, parent).Scan(&keep); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return false, err
+	}
+	if !keep {
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM media_files WHERE storage_key = $1 AND deleted_at IS NULL
+			AND GREATEST(created_at, updated_at) > now() - make_interval(secs => $2))`, key, r.minAge.Seconds()).Scan(&keep); err != nil {
+			return false, err
+		}
+	}
+	if keep {
+		return false, nil
+	}
+	if err := CleanupObject(ctx, tx, r.store, key); err != nil {
+		return true, err
+	}
+	return true, tx.Commit()
 }
 
 func isRecognizedEmojiKey(key string) bool {

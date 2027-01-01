@@ -72,7 +72,7 @@ describe('jurisdictionPolicySchema', () => {
     [' https://verify.example.com/age ', false],
     ['http://verify.example.com/age', false],
     ['javascript:alert(1)', false],
-    ['https://user:pass@verify.example.com/age', false],
+    ['https://user:pass@verify.example.com/age', false], // pragma: allowlist secret; trufflehog:ignore -- synthetic URL fixture
     ['https://verify.example.com/age#frag', false],
     ['https://localhost/age', false],
     ['https://foo.localhost/age', false],

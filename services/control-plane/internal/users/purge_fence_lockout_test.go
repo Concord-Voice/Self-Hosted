@@ -73,7 +73,7 @@ func TestUpdatePrivacy_VerifiedDisableClearsTheCountAfterCommit(t *testing.T) {
 		keyCurrentPassword:        unmatchedValue,
 	})
 	require.Equal(t, http.StatusForbidden, w.Code, w.Body.String())
-	n, err := ts.Redis.Exists(ctx, "login_attempts:"+email).Result()
+	n, err := ts.Redis.Exists(ctx, "login_attempts:uid:"+user.ID).Result()
 	require.NoError(t, err)
 	require.Equal(t, int64(1), n, "the wrong guess is counted")
 
@@ -83,7 +83,7 @@ func TestUpdatePrivacy_VerifiedDisableClearsTheCountAfterCommit(t *testing.T) {
 		keyCurrentPassword:        testhelpers.TestAuthPlaintext,
 	})
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
-	n, err = ts.Redis.Exists(ctx, "login_attempts:"+email).Result()
+	n, err = ts.Redis.Exists(ctx, "login_attempts:uid:"+user.ID).Result()
 	require.NoError(t, err)
 	require.Zero(t, n, "a committed, verified disable resets the count")
 }

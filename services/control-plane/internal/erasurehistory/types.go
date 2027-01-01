@@ -8,6 +8,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/erasurejournal"
 	lf "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/loginfamily"
 	"github.com/google/uuid"
 )
@@ -158,6 +159,9 @@ type Contract struct {
 
 // Service coordinates the scoped erasure workflow using the supplied deployment adapters.
 type Service struct {
+	// Journal is absent in the disabled deployment. A legacy staged
+	// operation without an admission reservation cannot advance context or content work.
+	Journal   *erasurejournal.Journal
 	DB        *sql.DB
 	Contract  Contract
 	Authority Authority

@@ -95,6 +95,11 @@ guarded_ctl() {
     echo -e "${RED}guarded concord-ctl.sh is missing or not executable${NC}" >&2
     return 1
   fi
+  # Docker answers no question about a container whose ports it opens or closes,
+  # so a rebuild can block at its first check without output.
+  if [[ "${1:-}" == rebuild ]]; then
+    echo 'Checking the containers. This can take 10 minutes without output while Docker opens or closes the voice ports. Let it finish.'
+  fi
   ACTIVITY_HISTORY_CONTRACT_MODE=selfhost \
     COMPOSE_OVERRIDE=docker-compose.production.yml \
     COMPOSE_PROFILES=services \
@@ -278,13 +283,33 @@ Verbs:
                "checks":[{"name":...,"ok":bool}]}, plus "warnings":[name...]
                when there is one; reasons stay on stderr
   backup [--out DIR] [--json]
-               write a 0600 archive (database dump, bundled MinIO data, .env,
-               checksummed manifest) to DIR (default ./backups, mode 0700)
+               write an encrypted 0600 archive (database dump, bundled MinIO
+               data, .env, checksummed manifest) to DIR (default ./backups,
+               mode 0700). Refused until backup-key confirm has run. The
+               newest seven archives stay, and none for 30 days or more
+  backup-key init --export-dir DIR
+               as root: create the backup key. The private half goes only to
+               DIR, encrypted with a passphrase; move it off this server
+  backup-key confirm
+               as root, after the move: prove that you hold the private key,
+               take the first encrypted backup and start the hourly removal
+               of old archives. Run both again to replace the key
+  backup-open ARCHIVE
+               write the unencrypted .tar.gz beside ARCHIVE, to restore it
+               with an older release
+  configure-restore-user USER
+               root only, offline. Prepare the non-root startup account for
+               restore on a root-owned Host Agent installation.
   restore ARCHIVE --confirm [--json]
                run as root (sudo); it reads the database owner secret itself.
+               It asks for the archive key, which the machine with the private
+               backup key works out from the command that restore prints.
                verify the archive matches this release, storage mode and .env,
                stop the stack, restore the database (and bundled MinIO data),
                then run up and health
+  update --check
+               check the local checkout, release keys and backup key without
+               fetching a tag
   update --to TAG --confirm [--json]
                fetch TAG, verify its signature against release-signers (no key
                configured = every tag refused), back up, switch, then up + health
@@ -452,6 +477,15 @@ health_checks() {
     3) ;;
     *) health_record authority_delegation 1; rc=1 ;;
   esac
+  # Encrypted backups and their expiry (#868): warnings only.
+  local warning
+  # shellcheck source=selfhost-backup.sh
+  { declare -F _backup_health >/dev/null || source "$SCRIPT_DIR/selfhost-backup.sh"; } \
+    && while read -r warning; do
+      [[ -n "$warning" ]] || continue
+      HEALTH_WARNINGS+=("$warning")
+      echo "WARNING: $warning (see the backup and restore runbook)" >&2
+    done < <(_backup_health)
   return "$rc"
 }
 
@@ -609,6 +643,14 @@ require_db_roles_secrets() {
     && selfhost_db_roles_require "$SELFHOST_ENV_PATH"
 }
 
+# selfhost-backup owns the durable recovery quarantine and database probe. Load
+# it lazily so read-only verbs retain their existing no-environment behavior.
+require_erasure_recovery_gate() {
+  # shellcheck source=selfhost-backup.sh
+  { declare -F _erasure_recovery_refuse_quarantine >/dev/null || source "$SCRIPT_DIR/selfhost-backup.sh"; } \
+    && _erasure_recovery_refuse_quarantine
+}
+
 # ── Verb dispatch ──────────────────────────────────────────────────────
 
 # The operator remains unprivileged. Never launch a root process from up.
@@ -628,7 +670,7 @@ require_nats_credentials() {
 
 main() {
   case "${1:-}" in
-    up)         require_security_log_boundary && require_db_roles_secrets && require_nats_credentials && guarded_ctl rebuild && authority_lifecycle up ;;
+    up)         require_security_log_boundary && require_db_roles_secrets && require_erasure_recovery_gate && require_nats_credentials && guarded_ctl rebuild && authority_lifecycle up ;;
     activity-history-activate)
       shift
       guarded_ctl activity-history-activate "$@"
@@ -652,11 +694,17 @@ main() {
     status)     shift; verb_status "$@" ;;
     logs)       shift; verb_logs "$@" ;;
     health)     shift; verb_health "$@" ;;
-    backup|restore|update)
+    configure-restore-user)
+      [[ $# == 2 && -n "$2" ]] || { echo 'usage: configure-restore-user USER' >&2; return 1; }
+      python3 -I -B "$SCRIPT_DIR/selfhost-restore-user.py" "$PROJECT_ROOT" "$2" >/dev/null
+      ;;
+    backup|backup-key|backup-open|restore|update)
       # shellcheck source=selfhost-backup.sh
       source "$SCRIPT_DIR/selfhost-backup.sh" || return 1
       case "$1" in
         backup) shift; verb_backup "$@" ;;
+        backup-key) shift; verb_backup_key "$@" ;;
+        backup-open) shift; verb_backup_open "$@" ;;
         restore) shift; verb_restore "$@" ;;
         update)
           # shellcheck source=selfhost-update.sh

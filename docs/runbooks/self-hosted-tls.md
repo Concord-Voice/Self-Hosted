@@ -96,7 +96,9 @@ provisioner; public installer commands do not select it.
 
 **Preconditions:** DNS A records for the apex and the `api.`, `media.`, and
 `turn.` subdomains must resolve to this host. The nginx server must serve
-`/var/www/html` on port 80 for the ACME webroot challenge. Run
+`/var/www/html` on port 80 for the ACME webroot challenge. The default site of
+the Ubuntu package does this once nginx runs: `sudo systemctl enable --now nginx`.
+Run
 `sudo ufw allow 80,443/tcp` first. It matters here, because host nginx sits on
 the `INPUT` path, which UFW controls. See the quickstart's
 [Firewall (UFW)](selfhost-quickstart.md#firewall-ufw) section.
@@ -113,9 +115,20 @@ fix the reported hook problem and rerun the
 same `letsencrypt` command; issuance did not complete. After delivery, install and
 validate the rendered nginx vhost, then reload nginx before starting the stack.
 
-**Renewal:** automatic. certbot installs a systemd timer. The required copy hook
-delivers this selected lineage on renewal; unrelated lineages leave Concord
-certificates and services untouched.
+**Renewal:** automatic while certbot's systemd timer is active. The timer can be
+disabled on a host, and then the certificate expires. Turn it on and check it after
+issuance:
+
+```bash
+sudo systemctl enable --now certbot.timer
+systemctl list-timers --all | grep certbot
+sudo certbot renew --dry-run
+```
+
+The second command must show a next run time. The first applies to the Ubuntu
+package. For a snap installation, enable `snap.certbot.renew.timer` instead. The
+required copy hook delivers this selected lineage on renewal; unrelated lineages
+leave Concord certificates and services untouched.
 
 ### `local`: self-signed for LAN / homelab
 

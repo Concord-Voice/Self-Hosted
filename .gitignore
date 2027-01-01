@@ -81,6 +81,7 @@ pnpm-lock.yaml
 # Build Outputs
 dist/
 dist-setup/
+dist-recovery/
 build/
 !client/desktop/build/
 !client/desktop/tests/unit/build/
@@ -312,6 +313,7 @@ graphify-out/*
 /backups/
 # An interrupted restore can leave its staged .env copy behind.
 /.env.restore.*
+/.concord-erasure-recovery-quarantine*
 
 # A stray `go build ./cmd/concord-agent` output.
 services/control-plane/concord-agent

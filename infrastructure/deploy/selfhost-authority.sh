@@ -48,6 +48,8 @@ readonly AUTHORITY_MIN_PASSPHRASE=12
 # ceremony tool's `version` prints it as contract=v1r2; init writes it to
 # public/contract-rev, and upgrade-contract writes it there last.
 readonly AUTHORITY_CONTRACT_REV=2
+# _authority_realm's statement; internal/database's tests run it as it is here.
+readonly AUTHORITY_REALM_SQL='INSERT INTO authority_realms (realm_id) SELECT CASE WHEN EXISTS (SELECT 1 FROM authority_realms a WHERE a.realm_id = s.credential_realm) THEN gen_random_uuid() ELSE s.credential_realm END FROM server_identity s RETURNING realm_id'
 
 # _authority_warn prints and succeeds, for a message with more steps after it:
 # concord-selfhost runs under set -e, so a failing step would stop them.
@@ -206,6 +208,30 @@ _authority_cp_accounts() {
   compose exec -T postgres psql -U concord -d concord -v ON_ERROR_STOP=1 -At -c 'SELECT count(*) FROM users'
 }
 
+# _authority_realm — records and prints the realm of a new authority: the
+# server id that split credentials carry (server_identity), or a random one if
+# an authority here has used that already, because its root keys were others.
+# One statement, before the authority starts, so a setup that fails later never
+# gives its realm to another one. Prints nothing before the control plane has
+# stored its server id, and fails while the database lacks either table.
+_authority_realm() {
+  compose exec -T postgres psql -U concord -d concord -v ON_ERROR_STOP=1 -qAt -c "$AUTHORITY_REALM_SQL"
+}
+
+# _authority_realm_ready — whether _authority_realm can run: both tables are
+# there and the control plane has stored its server id. Changes nothing.
+_authority_realm_ready() {
+  [[ "$(compose exec -T postgres psql -U concord -d concord -v ON_ERROR_STOP=1 -qAt \
+    -c 'SELECT count(*) FROM server_identity WHERE (SELECT count(*) FROM authority_realms) >= 0')" == 1 ]]
+}
+
+# _authority_note_realm REALM — records the realm of the authority on this
+# host, which a database restored from an older backup may have lost.
+_authority_note_realm() {
+  compose exec -T postgres psql -U concord -d concord -v ON_ERROR_STOP=1 -qAt \
+    -c "INSERT INTO authority_realms (realm_id) VALUES ('$1') ON CONFLICT DO NOTHING"
+}
+
 # _authority_safe_dir DIR — refuses unless DIR has no symlink in its path and
 # only root, or the user running init, can change DIR or any directory above
 # it. Otherwise another user could swap a path init later writes or runs.
@@ -312,6 +338,8 @@ _authority_init() {
     || { _authority_fail "cannot count the control plane's accounts: start the stack with concord-selfhost up"; return 1; }
   [[ "$verb" == upgrade ]] || (( accounts == 0 )) \
     || { _authority_fail "the control plane has $accounts accounts; init only sets up an authority on an install with none: use concord-selfhost authority upgrade"; return 1; }
+  _authority_realm_ready \
+    || { _authority_fail "the control plane's database has no server id yet: start this release's control plane once with concord-selfhost up"; return 1; }
 
   local pass
   pass="$(_authority_passphrase)" || return 1
@@ -326,7 +354,7 @@ _authority_init() {
   # final mode afterwards, never readable by others in between.
   ( umask 077 && _authority_init_keys "$dir" "$export_dir" "$pass" "$verb" ) \
     || {
-      _authority_warn "$verb stopped. Before running it again, remove $dir, any recovery-*.p8 in $export_dir (they belong to this failed realm), and what init started:"
+      _authority_warn "$verb stopped. Before running it again, remove $dir, any recovery-*.p8 in $export_dir (they belong to this failed realm), and what init started. The realm of a failed setup is not used again, so the next one may take a new realm:"
       printf '  docker compose --project-directory %q --project-name %q --env-file %q -f %q --profile authority-owner down -v\n' \
         "$PROJECT_ROOT" "$SELFHOST_STORAGE_PROJECT_NAME" "$PROJECT_ROOT/.env" "$PROJECT_ROOT/docker-compose.authority.yml" >&2
       return 1
@@ -370,7 +398,8 @@ _authority_init_keys() {
   _authority_secret "$dir/secrets/owner-pgpass" "$AUTHORITY_APP_UID" "localhost:*:authority:authority_owner:$owner_pw"$'\n' || return 1
 
   echo "Signing the first delegation..."
-  realm="$(python3 -c 'import uuid; print(uuid.uuid4())')" || return 1
+  realm="$(_authority_realm)" && [[ "$realm" =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]] \
+    || { _authority_fail "cannot take a realm from the control plane's database"; return 1; }
   printf '{"realm_id":"%s","primary_a":"%s","primary_b":"%s","recovery_a":"%s","recovery_b":"%s"}\n' \
     "$realm" "$pa" "$pb" "$ra" "$rb" >"$dir/ceremony/anchors.json" || return 1
   anchors_sha="$("$tool" make-anchors --spec "$dir/ceremony/anchors.json" --out "$dir/public/anchors" | sed -n 's/^sha384=//p')"
@@ -509,6 +538,8 @@ _authority_lifecycle() {
         _authority_fail "$dir/public/contract-rev is missing, so the authority is left alone: it was set up on 0.4.x, and this release cannot start it on those files. As root, run concord-selfhost authority upgrade-contract, then concord-selfhost authority renew (docs/self-hosting/authority-contract-upgrade.md)"
         return 1
       }
+      _authority_note_realm "$realm" \
+        || _authority_warn "cannot record realm $realm in the control plane's database; run concord-selfhost up again before you set up another authority"
       echo "Updating the account-key authority..."
       _authority_compose build authority || { _authority_fail 'cannot build the authority image'; return 1; }
       _authority_compose stop authority || { _authority_fail 'cannot stop the authority'; return 1; }

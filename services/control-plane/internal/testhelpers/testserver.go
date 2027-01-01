@@ -21,6 +21,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/activepresence"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/api"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/auth"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/database"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dmblock"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/loginfamily"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/phoneverify"
@@ -193,6 +194,10 @@ func setupTestServerWithSMTP(t *testing.T, routerDB *sql.DB, phoneProvider phone
 
 	db, dbCleanup := SetupTestDB(t)
 	redisClient, redisCleanup := SetupTestRedis(t)
+	// cmd/server makes the identity at boot, before the router.
+	if _, err := database.EnsureServerIdentity(t.Context(), db, ""); err != nil {
+		t.Fatalf("testhelpers: server identity: %v", err)
+	}
 
 	natsURL, busKeys := RouterBus(t)
 	cfg := &config.Config{
@@ -203,6 +208,7 @@ func setupTestServerWithSMTP(t *testing.T, routerDB *sql.DB, phoneProvider phone
 		JWTSecret:                        TestJWTSecret,
 		AllowedOrigins:                   []string{"*"},
 		InstanceType:                     os.Getenv("INSTANCE_TYPE"),
+		EmailPolicy:                      os.Getenv("EMAIL_POLICY"),
 		MFAEncryptionKey:                 "0000000000000000000000000000000000000000000000000000000000000000",
 		MFAEncryptionKeyVersion:          1,
 		WebAuthnRPID:                     "localhost",
@@ -218,6 +224,8 @@ func setupTestServerWithSMTP(t *testing.T, routerDB *sql.DB, phoneProvider phone
 		// immediately on an empty minimum, so those suites' greenness carried no
 		// information about the gate. A test opts in with t.Setenv.
 		ClientMinVersion: os.Getenv("TEST_CLIENT_MIN_VERSION"),
+		// Off by default, as in production. A test opts in with t.Setenv.
+		AccountRecoveryWindow: os.Getenv("TEST_ACCOUNT_RECOVERY_WINDOW") == "true",
 		// Empty by default, so the directory admin routes answer 503.
 		DirectoryAdminToken: os.Getenv("TEST_DIRECTORY_ADMIN_TOKEN"),
 	}
@@ -375,6 +383,14 @@ func (ts *TestServer) insertE2EEKeys(t *testing.T, userID string) {
 	)
 	if err != nil {
 		t.Fatalf("testhelpers: failed to create public key: %v", err)
+	}
+}
+
+// setPublicKey replaces the fixture public key of a user.
+func (ts *TestServer) setPublicKey(t *testing.T, userID string, spki []byte) {
+	t.Helper()
+	if _, err := ts.DB.Exec(`UPDATE public_keys SET public_key = $1 WHERE user_id = $2`, spki, userID); err != nil {
+		t.Fatalf("testhelpers: store public key: %v", err)
 	}
 }
 

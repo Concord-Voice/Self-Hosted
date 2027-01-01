@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -18,7 +19,7 @@ import (
 )
 
 const (
-	testJobID               = "0123456789abcdef0123456789abcdef"
+	testJobID               = "0123456789abcdef0123456789abcdef" // pragma: allowlist secret
 	testAuthorizationHandle = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
 )
 
@@ -357,6 +358,10 @@ func TestServerStepUpBeginPassesAgentRefusalsThrough(t *testing.T) {
 		{http.StatusTooManyRequests, "backup_rate_limited", AuditFailure},
 		{http.StatusConflict, "update_downgrade_refused", AuditFailure},
 		{http.StatusConflict, "running_version_unknown", AuditFailure},
+		{http.StatusConflict, "update_requires_checkout", AuditFailure},
+		{http.StatusConflict, "update_requires_signers", AuditFailure},
+		{http.StatusConflict, "update_requires_backup_key", AuditFailure},
+		{http.StatusConflict, "update_check_failed", AuditFailure},
 	} {
 		t.Run(tc.code, func(t *testing.T) {
 			sock, calls := recordingAgent(t, tc.status, `{"error":"`+tc.code+`"}`)
@@ -524,5 +529,47 @@ func TestDecodeStrictRefusesTrailingData(t *testing.T) {
 		if err := decode(body); err == nil {
 			t.Errorf("body %q was accepted", body)
 		}
+	}
+}
+
+func TestEncryptedRestoreSendsTheKeyToTheAgentAndNotToTheAudit(t *testing.T) {
+	const archive = "concord-backup-20261106T071500Z.tar.gz.sealed"
+	key := strings.Repeat("ab", 32)
+	var bodies []string
+	sock := fakeAgent(t, func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		bodies = append(bodies, string(body))
+		if r.URL.Path == "/v1/authorizations" {
+			_, _ = w.Write([]byte(`{"handle":"` + testAuthorizationHandle + `","options":{"challenge":"agent-bound"}}`))
+			return
+		}
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = w.Write([]byte(`{"id":"` + testJobID + `","action":"restore","state":"running"}`))
+	})
+	audit := &fakeAudit{}
+	r := writeEngine(sock, audit)
+	stepUp := `"stepup":{"handle":"` + testAuthorizationHandle + `","assertion":{}}`
+	for _, body := range []string{
+		`{"archive":"` + archive + `",` + stepUp + `}`,
+		`{"archive":"` + archive + `","archive_key":"short",` + stepUp + `}`,
+		`{"archive":"` + strings.TrimSuffix(archive, ".sealed") + `","archive_key":"` + key + `",` + stepUp + `}`,
+	} {
+		if rec := send(r, "/server/actions/restore", body); rec.Code != http.StatusBadRequest {
+			t.Fatalf("%s: %d %s", body, rec.Code, rec.Body)
+		}
+	}
+	if rec := send(r, "/server/stepup", `{"action":"restore","archive":"`+archive+`"}`); rec.Code != http.StatusOK {
+		t.Fatalf("begin: %d %s", rec.Code, rec.Body)
+	}
+	rec := send(r, "/server/actions/restore", `{"archive":"`+archive+`","archive_key":"`+key+`",`+stepUp+`}`)
+	if rec.Code != http.StatusAccepted || strings.Contains(rec.Body.String(), key) {
+		t.Fatalf("restore: %d %s", rec.Code, rec.Body)
+	}
+	if len(bodies) != 2 || strings.Contains(bodies[0], key) ||
+		bodies[1] != `{"handle":"`+testAuthorizationHandle+`","assertion":{},"archive_key":"`+key+`"}` {
+		t.Fatalf("agent got %q", bodies)
+	}
+	if events := fmt.Sprintf("%+v", audit.events); strings.Contains(events, key) || !strings.Contains(events, archive) {
+		t.Fatalf("audit: %s", events)
 	}
 }

@@ -500,10 +500,12 @@ func (h *Handler) preparePutVanityTx(
 	if hasOwn && ownRow.slug.Valid {
 		oldSlug = ownRow.slug.String
 	}
-	if err := checkAndClearHoldbacksTx(ctx, tx, serverID, targetSlug, oldSlug, now); err != nil {
+	// Invites first. SweepEnded turns a deleted invite into a reservation in one
+	// commit, so a code that is no longer an invite is already reserved.
+	if err := checkRandomInviteDisjointTx(ctx, tx, targetSlug); err != nil {
 		return vanityInviteRow{}, false, err
 	}
-	if err := checkRandomInviteDisjointTx(ctx, tx, targetSlug); err != nil {
+	if err := checkAndClearHoldbacksTx(ctx, tx, serverID, targetSlug, oldSlug, now); err != nil {
 		return vanityInviteRow{}, false, err
 	}
 	if oldSlug != "" {

@@ -2,6 +2,7 @@ package mfa
 
 import (
 	"context"
+	"crypto/subtle"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -26,6 +27,7 @@ type phoneCheckRequest struct {
 	sessionID       string
 	operationID     string
 	code            string
+	approvedHash    string // PhoneTOTPRotateCheck.ApprovedCodeHash
 	purpose         PhoneOperationPurpose
 }
 
@@ -52,7 +54,7 @@ func (p *PhoneOperations) CheckEnrollment(ctx context.Context, r PhoneEnrollment
 
 // CheckChallenge checks the verification pinned to the signed continuation.
 func (p *PhoneOperations) CheckChallenge(ctx context.Context, r PhoneChallengeCheck) (PhoneProof, error) {
-	if r.ChallengeJTI == "" || (r.Purpose != PhonePurposeLogin && r.Purpose != PhonePurposeRecovery) {
+	if r.ChallengeJTI == "" || (r.Purpose != PhonePurposeLogin && r.Purpose != PhonePurposeRecovery && r.Purpose != PhonePurposeSecondaryMFA) {
 		return PhoneProof{}, ErrPhoneMFAInvalid
 	}
 	return p.check(ctx, phoneCheckRequest{
@@ -61,7 +63,37 @@ func (p *PhoneOperations) CheckChallenge(ctx context.Context, r PhoneChallengeCh
 		challengeJTI:    r.ChallengeJTI,
 		credentialEpoch: r.CredentialEpoch,
 		code:            r.Code,
+		approvedHash:    r.ApprovedCodeHash,
 	})
+}
+
+// ApproveTOTPRotate verifies a sole-TOTP rotation phone code in the caller's
+// login family, leaving the operation in state 'approved'. The caller consumes
+// the proof atomically inside its locked password-verified transaction via
+// ConsumeTOTPRotateTx so a wrong password never burns a valid phone approval.
+func (p *PhoneOperations) ApproveTOTPRotate(ctx context.Context, r PhoneTOTPRotateCheck) (PhoneProof, error) {
+	if r.UserID == "" || r.LoginFamily == "" || r.ChallengeJTI == "" {
+		return PhoneProof{}, ErrPhoneMFAInvalid
+	}
+	return p.check(ctx, phoneCheckRequest{
+		userID:          r.UserID,
+		purpose:         PhonePurposeTOTPRotate,
+		challengeJTI:    r.ChallengeJTI,
+		credentialEpoch: r.CredentialEpoch,
+		sessionID:       r.LoginFamily,
+		code:            r.Code,
+		approvedHash:    r.ApprovedCodeHash,
+	})
+}
+
+// ConsumeTOTPRotateTx spends an approved sole-TOTP rotation phone operation of
+// this login family inside the caller's transaction, under the same checks as a
+// sign-in, and frees the number for the next code.
+func (p *PhoneOperations) ConsumeTOTPRotateTx(ctx context.Context, tx *sql.Tx, proof PhoneProof, loginFamily string) error {
+	if loginFamily == "" || proof.Purpose != PhonePurposeTOTPRotate {
+		return ErrPhoneMFAInvalid
+	}
+	return p.consumeProofTx(ctx, tx, proof, loginFamily)
 }
 
 // A missing pending operation is the only point where a saved approval may
@@ -72,9 +104,33 @@ func (p *PhoneOperations) noPendingCheckTx(ctx context.Context, tx *sql.Tx, requ
 		return PhoneProof{}, errNoPendingEnrollment
 	case PhonePurposeRecovery:
 		return p.approvedRecoveryTx(ctx, tx, request)
+	case PhonePurposeTOTPRotate:
+		return p.approvedTOTPRotateTx(ctx, tx, request)
 	default:
 		return PhoneProof{}, ErrPhoneMFAInvalid
 	}
+}
+
+// approvedTOTPRotateTx resumes an approval that this login family earned and
+// has not used, because the rotation's own transaction refused after it. The
+// provider judges a code only once, so it cannot be asked again: the code must
+// be the one it approved. The caller has verified the password, and the approval
+// still expires with its operation.
+func (p *PhoneOperations) approvedTOTPRotateTx(ctx context.Context, tx *sql.Tx, r phoneCheckRequest) (PhoneProof, error) {
+	if r.approvedHash == "" || subtle.ConstantTimeCompare([]byte(r.approvedHash), []byte(sha256Hex(r.code))) != 1 {
+		return PhoneProof{}, ErrPhoneMFAInvalid
+	}
+	proof := PhoneProof{UserID: r.userID, Purpose: r.purpose, ChallengeJTI: r.challengeJTI, CredentialEpoch: r.credentialEpoch}
+	err := tx.QueryRowContext(ctx, `SELECT operation_id, factor_id, factor_revision
+		FROM public.phone_mfa_operations
+		WHERE user_id=$1 AND purpose=$2 AND challenge_jti=$3 AND credential_epoch=$4 AND provider_generation=$5
+			AND auth_session_id=$6 AND state='approved' AND dispatch_state='completed' AND expires_at>clock_timestamp()`,
+		r.userID, r.purpose, r.challengeJTI, r.credentialEpoch, p.generationID, r.sessionID).
+		Scan(&proof.OperationID, &proof.FactorID, &proof.FactorRevision)
+	if err != nil {
+		return PhoneProof{}, phoneLookupErr(err)
+	}
+	return proof, nil
 }
 
 func (p *PhoneOperations) check(ctx context.Context, request phoneCheckRequest) (PhoneProof, error) {
@@ -142,7 +198,10 @@ SELECT o.operation_id, COALESCE(o.factor_id::text, ''), o.factor_revision::text,
 	if err != nil {
 		return PhoneProof{}, fmt.Errorf("open phone verification destination: %w", err)
 	}
-	if err := p.charge(ctx, "check", request.userID, digest); err != nil {
+	// Bounded like a send: this runs under the account lock.
+	limitCtx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	if err := p.charge(limitCtx, "check", request.userID, digest); err != nil {
 		return PhoneProof{}, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -206,7 +265,7 @@ func (p *PhoneOperations) lockCheckOwnerTx(ctx context.Context, tx *sql.Tx, requ
 // runReservedCheck starts after the reservation commits. No transaction
 // spans provider I/O. A late approval cannot establish a local proof.
 func (p *PhoneOperations) runReservedCheck(ctx context.Context, deadline time.Time, candidate pendingPhoneCheckResult, request phoneverify.CheckRequest) (PhoneProof, error) {
-	netCtx, cancel := context.WithDeadline(ctx, deadline)
+	netCtx, cancel := context.WithDeadline(context.WithoutCancel(ctx), deadline)
 	var result phoneverify.CheckResult
 	checkErr := netCtx.Err()
 	if checkErr == nil {
@@ -270,10 +329,17 @@ func (p *PhoneOperations) recordCheckResult(ctx context.Context, candidate pendi
 	if err := p.approveCheckTx(ctx, tx, candidate); err != nil {
 		return PhoneProof{}, err
 	}
-	if err := tx.Commit(); err != nil {
+	if err := tx.Commit(); err != nil && !p.approvalRecorded(ctx, candidate) {
 		return PhoneProof{}, fmt.Errorf("commit approved phone check: %w", err)
 	}
 	return candidate.PhoneProof, nil
+}
+
+// approvalRecorded is rotationApplied for an approved check.
+func (p *PhoneOperations) approvalRecorded(ctx context.Context, candidate pendingPhoneCheckResult) bool {
+	var recorded bool
+	err := readAfterLostCommit(ctx, p.db, &recorded, `SELECT state='approved' FROM public.phone_mfa_operations WHERE operation_id=$1 AND dispatch_generation=$2 FOR SHARE`, candidate.OperationID, candidate.dispatchID)
+	return err == nil && recorded
 }
 
 func (p *PhoneOperations) approveCheckTx(ctx context.Context, tx *sql.Tx, candidate pendingPhoneCheckResult) error {

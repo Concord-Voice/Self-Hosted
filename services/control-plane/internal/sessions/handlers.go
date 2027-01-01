@@ -6,9 +6,8 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"net"
 	"net/http"
-	"strings"
+	"net/netip"
 	"time"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/auth"
@@ -90,28 +89,21 @@ const (
 // maskIPAddress masks the last octet of an IPv4 address (e.g., "192.168.1.x")
 // or the last 80 bits of an IPv6 address (keeping the /48 prefix).
 // This minimizes PII exposure in API responses while still being useful for session identification.
+// It reads only that prefix: reduceSignalsSQL stores no more of a revoked session's address.
 func maskIPAddress(ip string) string {
-	parsed := net.ParseIP(ip)
-	if parsed == nil {
+	addr, err := netip.ParseAddr(ip)
+	if err != nil {
 		return "unknown"
 	}
-
-	if parsed.To4() != nil {
-		// IPv4: mask last octet
-		parts := strings.Split(ip, ".")
-		if len(parts) == 4 {
-			parts[3] = "x"
-			return strings.Join(parts, ".")
-		}
+	if addr = addr.Unmap(); addr.Is4() {
+		b := addr.As4()
+		return fmt.Sprintf("%d.%d.%d.x", b[0], b[1], b[2])
 	}
-
-	// IPv6: keep first 3 groups (/48), mask rest
-	parts := strings.Split(ip, ":")
-	if len(parts) > 3 {
-		return strings.Join(parts[:3], ":") + "::x"
+	network := netip.PrefixFrom(addr.WithZone(""), 48).Masked().Addr()
+	if network.IsUnspecified() {
+		return "unknown"
 	}
-
-	return "unknown"
+	return network.String() + "x"
 }
 
 // Handler handles session-related requests for managing user authentication sessions.
@@ -266,11 +258,11 @@ func (h *Handler) getUserRevocationMode(ctx context.Context, userID string) stri
 // auth.ErrAccountLocked while the account is locked; any other error is a
 // lookup, Redis or hash fault and carries no credential.
 func (h *Handler) verifyUserPassword(ctx context.Context, userID, password string) (bool, error) {
-	var email, passwordHash string
-	if err := h.db.QueryRowContext(ctx, `SELECT email, password_hash FROM users WHERE id = $1`, userID).Scan(&email, &passwordHash); err != nil {
+	var passwordHash string
+	if err := h.db.QueryRowContext(ctx, `SELECT password_hash FROM users WHERE id = $1`, userID).Scan(&passwordHash); err != nil {
 		return false, fmt.Errorf("failed to fetch password hash: %w", err)
 	}
-	match, err := auth.VerifyPasswordWithLockout(ctx, h.redis, email, password, passwordHash)
+	match, err := auth.VerifyPasswordWithLockout(ctx, h.redis, auth.CanonicalUserLockoutKey(userID), password, passwordHash)
 	if err != nil {
 		return false, fmt.Errorf("password verification error: %w", err)
 	}
@@ -375,10 +367,10 @@ func (h *Handler) fetchPastSessions(uid string) ([]gin.H, error) {
 		`SELECT id, COALESCE(device_name, ''), COALESCE(host(ip_address), ''), COALESCE(user_agent, ''),
 		        created_at, last_used_at, revoked_at
 		 FROM refresh_tokens
-		 WHERE user_id = $1 AND revoked_at IS NOT NULL AND revoked_at > NOW() - INTERVAL '30 days'
+		 WHERE user_id = $1 AND revoked_at IS NOT NULL AND revoked_at > NOW() - make_interval(secs => $2)
 		 ORDER BY revoked_at DESC
 		 LIMIT 10`,
-		uid,
+		uid, pastSessionView.Seconds(),
 	)
 	if err != nil {
 		h.log.Error("Failed to fetch past sessions", "error", err)

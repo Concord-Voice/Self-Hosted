@@ -1,10 +1,66 @@
 # Self-host backup and restore
 
-`concord-selfhost backup` and `concord-selfhost restore` save and recover one self-hosted instance. Run both from the repository root. Run `backup` as the user who runs `concord-selfhost up`. Run `restore` as root, for example `sudo ./infrastructure/deploy/concord-selfhost restore ARCHIVE --confirm`, for every archive, including one taken before an update. Restore reads the database owner password from its root-only secret file under `/etc/concord-db/secrets` itself; the password is never on the command line and never printed. A `restore` that does not run as root changes nothing and prints the exact `sudo` line to run. Restore starts the stack again with `up` and `health` as the owner of `infrastructure/deploy`, not as root, so files they create stay owned by that user. That owner must be the user who runs `concord-selfhost up`. If the directory is owned by root, or its owner has no user account, restore refuses before it changes anything; give the directory to that user and run restore again.
+`concord-selfhost backup` saves one self-hosted instance. `concord-selfhost restore` recovers one instance. Run both commands from the repository root.
+
+For a standalone checkout, run `backup` as the deployment user. For a root-owned Host Agent installation, use the console to create the backup. Run a command-line restore as root.
+
+```bash
+sudo ./infrastructure/deploy/concord-selfhost restore ARCHIVE --confirm
+```
+
+Restore reads the database owner password from its root-only secret file. The password is not on the command line. The command does not print the password. A non-root restore changes nothing. It prints the required `sudo` command.
+
+> **Root-owned Host Agent installations:** Configure the deployment user before the first restore. Root runs privileged restore steps. It runs `up` and `health` as the configured deployment user. Do not transfer ownership of the wrapper or release files to fix a restore refusal.
+
+> **Backups need a key.** Until you [set up the backup key](#set-up-the-backup-key), `backup` and `update` are refused and `health` warns `backup_key_missing`. Every backup is deleted before it is 30 days old, even if it is the only one.
+
+## Set up the backup key
+
+Backups are encrypted to an RSA-4096 key. The server keeps only the public half. Do this once on every server, after you install a release that has `backup-key` and no longer expect to return to the older release.
+
+1. Create the key as root. Choose an existing directory (not a link) that only its owner can write, and a passphrase of at least 12 characters.
+
+   ```bash
+   sudo ./infrastructure/deploy/concord-selfhost backup-key init --export-dir DIR
+   ```
+
+2. Move the file that `init` names, `DIR/concord-backup-<key>.pem`, to another machine and delete it from the server. Every key has its own file name, and the restore command names the one that it needs. The file belongs to root: to copy it with your own account, first run `sudo chown "$USER"` on it. Keep a second copy of the file and its passphrase somewhere safe. **Without them, nobody can open a backup.**
+3. **`confirm` deletes old backups at once.** It keeps the newest seven in `./backups` and removes any that are 30 days old. First copy an older archive that you still need to another machine, and delete that copy by its own 30-day limit.
+4. Confirm the key. The server must be running and must use systemd. The command prints a line to run on the machine that holds the private key, which needs OpenSSL 3. The `openssl` that comes with macOS cannot open the key file: there, first run `brew install openssl@3 && export PATH="$(brew --prefix openssl@3)/bin:$PATH"` in the same terminal. Type the code that it returns: 32 characters, `0-9` and `a-f`. The other machine's prompt can follow the code on the same line; do not copy it.
+
+   ```bash
+   sudo ./infrastructure/deploy/concord-selfhost backup-key confirm
+   ```
+
+`confirm` takes a first encrypted backup into `./backups`, which also encrypts the older `.tar.gz` archives in that directory with their original dates. It then turns on `concord-backup-expiry.timer`. If the backup fails, the timer is not turned on. Fix the cause and run `confirm` again.
+
+To replace the key, run both commands again. Backups use the old key until the new one is confirmed. Keep the old private key for 30 days, because older archives still need it. Run `confirm` again after you move the installation or change the owner of `infrastructure/deploy`. After a move, first create the old `backups` directory again, empty, with mode `0700` and the same owner. You can remove it after the next hourly pass. If root owns `infrastructure/deploy`, every directory above it must belong to root too, because the timer then runs as root.
+
+## When backups are deleted
+
+- A successful backup keeps the newest seven archives in its directory and deletes older ones, after it has read the new file back. Each `update` attempt takes one too, so copy the backup from before a failed update elsewhere if you retry several times. Archives for a replaced key do not count and stay until their own limit. It prints how many it deleted. To keep a longer history, give each series its own `--out` directory.
+- The timer runs every hour, and at boot after a missed run. It deletes an archive that is within two hours of 30 days from its capture, even the last one. A new name, a copy or a new file time does not change that date.
+- The timer checks `./backups` and every directory that `--out` has used since this release. Delete older archives in other directories yourself. The timer cannot see copies on other machines or on a disk that is not mounted. Each file shows its own limit: `sed -n 2p ARCHIVE` prints `expires_at`. Delete off-host copies by then.
+- The timer changes nothing in a directory that another account owns or can write to. It reports that directory as missing.
+- A damaged archive with no usable date moves to `quarantine/` in the same directory and is deleted seven days later. Files that are not Concord backups stay. An archive from a time when the clock was days ahead goes there too, and you can restore it until then.
+- To set an earlier limit, create `/etc/concord-backup/cutoffs` as root with mode `0644`. Both settings are optional: `{"max_age_days":14,"captured_before":[{"time":"2027-01-05T00:00:00Z","gone_by":"2027-01-10T00:00:00Z"}]}`. The second one removes every archive captured before `time` by `gone_by`.
+
+Deleting a file does not remove it from disk snapshots or from flash storage. Use an encrypted disk, and let snapshots expire within the same 30 days.
+
+`health` shows these warnings. They never make `health` fail. Run it as root or as the owner of `infrastructure/deploy`: another account cannot read the state and always sees `backup_expiry_failed`. This includes the `health` that a restore runs on a root-owned installation.
+
+| Warning | What to do |
+|---|---|
+| `backup_key_missing` | [Set up the backup key](#set-up-the-backup-key). |
+| `backup_expiry_failed` | No complete pass in the last three hours. Run `systemctl status concord-backup-expiry.service`. If you deleted a directory that still held backups, create it again, empty and with mode `0700`. You can remove it after the next hourly pass. Without that, the warning ends when the last of those backups had to be gone. If the server clock was ahead for a time and is right now, delete `/var/lib/concord-backup/status.json`; until then, backup, restore and the timer refuse to run. |
+| `backup_review_needed` | An unencrypted, damaged or missing backup was found. Delete a `backup-open` copy that you no longer need. |
+| `backup_coverage_ending` | The newest backup that the current key opens expires within seven days, or there is none. Take a backup. |
+
+The state is in `/var/lib/concord-backup`. `status.json` holds counts and times, and no names or keys.
 
 ## What a backup holds
 
-`concord-selfhost backup [--out DIR] [--json]` writes `concord-backup-<UTC time>.tar.gz` with mode `0600` into `DIR`. The default `DIR` is `./backups`. A `DIR` that does not exist is created with mode `0700`. An existing `DIR` must already be owned by the same user with mode `0700`; the command refuses any other directory and never changes its mode. The archive contains:
+`concord-selfhost backup [--out DIR] [--json]` writes `concord-backup-<UTC time>.tar.gz.sealed` with mode `0600` into `DIR`. Run it as the owner of `infrastructure/deploy`. The default `DIR` is `./backups`. A `DIR` that does not exist is created with mode `0700`. An existing `DIR` must already be owned by the same user with mode `0700`; the command refuses any other directory and never changes its mode. When root runs the backup, every parent of `DIR` must also belong to root and be closed to other accounts. FAT and exFAT disks are not supported. The working copies are encrypted too, with a key that exists only in memory. The archive contains:
 
 | Part | Content |
 |---|---|
@@ -13,7 +69,7 @@
 | `env` | The root `.env`, **including every secret**. Restore compares every value except `JWT_SECRET`, which it replaces. |
 | `manifest.json` | Schema, release, storage mode, creation time, and a SHA-256 for each part |
 
-Treat the archive like the `.env` it contains: copy it off the host to encrypted storage, and never commit it. `/backups/` is git-ignored.
+Copy the archive off the host, away from the private key, and never commit it. The command reads each file back, which shows that it is complete. Only a restore shows that the database loads. `/backups/` is git-ignored.
 
 During a live backup, MinIO is copied without pausing the stack. Use a maintenance window to capture a coordinated recovery set for a new host or a release downgrade.
 
@@ -46,47 +102,120 @@ With `--json`, stdout carries `{"schema":1,"ok":true,"archive":"<file name>"}` o
 
 ## Backup admission
 
-Before it creates staging data, runs `pg_dump`, copies storage, or removes
-anything, backup checks the destination. It refuses when there are already 24
-regular `concord-backup-<UTC>.tar.gz` archives there, when it cannot determine
+Before it creates staging data, runs `pg_dump` or copies storage, backup
+removes the staging of a stopped run and checks the destination. It refuses when there are already 24
+unexpired backup archives there, when it cannot determine
 the source or free-space size, or when free space is less than twice the
 database plus bundled-MinIO source size, with an additional 1 GiB reserve.
-BYO object storage has no bundled-MinIO source size. Backup never prunes old
-archives to make room; move or delete a verified old archive yourself before
-retrying.
+BYO object storage has no bundled-MinIO source size. Backup never deletes an
+archive to make room for the new one. Move or delete an old archive yourself
+before you retry.
 
 When the Admin Console starts a backup through the Host Agent, the agent also
 persists admission before it creates the job. One admission is allowed per
 rolling hour, including when the prior backup later fails or the agent
 restarts. A second request receives 429 `backup_rate_limited`.
 
+### Staged #862 recovery boundary
+
+The wrapper checks PostgreSQL before capture, before replacing the database,
+after import and before control-plane startup. It checks for admissions even
+on releases that predate the journal. Scoped mutations, admitted operations,
+retained audience limits or media reclaim records stop the legacy path.
+A backup or a start that finds them also writes the permanent quarantine.
+An unknown schema or a failed query stops the check. The guarded controller
+uses its normal network, database and migration sequence. It checks the
+marker before migration and the live tables before starting the control
+plane. The standalone binary checks the tables before workers or listeners.
+It cannot see a marker outside its filesystem.
+
+Restore writes `.concord-erasure-recovery-quarantine` in the project root
+before stopping the stack. It blocks normal startup and backup. If a legacy
+restore is interrupted, keep traffic and workers stopped. Correct the failure
+and rerun restore with the same archive or with another verified backup of
+this release. The wrapper verifies every part, writes the digest of that
+archive's manifest into the pending marker, and repeats the database checks and
+authorization cleanup. Only the marker of the running restore can be removed
+after successful teardown. Scoped history replaces it with
+a quarantine that no retry and no other archive can clear. If the wrapper still refuses, preserve
+the artifacts and involve the operator. Never remove a marker by hand.
+An absent marker cannot prove that an older snapshot is complete.
+
+The staged replay verifier requires an independent journal, a sealed cutoff,
+a new writer generation, durable positions and verified consumer results.
+The wrapper has no production witness or release adapter. It cannot reopen a
+scoped restore. Do not use a successful legacy restore, local transaction
+receipt or archive manifest as a substitute for that evidence.
+
+Before a future recovery release may open traffic, the operator must establish
+lineage for every local, off-site, repacked and provider copy, including its
+capture position, component versions, retained object generations, earliest
+deadline and disposal result. A restore stays quarantined when an interior or
+final replay segment is missing, a reservation or outcome is unresolved, a
+hold has no scoped basis, a generation cannot be witnessed, or a legacy binary
+cannot enforce the restored restrictions. Keep inbound traffic, workers and
+external effects closed while reconciling. A failed cleanup remains an
+obligation with its original deadline. Moving or restoring a copy never renews
+that deadline.
+
 ## Restore
 
 Run restore in an exclusive maintenance window. Wait for it to finish before running another lifecycle or restore command against this project.
 
-`sudo ./infrastructure/deploy/concord-selfhost restore ARCHIVE --confirm [--json]` replaces the database objects in the backup and, in bundled mode, restores the stored files from the backup. Database objects created after the backup can remain. Before it stops anything, it refuses an archive if any of the following conditions apply.
+`sudo ./infrastructure/deploy/concord-selfhost restore ARCHIVE --confirm [--json]` replaces the database objects in the backup and, in bundled mode, restores the stored files from the backup. Database objects created after the backup can remain. It prints one command for the machine that holds the private backup key, then asks for the result: the key of this one archive. The private key never returns to the server. In a script, send the archive key on standard input. The Admin Console shows the same command and has a field for the result.
 
+Before it stops anything, it refuses an archive if any of the following conditions apply.
+
+- It is not encrypted. Only the older release that made it can restore it.
+- It is at or past its [30-day limit](#when-backups-are-deleted). There is no override.
+- The archive key is wrong, or the file was changed or cut.
 - It contains anything other than the top-level directory and the four known parts (`manifest.json`, `postgres.dump`, `env`, `minio.tar`) as regular files. The archive is read once, and each part is written by its name, never by a path from the archive.
 - A part is missing, a part is not in the manifest, or a checksum does not match.
 - Its release differs from this install. The release is the git commit in a git checkout, or the content of `VERSION` in an install without git.
 - Its storage mode differs from this install.
 - Its `env` differs from the current `.env` outside `JWT_SECRET`, or either copy has anything other than one `JWT_SECRET=` entry. A backup taken before the database-roles update is the one exception; see [Migrations 000229-000230](#migrations-000229-000230-database-roles).
+- A permanent recovery quarantine is present. A pending marker from an interrupted restore does not block another verified archive. See the [staged recovery boundary](#staged-862-recovery-boundary).
 
 When every check passes, the command:
 
-1. Stops the stack.
+1. Writes the pending recovery marker, then stops the stack.
 2. Replaces `JWT_SECRET` with a new random value while preserving every other `.env` byte.
 3. Starts Redis and Postgres alone.
-4. Runs `pg_restore --clean --if-exists --single-transaction`.
+4. Resets the default grants in the `public` schema and runs `pg_restore --clean --if-exists --single-transaction`, which sets them. It checks for scoped account-erasure state before and after this step and stops if there is any.
 5. Revokes every restored active refresh token with a timestamp one hour in the past, so the 30-second grace-recovery path cannot revive it.
 6. Deletes old opaque admin sessions, enrollment and login challenges, step-up grants, WebSocket tickets, recovery-code markers, email verification tokens, and SSO continuation tokens from Redis, plus the cached credential epochs, then verifies none remain. Other Redis state is preserved.
 7. In bundled mode, unpacks the archived MinIO copy into the volume, then replaces the old objects with it.
-8. Removes the selected Compose project's containers and networks while preserving its named volumes.
-9. Runs `concord-selfhost up`, then `concord-selfhost health`, as the owner of `infrastructure/deploy` (not as root).
+8. Removes the selected Compose project's containers and networks while preserving its named volumes, then clears the matching pending marker.
+9. Runs `concord-selfhost up`, then `concord-selfhost health`, as the configured deployment user.
+
+### Configure a root-owned Host Agent installation
+
+Use this procedure only when the Host Agent runs a root-owned wrapper. Do this after setup and before the first restore. Do not run another Host Agent write or `concord-selfhost` command during this procedure.
+
+1. Use a local, non-root deployment user. The user must have a usable home directory and Docker access.
+2. Confirm that the wrapper and its release files match the installed release. Package upgrades leave `/opt/concord` unchanged.
+3. Run this command from the installation root as root:
+
+   ```bash
+   sudo ./infrastructure/deploy/concord-selfhost configure-restore-user USER
+   ```
+
+4. The command records the installation path, user name, and user ID in `/etc/concord-voice/restore-user`.
+5. The command prepares the deployment lock and restart-association state under `/var/lib/concord`.
+6. Check that root or the deployment user owns the installation environment file and that its mode is 0600. Restore stages the new file for the deployment user.
+7. Run `sudo ./infrastructure/deploy/concord-selfhost restore ARCHIVE --confirm` only after this command succeeds.
+
+The command is an offline adoption step. It refuses an unsafe wrapper, invalid user, unsafe state path, or active deployment state. Before it stops the stack, restore also checks the message broker credentials and that Activity History is disabled. Fix the reported condition and run the command again.
+
+For a package upgrade, install the matching package first. Then apply the matching release scripts to `/opt/concord` with the supported release procedure. Run `configure-restore-user` again before a restore. The package updates the agent and release archive. It does not replace `/opt/concord` or its environment file.
+
+To return to a source checkout, stop the Host Agent and use a checkout owned by the deployment user. Run backup, restore, `up`, and `health` from that checkout. Use a matching release and coordinated recovery set for a release rollback. This configuration command does not make an in-place rollback safe.
 
 The new signing secret invalidates every pre-restore signed access, challenge, and recovery token; restored refresh tokens are revoked and old opaque Redis authorization state is cleared too. Sign in again after a successful restore. This prevents a recovery token consumed after the backup was made from becoming valid when the restored system has no Redis replay marker, and prevents an old refresh token or admin session from regaining access. Both application planes start together with the same new secret.
 
 Expect refresh failures after startup as each client presents a token that restore revoked. Unbound clients emit high-severity refresh-replay security events, and key-bound clients log a "no live successor" warning. Both are the replay defence working as intended.
+
+The server is down for most of a restore. On a small public test server the whole command took about 11 minutes, because it stops and starts every service.
 
 ### What a restore rolls back
 
@@ -97,14 +226,15 @@ Restore returns the database objects in the dump to their backed-up contents. Ob
 - MFA resets and used backup codes;
 - removed trusted recovery devices and replaced recovery keys;
 - revoked server invites and redeemed redemption codes;
-- reversed or completed ownership transfers, whose emailed reversal tokens work again.
+- reversed or completed ownership transfers, whose emailed reversal tokens work again;
+- audit holds: a newer hold is lost, and a hold that you released since then returns.
 
 After a successful restore, re-apply each such change that you know of, starting with any made in response to a compromise.
 
 ### Restoring onto a new host
 
 1. Install the **same release** with the installer. Keep the original application stack stopped. Prepare destination nginx, certificates, hosting and NAT settings for the archived install identity. Set up the selected release's required security-event log boundary. Leave both application planes stopped on the destination until restore starts them.
-2. Verify the [coordinated recovery set](#capturing-a-coordinated-recovery-set). In a private directory, extract `env` with `tar -xzf ARCHIVE ./env`. Install it as the destination `.env` with mode `0600`. This preserves the database and encryption keys for this install. Restore replaces `JWT_SECRET`.
+2. Verify the [coordinated recovery set](#capturing-a-coordinated-recovery-set). In a private directory, run `INSTALL_ROOT/infrastructure/deploy/concord-selfhost backup-open ARCHIVE`, which asks for the archive key. Extract `env` with `tar -xzf` from the `.tar.gz` file that it writes, and delete that file. Install it as the destination `.env` with mode `0600`. This preserves the database and encryption keys for this install. Restore replaces `JWT_SECRET`.
 3. Prepare a fresh PostgreSQL database and the cluster-level roles required by the matching release before loading the dump. Preserve their release-defined attributes, ownership markers and grants. For a fresh bundled v0.3.0 database, the reviewed [role prelude](examples/selfhost-v030-recovery-roles.sql) prepares the restricted admin role from [migration 000077](../../services/control-plane/migrations/000077_admin_auth.up.sql) and database-scoped metrics reader from [migration 000088](../../services/control-plane/migrations/000088_ops_metrics_reader.up.sql). It expects the empty `concord` database and the `concord` cluster owner. Use the role prelude for this preparation and let the backup restore the schema.
 4. Load the matching stopped JetStream copy into the empty destination volume selected for the NATS container's `/data` mount before starting NATS. If the database has a provisioned transport receipt and the matching broker copy is missing, keep the application stopped until continuity can be established. The receipt and the durable owner state must be preserved. For BYO S3, restore and verify the matching provider snapshot at the archived endpoint and bucket before running the wrapper.
 5. Run `restore`. The tested v0.3.0 recovery uses matching-release backports for [admitting the shipped coturn wrapper](https://github.com/Concord-Voice/Self-Hosted/pull/471), [rotating signed and refresh-session authority](https://github.com/Concord-Voice/Self-Hosted/pull/308) and [removing temporary Compose containers before guarded up](https://github.com/Concord-Voice/Self-Hosted/pull/474). Verify the equivalent behavior on the reviewed recovery copy before application startup.
@@ -112,15 +242,30 @@ After a successful restore, re-apply each such change that you know of, starting
    If the media-plane start times out, [check Docker state and media readiness](selfhost-quickstart.md#check-media-startup) before you retry. Keep the recovery checkpoint until all checks pass.
 
 6. Verify the recovered schema is clean and matches the expected release. Check the restored database records and object readback, healthy control and media planes, and TURN TLS. Verify that the restored voice transport matches the captured receipt and that an unexpired former access token and its refresh token are rejected. Verify a fresh sign-in separately.
+7. If you set up an account-key authority after this backup was made, record its realm before you run `authority init` or `authority upgrade` again. The new authority has other keys, and apps would read the old realm with new keys as an attack. Use the realm that the setup printed: `docker compose … exec -T postgres psql -U concord -d concord -c "INSERT INTO authority_realms (realm_id) VALUES ('REALM') ON CONFLICT DO NOTHING"`. `concord-selfhost up` records it for you only while the finished authority is still in its directory on this host. If you removed that directory, or moved to a new host, run the command yourself.
 
-A restore on an existing host also needs the broker state that matches the database snapshot. For a migration-bearing downgrade, restore into a fresh database with the matched role and broker setup above. A successful in-place import can leave newer schema objects behind, and a newer dependency can make `pg_restore --clean` fail.
+A restore on an existing host also needs step 7 if you removed the authority's directory, and the broker state that matches the database snapshot. For a migration-bearing downgrade, restore into a fresh database with the matched role and broker setup above. A successful in-place import can leave newer schema objects behind, and a newer dependency can make `pg_restore --clean` fail.
+
+### Returning to a release without encrypted backups
+
+An older release cannot read a `.sealed` file. **Before** you switch back, write the original archive with the release that is still installed:
+
+```bash
+./infrastructure/deploy/concord-selfhost backup-open ARCHIVE
+```
+
+Run it as the owner of the archive. It asks for the archive key and writes an unencrypted `.tar.gz` beside the archive. The timer still deletes it within 30 days of the capture, unless the command says that the timer does not cover this directory. Delete that file after the restore. The update that installs encrypted backups takes its own backup with the older release, so that one is not encrypted until you run `backup-key confirm`.
 
 ### When restore fails partway
 
-- **The stop or the signing-secret install fails:** nothing was restored and `.env` is unchanged. Fix the failure, then either re-run restore or run `concord-selfhost up` to resume the prior state.
-- **Redis or Postgres startup, `pg_restore`, refresh-token revocation, or Redis cleanup fails:** The stack stays stopped. Even if `pg_restore --single-transaction` left the database unchanged, authorization invalidation is incomplete. Fix the failure and re-run restore; do not run `concord-selfhost up` first.
+- **If stopping the stack or installing the signing secret fails**, the prior data remains in place, and restore clears the marker it wrote. Correct the failure and repeat the restore, or run `concord-selfhost up` to keep the current data. If an earlier restore was already interrupted, its marker stays and normal startup stays blocked.
+- **Redis or Postgres startup, `pg_restore`, refresh-token revocation, or Redis cleanup fails:** The applications stay stopped. Redis and Postgres may be running. Even if `pg_restore --single-transaction` left the database unchanged, authorization invalidation is incomplete. Fix the failure and re-run restore with the same archive or another verified backup of this release; do not run `concord-selfhost up` first.
 - **The MinIO step fails:** the archive is unpacked beside the live objects and swapped in only after it unpacks fully, so a bad stream leaves the old objects in place. The database has already been restored by then. Fix the failure and re-run the same restore before starting the stack.
 - **Compose teardown fails:** restore exits without starting the application. Backing services may still be running. Fix the teardown failure and re-run the same restore before starting the stack.
+- **The account-erasure check finds scoped state:** the applications stay stopped and the marker becomes a quarantine that no retry clears. Keep the artifacts and involve the operator.
+- **The account-erasure check cannot read the database or does not recognize the schema:** the pending marker stays. Fix the cause and re-run restore. If it still refuses, keep the artifacts and involve the operator.
+
+While a restore is pending, `up` and `backup` stop with `an interrupted restore is pending; run restore again with the same archive or another verified backup of this release`. If one archive cannot be restored, use another one. After a permanent quarantine, `up`, `backup` and every restore stop with `erasure recovery quarantine is present; do not start or restore this deployment without independently sealed recovery evidence`.
 
 ## Updating to a release tag
 
@@ -129,7 +274,7 @@ A restore on an existing host also needs the broker state that matches the datab
 1. It requires a key in `infrastructure/deploy/release-signers`. The shipped file is empty of keys, so the Git-checkout updater remains disabled. Follow the [attested archive procedure](selfhost-archive-update.md) for release updates.
 2. It refuses if tracked files have local changes.
 3. It fetches only that tag into a private ref (`refs/concord-update/candidate`), so local tags are never replaced. It refuses unless `git verify-tag` passes against `release-signers` (SSH signatures) and the signed tag object names the requested tag and points at a commit. The name check stops an older signed release from being served under a newer tag name.
-4. It runs `backup`. If the backup fails, nothing has changed.
+4. It runs `backup`, which needs the [backup key](#set-up-the-backup-key). If the backup fails, nothing has changed.
 5. It checks out the tag (detached), then runs the **tag's own** `concord-selfhost up` and `health`.
 
 Before an update that changes the schema, capture a [coordinated recovery set](#capturing-a-coordinated-recovery-set). If health fails, the command prints the prior checkout and restore commands. For a migration-bearing rollback, recover that prior release in a fresh database with the matched broker copy. The built-in backup made by `update` supplies the application archive only.
@@ -265,7 +410,7 @@ The self-host image ships no `migrate` binary. The self-host Compose overlay rem
 
 This loses every change made after those captures, including every "any rank" setting. The next upgrade finds no saved flags. So it again gives "Move any rank" to every role that has Move Members. Clear it again on any role that should not have it.
 
-Operators who run `cmd/migrate` from a source tree can roll back in place. The command must reach the Postgres server, and `DATABASE_URL` must point to it. These steps roll back only to a release whose latest migration is 000209 or higher. The published v0.4.0 is the first such release. Run `git fetch --tags --force`, because the `v0.4.0` tag was moved. Then check out the older release again. A fetch does not change a checkout that already exists. Its highest `.up.sql` in `services/control-plane/migrations` must be 209 or higher.
+Operators who run `cmd/migrate` from a source tree can roll back in place. The command must reach the Postgres server, and `DATABASE_URL` must point to it. These steps roll back only to a release whose latest migration is 000209 or higher. After the first account with the new sign-in, they cannot reach a release below 000289: see [Migration 000289](#migration-000289-sign-in-without-the-password). The published v0.4.0 is the first such release. Run `git fetch --tags --force`, because the `v0.4.0` tag was moved. Then check out the older release again. A fetch does not change a checkout that already exists. Its highest `.up.sql` in `services/control-plane/migrations` must be 209 or higher.
 
 The 000206 and 000208 downs refuse if a message exists, or if one was stored or deleted after 000206 ran. The 000206 down also refuses once the message ID reservation backfill has run. To reach a release older than 000209, recover it in a fresh database as above. This rollback is stop-start too:
 
@@ -332,7 +477,7 @@ Restore accepts only a backup taken by the same release. To restore a backup tak
 
 #### Before the update: keep a rollback point
 
-A rollback needs two things taken together on the previous release: a backup and a copy of the NATS volume. The backup does not include NATS, and the previous release's media plane does not start on NATS state that the new release wrote. As the deploy user, in the install directory:
+A rollback needs two things taken together on the previous release: a backup and a copy of the NATS volume. The backup does not include NATS, and the previous release's media plane does not start on NATS state that the new release wrote. Create `$HOME/rollback` with mode 0700 first. The commands here and in [Roll back](#roll-back) use `self-hosted_nats-data`, the volume name when the install directory is `self-hosted`. Check yours with `docker volume ls` and change the commands if it differs. With a wrong name, Docker makes a new empty volume and does not touch your NATS data. As the deploy user, in the install directory:
 
 ```bash
 ./infrastructure/deploy/concord-selfhost stop
@@ -342,9 +487,11 @@ docker start concordvoice-postgres
 ./infrastructure/deploy/concord-selfhost backup
 ```
 
-`self-hosted_nats-data` is the volume name when the install directory is `self-hosted`; `docker volume ls` shows yours. Create `$HOME/rollback` with mode 0700 first.
+PostgreSQL is still running after these commands. Run `stop` once more, which takes a few seconds, and then `down` before you switch to the new release. `down` keeps the volumes; never add `-v`. This order worked for v0.6.0 to v0.7.2 on a public test server.
 
 #### Roll back
+
+These steps are only for going back to a release from before the database roles. v0.6.0 already has the roles: to go back from v0.7.2 to v0.6.0, recover v0.6.0 in a fresh database instead ([Restoring onto a new host](#restoring-onto-a-new-host)).
 
 The rollback discards everything users did on the new release. As the deploy user, in the install directory, on the new release:
 
@@ -363,3 +510,14 @@ The rollback discards everything users did on the new release. As the deploy use
 To update again later, run the update as before. `init-secrets` reuses the existing `.env.pre-db-roles` and secret files.
 
 Delete `.env.pre-db-roles` and the NATS copy once you no longer need to roll back. Keep `/etc/concord-db/secrets` for as long as the install runs.
+
+### Migration 000289 (sign-in without the password)
+
+From 000289 on, the server creates accounts whose sign-in never sends the password. An older server cannot sign those accounts in, so it refuses to start on this schema. The migration changes no data, and the control plane applies it when it boots. Stop every older control plane first, and do not apply it by hand while one still runs.
+
+The down refuses while an account or an unfinished sign-up uses the new sign-in, with `cannot roll back while an account or a pending sign-up has a split credential`. It changes nothing then, but leaves the version below 289 recorded dirty. Force 289, never the lower version, which would let an older server start. Then:
+
+- If an account uses the new sign-in, no in-place rollback to a release below 000289 exists. Start this release again. Or recover the prior release in a fresh database from the captures made before the update, as in the 000211 notes. That loses every account and every change made after the captures, the moves to the new sign-in included.
+- If only unfinished sign-ups block it, delete the expired ones with `DELETE FROM pending_registrations WHERE expires_at < NOW();`, and run the down again. A sign-up is valid for a short time, so with the control plane stopped the others expire soon.
+
+A self-host install has no `migrate` binary, so it cannot run the down or the force steps. It starts this release again, or recovers the prior release in a fresh database.

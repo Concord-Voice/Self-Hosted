@@ -146,6 +146,13 @@ func (h *Handler) lockRecoveryPolicyTx(ctx context.Context, tx *sql.Tx, userID s
 	return methods, credEpoch, nil
 }
 
+// RecoveryPolicyTx returns the factors public recovery demands after the mailbox
+// code, or an error when it refuses the account.
+func (h *Handler) RecoveryPolicyTx(ctx context.Context, tx *sql.Tx, userID string) ([]string, error) {
+	methods, _, err := h.lockRecoveryPolicyTx(ctx, tx, userID)
+	return methods, err
+}
+
 // IssueRecoveryTokenTx mints final recovery authority under the users row lock
 // that also evaluated current policy, stamping the credential epoch read in the
 // same statement. The caller never handles the epoch, so it cannot be omitted

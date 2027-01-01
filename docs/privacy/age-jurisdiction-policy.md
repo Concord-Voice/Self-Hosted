@@ -7,7 +7,7 @@ Concord Voice Self-Hosted performs **zero** location detection, estimation, or a
 - **No** IP geolocation databases (no MaxMind/MMDB or third-party geo-IP APIs).
 - **No** reading of reverse-proxy geolocation headers (`CF-IPCountry`, `CF-Region-Code`, `X-Geo-*`, `Accept-Language`).
 - **No** location columns in PostgreSQL (`age_verification_records` stores only `jurisdiction_obligation` `0 | 1 | 2`, booleans `valid_age`/`nsfw_auth`, and signing metadata).
-- **No** client IPs in control-plane HTTP access logs (`middleware.Logger` emits only timestamp, route template, status class, and latency bucket). Self-hosted operators placing a reverse proxy (nginx, Caddy, Cloudflare) in front of the control plane should configure edge access logs accordingly if they also want edge IP suppression.
+- **No** client IPs in control-plane HTTP access logs (`middleware.Logger` emits only timestamp, route template, status class, and latency bucket). The supplied nginx virtual hosts also log no client address ([check](../runbooks/selfhost-quickstart.md#check-the-proxy-logs)). Operators who use another proxy, a CDN or other sites on the same nginx must configure those logs themselves.
 
 `GET /api/v1/age/policy` is a public, pre-auth, immutable JSON rulebook (`Cache-Control: public, max-age=3600`). It performs zero database or Redis reads and returns byte-for-byte identical output to every caller.
 

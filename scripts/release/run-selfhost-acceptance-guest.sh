@@ -443,10 +443,12 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 (( launch_status == 0 )) || exit "$launch_status"
 
+# The guest can stop answering while Docker opens or closes 2,000 UDP ports.
+# Two minutes of silence end the connection, not 15 seconds.
 options=(-F /dev/null -i "$scratch/client-key" -o IdentitiesOnly=yes -o IdentityAgent=none
     -o BatchMode=yes -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$scratch/known_hosts"
     -o GlobalKnownHostsFile=/dev/null -o HostKeyAlgorithms=ssh-ed25519 -o ConnectTimeout=3
-    -o ServerAliveInterval=5 -o ServerAliveCountMax=3
+    -o ServerAliveInterval=5 -o ServerAliveCountMax=24
     -o ForwardAgent=no -o ForwardX11=no -o LogLevel=ERROR)
 guest=qa@127.0.0.1
 remote=(ssh "${options[@]}" -p "$port" "$guest")
@@ -477,6 +479,8 @@ if (( upgrade )); then
 fi
 timeout 30s "${transfer[@]}" "$harness" "$guest:/home/qa/release-run/selfhost-acceptance.py" >> "$scratch/copy.log" 2>&1 \
     || fail 'trusted harness transfer failed'
+timeout 30s "${transfer[@]}" "$repo/scripts/release/observe-selfhost-acceptance.py" "$guest:/home/qa/release-run/observe.py" \
+    >> "$scratch/copy.log" 2>&1 || fail 'harness observer transfer failed'
 
 # Arguments: bundle root, receipt file, transferred asset directory, extraction directory.
 unpack_bundle() {
@@ -650,12 +654,37 @@ exec env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     GITHUB_REF=refs/heads/main GITHUB_REF_NAME=main GITHUB_REF_PROTECTED=true \
     GITHUB_SHA="$sha" GITHUB_RUN_ID="$run_id" GITHUB_RUN_ATTEMPT="$attempt" \
     RUNNER_ENVIRONMENT=github-hosted RUNNER_OS=Linux RUNNER_TEMP=/home/qa/release-run/run-temp \
-    python3 -I /home/qa/release-run/selfhost-acceptance.py "$@" \
+    python3 -I /home/qa/release-run/observe.py /home/qa/release-run/selfhost-acceptance.py \
+    /home/qa/release-run/failure-notes "$@" \
     --bundle-identity /home/qa/release-run/identity.json \
     --evidence-dir /home/qa/release-run/run-temp/evidence
 GUEST
 then
+    guest_status=${PIPESTATUS[0]}
     guest_failed=1
+    # The log stays private, so name only how the command ended.
+    case $guest_status in
+        124) echo 'Guest acceptance ended: time limit reached' ;;
+        255) echo 'Guest acceptance ended: connection to the guest lost' ;;
+        *) printf 'Guest acceptance ended: harness exit status %d\n' "$guest_status" ;;
+    esac
+    if (( upgrade )); then
+        # Which release was installed, and what its media plane was doing. Only
+        # words from this fixed list are printed.
+        # shellcheck disable=SC2016 # Expand on the guest only.
+        where=$(timeout 200s "${remote[@]}" 'if test -d "/home/qa/release-run/stage/prior-'"$previous_bundle"'"; then r=candidate; else r=previous; fi
+            m=$(docker ps -a --filter label=com.docker.compose.service=media-plane --format "{{.State}}") || m=unknown
+            m=$(printf "%s\n" "$m" | head -n 1)
+            printf "%s release, media plane %s" "$r" "${m:-absent}"' </dev/null 2>/dev/null) || where=
+        [[ $where =~ ^(previous|candidate)\ release,\ media\ plane\ (absent|unknown|created|running|restarting|exited|paused|dead|removing)$ ]] \
+            || where=unknown
+        printf 'Guest state at the failure: %s\n' "$where"
+    fi
+    # The failed step, from observe-selfhost-acceptance.py. It writes fixed
+    # words, numbers and lines of the public controller script only; a line in any
+    # other form is dropped.
+    timeout 20s "${remote[@]}" 'head -c 8192 /home/qa/release-run/failure-notes' </dev/null 2>/dev/null \
+        | LC_ALL=C sed -nE "s#^((up [0-9]+ ended|check: |cause: |media: |media log: |(step|error): (voice-enforcement-rollout|rebuild): )[A-Za-z0-9 ,;:().'\$/_-]{1,280})\$#Guest failure: \1#p" | head -n 20 || true
 fi
 
 # Keep remote logs private. Only bounded, schema-checked evidence may reach upload.

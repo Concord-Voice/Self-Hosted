@@ -16,15 +16,16 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/credepoch"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/loginfamily"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/middleware"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/config"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 )
 
 const maxClaimBodyBytes = 16 << 10 // 16 KiB hard cap on claim/resync JSON payloads
 
 var (
-	errAlreadyDisabled        = errors.New("account already disabled")
-	errProviderNotLinked      = errors.New("assurance provider not linked")
-	errInvalidAssuranceSubj   = errors.New("assurance subject hash mismatch")
+	errAlreadyDisabled      = errors.New("account already disabled")
+	errProviderNotLinked    = errors.New("assurance provider not linked")
+	errInvalidAssuranceSubj = errors.New("assurance subject hash mismatch")
 )
 
 // SessionDisconnector forcefully disconnects a user's live WebSocket sessions.
@@ -49,6 +50,8 @@ type Handler struct {
 	log               *logger.Logger
 	now               func() time.Time
 	voiceNSFWEnforcer VoiceNSFWEnforcer
+	level2VerifierURL string
+	agePolicy         string
 	policyJSON        []byte
 }
 
@@ -62,13 +65,25 @@ func NewHandler(db *sql.DB, rdb *redis.Client, hub SessionDisconnector, log *log
 // static, IP-blind jurisdiction obligation policy once at startup.
 func NewHandlerWithPolicy(db *sql.DB, rdb *redis.Client, hub SessionDisconnector, level2VerifierURL string, log *logger.Logger) *Handler {
 	return &Handler{
-		db:         db,
-		redis:      rdb,
-		hub:        hub,
-		log:        log,
-		now:        time.Now,
-		policyJSON: marshalPolicyJSON(level2VerifierURL),
+		db:                db,
+		redis:             rdb,
+		hub:               hub,
+		log:               log,
+		now:               time.Now,
+		level2VerifierURL: level2VerifierURL,
+		agePolicy:         config.AgePolicyEnabled,
+		policyJSON:        marshalPolicyJSONWithMode(level2VerifierURL, config.AgePolicyEnabled),
 	}
+}
+
+// SetAgePolicy configures the deployment age policy and re-marshals the static
+// GET /api/v1/age/policy payload at wiring time (never per-request).
+func (h *Handler) SetAgePolicy(policy string) {
+	if policy != config.AgePolicyDisabled {
+		policy = config.AgePolicyEnabled
+	}
+	h.agePolicy = policy
+	h.policyJSON = marshalPolicyJSONWithMode(h.level2VerifierURL, policy)
 }
 
 // SetVoiceNSFWEnforcer wires the enforcer used to evict ineligible live voice
@@ -151,6 +166,14 @@ func (h *Handler) ResyncClaim(c *gin.Context) {
 
 func (h *Handler) handleClaimSubmission(c *gin.Context, mode ReconcileMode) {
 	ctx := c.Request.Context()
+	if h.agePolicy == config.AgePolicyDisabled {
+		c.JSON(http.StatusConflict, gin.H{
+			"error_code": "age_policy_disabled",
+			"code":       "age_policy_disabled",
+			"error":      "Age verification is disabled on this self-hosted instance",
+		})
+		return
+	}
 
 	// 1. authenticated user.
 	userID := c.GetString("user_id")
@@ -496,6 +519,9 @@ func signalFromClaim(claim Claim, sigB64 string) (IncomingSignal, error) {
 }
 
 func verifySSOIdentityTx(ctx context.Context, tx *sql.Tx, userID, provider, gotSubHash string) error {
+	if provider == "cvnet" {
+		return errProviderNotLinked
+	}
 	var providerUserID string
 	err := tx.QueryRowContext(ctx,
 		`SELECT provider_user_id FROM user_sso_identities WHERE user_id = $1 AND provider = $2`,

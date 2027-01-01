@@ -13,5 +13,10 @@
     "noEmit": true,
     "types": ["node"]
   },
-  "include": ["vite.config.ts", "vite.setup.config.ts", "playwright.config.ts"]
+  "include": [
+    "vite.config.ts",
+    "vite.setup.config.ts",
+    "vite.recovery.config.ts",
+    "playwright.config.ts"
+  ]
 }

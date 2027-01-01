@@ -84,12 +84,11 @@ func TestPhoneMaintenanceContractBatchesExpiredArtifactsWithoutDeletingActiveCon
 
 	first, err := CleanupExpiredPhoneMFA(ctx, db, 1)
 	require.NoError(t, err)
-	assert.EqualValues(t, 1, first.Operations)
-	assert.EqualValues(t, 1, first.CandidateReceipts)
+	assert.EqualValues(t, 2, first.Operations, "full batches repeat within one pass")
+	assert.EqualValues(t, 2, first.CandidateReceipts)
 	second, err := CleanupExpiredPhoneMFA(ctx, db, 1)
 	require.NoError(t, err)
-	assert.EqualValues(t, 1, second.Operations)
-	assert.EqualValues(t, 1, second.CandidateReceipts)
+	assert.Zero(t, second.Total(), "a repeat has nothing left to do")
 
 	var linkedCandidates, activeReceipts int
 	require.NoError(t, db.QueryRowContext(ctx, `SELECT count(*) FROM phone_mfa_consent_events WHERE user_id = $1 AND factor_id IS NULL`, userID).Scan(&linkedCandidates))

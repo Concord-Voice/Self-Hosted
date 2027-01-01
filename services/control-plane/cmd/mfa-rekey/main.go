@@ -1,5 +1,5 @@
-// Command mfa-rekey re-encrypts stored TOTP seeds and verified phone factors to
-// the active MFA_ENCRYPTION_KEY_VERSION (#2307, #616).
+// Command mfa-rekey re-encrypts stored TOTP seeds, verified phone factors and the
+// numbers in phone consent records to the active MFA_ENCRYPTION_KEY_VERSION (#2307, #616).
 //
 // Authorization model: this tool requires direct DATABASE_URL access — it is an
 // operator-on-the-box utility, the same trust level as cmd/issue-codes and
@@ -152,6 +152,7 @@ func parseFlags(fs *flag.FlagSet, args []string) (rekeyOptions, error) {
 func report(res mfa.RekeyResult, dryRun bool, activeVersion int, stdout, stderr io.Writer) int {
 	if dryRun {
 		_, _ = fmt.Fprintf(stdout, "dry-run: %d row(s) pending re-encryption to version %d\n", res.Scanned, activeVersion)
+		reportSnapshots(res.SnapshotPending, stdout)
 		return 0
 	}
 	_, _ = fmt.Fprintf(stdout, "rekeyed %d, skipped %d (changed concurrently), failed %d\n", res.Rekeyed, res.Skipped, len(res.Failed))
@@ -163,10 +164,19 @@ func report(res mfa.RekeyResult, dryRun bool, activeVersion int, stdout, stderr 
 			"PENDING: %d row(s) still require a non-active key (includes the %d FAILED above); re-run mfa-rekey and do not retire the old key until this is 0\n",
 			res.Pending, len(res.Failed))
 	}
-	if res.Pending > 0 || len(res.Failed) > 0 {
+	reportSnapshots(res.SnapshotPending, stderr)
+	if res.Pending > 0 || res.SnapshotPending > 0 || len(res.Failed) > 0 {
 		return 1
 	}
 	return 0
+}
+
+// reportSnapshots names the account recovery snapshots that block key
+// retirement. mfa-rekey never re-seals them; they expire.
+func reportSnapshots(n int, w io.Writer) {
+	if n > 0 {
+		_, _ = fmt.Fprintf(w, "PENDING: %d live account recovery snapshot(s) still require an older key. They expire within 7 days. Retain the old key and rerun mfa-rekey until this is 0.\n", n)
+	}
 }
 
 func reportPhone(res mfa.PhoneRekeyResult, dryRun bool, activeVersion int, stdout, stderr io.Writer) int {
@@ -175,17 +185,23 @@ func reportPhone(res mfa.PhoneRekeyResult, dryRun bool, activeVersion int, stdou
 		return 0
 	}
 	if dryRun {
-		_, _ = fmt.Fprintf(stdout, "phone dry-run: %d active factor(s) need re-encryption to version %d. %d live enrollment/replacement candidate(s) still require an older key.\n", res.Scanned, activeVersion, res.CandidatePending)
+		_, _ = fmt.Fprintf(stdout, "phone dry-run: %d active factor(s) need re-encryption to version %d. %d live enrollment/replacement candidate(s) still require an older key. %d consent record(s) need re-encryption.\n", res.Scanned, activeVersion, res.CandidatePending, res.ConsentPending)
+		reportSnapshots(res.SnapshotPending, stdout)
 		return 0
 	}
-	_, _ = fmt.Fprintf(stdout, "phone factors rekeyed %d, skipped %d (changed concurrently), failed %d\n", res.Rekeyed, res.Skipped, len(res.Failed))
+	_, _ = fmt.Fprintf(stdout, "phone factors and consent records rekeyed %d, skipped %d (changed concurrently), failed %d\n", res.Rekeyed, res.Skipped, len(res.Failed))
 	for _, failure := range res.Failed {
-		_, _ = fmt.Fprintf(stderr, "FAILED phone_factor=%s sealed_version=%d: %v\n", failure.FactorID, failure.SealedVersion, failure.Err)
+		label, id := "phone_factor", failure.FactorID
+		if failure.ConsentID != "" {
+			label, id = "phone_consent", failure.ConsentID
+		}
+		_, _ = fmt.Fprintf(stderr, "FAILED %s=%s sealed_version=%d: %v\n", label, id, failure.SealedVersion, failure.Err)
 	}
 	if res.Pending > 0 {
-		_, _ = fmt.Fprintf(stderr, "PENDING: %d active factor(s) and %d live enrollment/replacement candidate(s) still require an older key. Wait for candidates to complete or expire and rerun mfa-rekey. Retain the old key until both counts are zero.\n", res.Pending-res.CandidatePending, res.CandidatePending)
+		_, _ = fmt.Fprintf(stderr, "PENDING: %d active factor(s), %d live enrollment/replacement candidate(s) and %d consent record(s) still require an older key. Wait for candidates to complete or expire and rerun mfa-rekey. Retain the old key until all three counts are zero.\n", res.Pending-res.CandidatePending-res.ConsentPending, res.CandidatePending, res.ConsentPending)
 	}
-	if res.Pending > 0 || len(res.Failed) > 0 {
+	reportSnapshots(res.SnapshotPending, stderr)
+	if res.Pending > 0 || res.SnapshotPending > 0 || len(res.Failed) > 0 {
 		return 1
 	}
 	return 0

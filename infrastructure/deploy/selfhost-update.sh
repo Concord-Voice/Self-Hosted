@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Self-host update to a verified release tag (#185). Sourced by concord-selfhost
-# together with selfhost-backup.sh; relies on `main`, `compose` and verb_backup.
+# together with selfhost-backup.sh; relies on `main`, `compose`, verb_backup
+# and _backup_health.
 #
 # Trust root: infrastructure/deploy/release-signers, an SSH allowed-signers
 # file (git's gpg.ssh.allowedSignersFile format) naming the release keys.
@@ -15,6 +16,10 @@ readonly UPDATE_TAG_RE='^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$'
 _update_fail() { printf 'selfhost-update: %s\n' "$1" >&2; return 1; }
 
 verb_update() {
+  if [[ $# == 1 && "$1" == --check ]]; then
+    _update_prerequisites
+    return
+  fi
   local tag='' confirm=0 json=0 rc=0
   while (( $# )); do
     case "$1" in
@@ -34,9 +39,28 @@ verb_update() {
   _update_run "$tag"
 }
 
-# _update_signed_keys — at least one non-comment line in the signers file.
+# Local eligibility only. The Host Agent reads exactly one token on stdout.
+# A package unpacked inside another checkout must not inherit its repository.
+_update_prerequisites() {
+  local top
+  if ! top="$(git -C "$PROJECT_ROOT" rev-parse --show-toplevel 2>/dev/null)" \
+    || [[ ! "$top" -ef "$PROJECT_ROOT" || ! -e "$PROJECT_ROOT/.git" ]]; then
+    echo update_requires_checkout
+  elif ! _update_signed_keys; then
+    echo update_requires_signers
+  elif [[ "$(_backup_health)" == *backup_key_missing* ]]; then
+    echo update_requires_backup_key
+  else
+    echo ready
+  fi
+}
+
+# Drop the principal field and check for a readable SSH public key. This
+# accepts allowed-signers options. Only verify-tag establishes release trust.
 _update_signed_keys() {
-  [[ -f "$UPDATE_SIGNERS_FILE" ]] && grep -qvE '^[[:space:]]*(#|$)' "$UPDATE_SIGNERS_FILE"
+  [[ -f "$UPDATE_SIGNERS_FILE" && ! -L "$UPDATE_SIGNERS_FILE" ]] || return 1
+  awk 'NF >= 3 && $1 !~ /^#/ { sub(/^[[:space:]]*[^[:space:]]+[[:space:]]+/, ""); print }' \
+    "$UPDATE_SIGNERS_FILE" | ssh-keygen -l -f - >/dev/null 2>&1
 }
 
 # _update_tag_is_ssh_signed REF — succeeds only when git parses an SSH signature
@@ -62,9 +86,13 @@ _update_tag_header() {
 
 _update_run() {
   local tag="$1" previous
-  git -C "$PROJECT_ROOT" rev-parse --git-dir >/dev/null 2>&1 \
-    || { _update_fail 'update needs a git checkout of Self-Hosted'; return 1; }
-  _update_signed_keys || { _update_fail 'no release signing keys are configured; refusing every tag'; return 1; }
+  case "$(_update_prerequisites)" in
+    ready) ;;
+    update_requires_checkout) _update_fail 'update needs a git checkout of Self-Hosted'; return 1 ;;
+    # The backup step refuses with the exact command to run.
+    update_requires_backup_key) ;;
+    *) _update_fail 'no release signing keys are configured; refusing every tag'; return 1 ;;
+  esac
   [[ -z "$(git -C "$PROJECT_ROOT" status --porcelain --untracked-files=no)" ]] \
     || { _update_fail 'tracked files are modified; commit or discard local changes first'; return 1; }
   previous="$(git -C "$PROJECT_ROOT" rev-parse HEAD)" || return 1

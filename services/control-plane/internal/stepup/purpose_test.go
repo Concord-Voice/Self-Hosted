@@ -12,7 +12,7 @@ import (
 // routes shared would let a token minted for one be spent on the other.
 func TestPurposes_ClosedSet(t *testing.T) {
 	all := Purposes()
-	require.Len(t, all, 65, "one purpose per consumer route; update the table and this count together")
+	require.Len(t, all, 71, "one purpose per consumer route; update the table and this count together")
 
 	seen := map[Purpose]bool{}
 	for _, p := range all {
@@ -22,9 +22,11 @@ func TestPurposes_ClosedSet(t *testing.T) {
 	}
 	for _, p := range []Purpose{
 		PurposeBackupEmailSet, PurposeEmailSmsDisable, PurposePhoneEnrollment, PurposePhoneDisable, PurposeServerMFAEnforcementOff,
+		PurposeTOTPRotate,
 		PurposeDMPurge, PurposeSessionRevoke, PurposeOwnershipTransfer, PurposePasswordChange, PurposeE2EEKeyReset,
 		PurposeMessageDelete, PurposeMessageEdit, PurposeDMMessageDelete, PurposeDMMessageEdit, PurposeChannelPurge, PurposeServerPurge,
 		PurposeAccountErase, PurposeWebAuthnDelete, PurposeSSOUnlink, PurposeSSOTrustEnable, PurposeOwnershipTransferConfirm,
+		PurposePrimaryEmailChange, PurposePrimaryEmailChangeSecondary, PurposePasswordChangeSecondary, PurposePasswordForgotSupplemental,
 	} {
 		require.True(t, seen[p], "%q must be in the closed set", p)
 	}
@@ -43,6 +45,7 @@ func TestPurposes_ClosedSet(t *testing.T) {
 	require.Equal(t, Purpose("dm.message_edit"), PurposeDMMessageEdit)
 	require.Equal(t, Purpose("messages.channel_purge"), PurposeChannelPurge)
 	require.Equal(t, Purpose("messages.server_purge"), PurposeServerPurge)
+	require.Equal(t, Purpose("mfa_settings.totp_rotate"), PurposeTOTPRotate)
 	require.Equal(t, Purpose("mfa_settings.phone_enrollment"), PurposePhoneEnrollment)
 	require.Equal(t, Purpose("mfa_settings.phone_disable"), PurposePhoneDisable)
 
@@ -113,6 +116,7 @@ func TestGraceEligiblePurposes_ClosedSet(t *testing.T) {
 		// The own-rule-only and settings routes are outside D-2 entirely.
 		PurposeDMClear, PurposeDMPurge, PurposeDMExpiration, PurposeDMGroupDelete, PurposeTOTPDisable, PurposePhoneEnrollment, PurposePhoneDisable, PurposePasswordChange,
 		PurposeAccountErase, PurposeWebAuthnDelete, PurposeSSOUnlink, PurposeSSOTrustEnable, PurposeOwnershipTransferConfirm,
+		PurposePrimaryEmailChange, PurposePrimaryEmailChangeSecondary, PurposePasswordChangeSecondary, PurposePasswordForgotSupplemental,
 		"", "not.a.purpose",
 	} {
 		require.False(t, p.GraceEligible(), "%q must always ask for a fresh confirmation", p)
@@ -123,6 +127,7 @@ func TestGraceEligiblePurposes_ClosedSet(t *testing.T) {
 	// deliberately own-rule, so it is not in this list.
 	for _, p := range []Purpose{
 		PurposeAccountErase, PurposeWebAuthnDelete, PurposeSSOUnlink, PurposeSSOTrustEnable, PurposeOwnershipTransferConfirm,
+		PurposePrimaryEmailChange, PurposePrimaryEmailChangeSecondary, PurposePasswordChangeSecondary, PurposePasswordForgotSupplemental,
 	} {
 		require.False(t, p.OwnRule(), "%q must never accept a password token", p)
 	}

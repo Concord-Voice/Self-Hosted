@@ -28,6 +28,7 @@ type Purpose string
 const (
 	// MFA-settings routes (internal/mfa settings_stepup.go, plus TOTPDisable).
 	PurposeTOTPSetup              Purpose = "mfa_settings.totp_setup"
+	PurposeTOTPRotate             Purpose = "mfa_settings.totp_rotate"
 	PurposeTOTPDisable            Purpose = "mfa_settings.totp_disable"
 	PurposeWebAuthnRegister       Purpose = "mfa_settings.webauthn_register"
 	PurposeWebAuthnDelete         Purpose = "mfa_settings.webauthn_delete"
@@ -47,12 +48,17 @@ const (
 
 	// internal/users. The password change and the E2EE key reset verify through
 	// one helper (verifyStepUpWithLockedUser) and still take one purpose each.
-	PurposePasswordChange    Purpose = "account.password_change"
-	PurposeE2EEKeyReset      Purpose = "account.e2ee_key_reset"
-	PurposePurgeFenceDisable Purpose = "privacy.purge_fence_disable"
-	PurposeAccountErase      Purpose = "privacy.account_erase"
-	PurposeSSOUnlink         Purpose = "account.sso_unlink"
-	PurposeSSOTrustEnable    Purpose = "account.sso_trust_enable"
+	PurposePasswordChange              Purpose = "account.password_change"
+	PurposePasswordChangeSecondary     Purpose = "account.password_change_secondary"    // #nosec G101 -- step-up purpose enum, not a credential.
+	PurposePasswordForgotSupplemental  Purpose = "account.password_forgot_supplemental" // #nosec G101 -- step-up purpose enum, not a credential.
+	PurposePrimaryEmailChange          Purpose = "account.email_change"
+	PurposePrimaryEmailChangeSecondary Purpose = "account.email_change_secondary"
+	PurposeE2EEKeyReset                Purpose = "account.e2ee_key_reset"
+	PurposeCredentialUpgrade           Purpose = "account.credential_upgrade"
+	PurposePurgeFenceDisable           Purpose = "privacy.purge_fence_disable"
+	PurposeAccountErase                Purpose = "privacy.account_erase"
+	PurposeSSOUnlink                   Purpose = "account.sso_unlink"
+	PurposeSSOTrustEnable              Purpose = "account.sso_trust_enable"
 
 	// internal/sessions.
 	PurposeSessionRevoke     Purpose = "sessions.revoke"
@@ -124,6 +130,7 @@ const (
 // pins the list.
 var allPurposes = [...]Purpose{
 	PurposeTOTPSetup,
+	PurposeTOTPRotate,
 	PurposeTOTPDisable,
 	PurposeWebAuthnRegister,
 	PurposeWebAuthnDelete,
@@ -141,7 +148,12 @@ var allPurposes = [...]Purpose{
 	PurposeRecoveryCircleUpsert,
 	PurposeRecoveryCircleDelete,
 	PurposePasswordChange,
+	PurposePasswordChangeSecondary,
+	PurposePasswordForgotSupplemental,
+	PurposePrimaryEmailChange,
+	PurposePrimaryEmailChangeSecondary,
 	PurposeE2EEKeyReset,
+	PurposeCredentialUpgrade,
 	PurposePurgeFenceDisable,
 	PurposeAccountErase,
 	PurposeSSOUnlink,

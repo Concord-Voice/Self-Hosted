@@ -53,9 +53,13 @@ var webRouteGroups = map[string]bool{
 	"/api/v1/ws":                  true,
 
 	"/api/v1/auth/sso/:provider/sign-client-secret": false, // desktop app's main process
-	"/api/v1/billing/stripe":                        false, // payment webhook
-	"/api/v1/dm/conversations/:id/voice/authorize":  false, // media plane
-	"/api/v1/media/feedback-screenshots":            false, // GitHub's image proxy
+	"/api/v1/oidc":                                 false, // OIDC discovery/JWKS/token endpoints
+	"/api/v1/oidc/authorize/preview":               true,  // browser consent preview UI
+	"/api/v1/oidc/authorize":                       true,  // browser consent submit UI
+	"/api/v1/billing/stripe":                       false, // payment webhook
+	"/api/v1/dm/conversations/:id/voice/authorize": false, // media plane
+	"/api/v1/feedback/screenshots":                 false, // no client has a withdrawal control yet
+	"/api/v1/media/feedback-screenshots":           false, // GitHub's image proxy
 
 	// Explicitly pin the receipt route even though its parent is web-allowed:
 	// the status-only capability is intentionally callable after logout.
@@ -78,8 +82,12 @@ var webRouteGroups = map[string]bool{
 func webOriginScope(webOrigins []string) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		if c.Request.Method == http.MethodOptions ||
-			!slices.Contains(webOrigins, c.GetHeader("Origin")) ||
-			webRouteAllowed(c.FullPath()) {
+			!slices.Contains(webOrigins, c.GetHeader("Origin")) {
+			c.Next()
+			return
+		}
+		c.Set(middleware.WebClientOriginKey, true)
+		if webRouteAllowed(c.FullPath()) {
 			c.Next()
 			return
 		}

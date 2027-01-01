@@ -18,11 +18,11 @@ To celebrate New Year's Day 2027 and the Concord Voice v1.0 release, every curre
   - Active Wing/Squadron seat members receive `409 seat_member` and keep their token unredeemed for use if their seat ends before `expires_at`.
 - **Ownership boundary:** Generic control-plane capabilities, migrations, email template, OpenAPI updates, and the CLI live upstream in `Concord-Voice/Self-Hosted` and mirror to `Hosted` via `upstream-import.yml`. The focused UI change lives in `Concord-Voice/Desktop`.
 
-## 2. Database Schema (`Self-Hosted` migrations `000285`–`000288`)
+## 2. Database Schema (`Self-Hosted` migrations `000310`–`000313`)
 
-Migrations follow PostgreSQL 16 and `.squawk.toml` safety rules: `SET LOCAL lock_timeout = '3s'`, `TIMESTAMPTZ` everywhere, explicit `ON DELETE` behavior, FKs to live tables added `NOT VALID` and validated in a separate migration (`000287`), concurrent index on existing live table in its own single-statement file (`000288`), and paired `.up.sql` / `.down.sql` files.
+Migrations follow PostgreSQL 16 and `.squawk.toml` safety rules: `SET LOCAL lock_timeout = '3s'`, `TIMESTAMPTZ` everywhere, explicit `ON DELETE` behavior, FKs to live tables added `NOT VALID` and validated in a separate migration (`000312`), concurrent index on existing live table in its own single-statement file (`000313`), and paired `.up.sql` / `.down.sql` files.
 
-### 2.1 `000285_redemption_code_target_user`
+### 2.1 `000310_redemption_code_target_user`
 
 Adds optional account binding to `redemption_codes`:
 
@@ -36,7 +36,7 @@ Adds optional account binding to `redemption_codes`:
 
 Lock order note: `redemption_codes.target_user_id` references `users(id)`. Claiming locks `users` first (`lockUser`), then updates `redemption_codes`, matching the canonical `users -> domain` lock order.
 
-### 2.2 `000286_promo_campaign_deliveries`
+### 2.2 `000311_promo_campaign_deliveries`
 
 Tracks per-user campaign issuance and SMTP delivery state without ever storing code plaintext or hashes:
 
@@ -72,12 +72,12 @@ Tracks per-user campaign issuance and SMTP delivery state without ever storing c
   - `LOCK TABLE promo_campaign_deliveries IN ACCESS EXCLUSIVE MODE` (inside a `to_regclass` existence check) and `RAISE EXCEPTION` if any row with `status = 'sent'` exists, preventing accidental loss of delivery audit evidence (following the 000098/000155 guarded-down pattern). Otherwise `DROP TABLE IF EXISTS promo_campaign_deliveries`.
 - **Privacy:** Neither code plaintext nor `code_hash` is stored in `promo_campaign_deliveries`.
 
-### 2.3 `000287_validate_promo_campaign_fks`
+### 2.3 `000312_validate_promo_campaign_fks`
 
-- **Up:** Separate transaction releasing `000285`–`000286` locks before running `VALIDATE CONSTRAINT` (under `SHARE UPDATE EXCLUSIVE`, `SET LOCAL lock_timeout = '5s'`) for `redemption_codes_target_user_id_fkey`, `promo_campaign_deliveries_user_id_fkey`, and `promo_campaign_deliveries_code_id_fkey`.
+- **Up:** Separate transaction releasing `000310`–`000311` locks before running `VALIDATE CONSTRAINT` (under `SHARE UPDATE EXCLUSIVE`, `SET LOCAL lock_timeout = '5s'`) for `redemption_codes_target_user_id_fkey`, `promo_campaign_deliveries_user_id_fkey`, and `promo_campaign_deliveries_code_id_fkey`.
 - **Down:** Documented no-op (matching `000284`).
 
-### 2.4 `000288_idx_redemption_codes_target_user`
+### 2.4 `000313_idx_redemption_codes_target_user`
 
 - **Up (single statement):** `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_redemption_codes_target_user ON redemption_codes (target_user_id) WHERE target_user_id IS NOT NULL;`
 - **Down (single statement):** `DROP INDEX CONCURRENTLY IF EXISTS idx_redemption_codes_target_user;`
@@ -269,7 +269,7 @@ Uses `config.Load()` (`DATABASE_URL` + SMTP env vars) under the same operator-on
 
 ### Verification Plan
 - `Self-Hosted`:
-  - Migration up/down/up round-trip and guarded-down tests for `000285` and `000286`.
+  - Migration up/down/up round-trip and guarded-down tests for `000310` and `000311`.
   - `go -C services/control-plane test -race` (against an isolated `DATABASE_URL`) covering `internal/redemption`, `internal/billing`, `internal/subscriptions`, `internal/email`, and `cmd/promo-campaign` (including dry-run, `--only-user-id`, crash/SMTP-failure retry revoking the unredeemed prior code, and already-redeemed skip).
   - OpenAPI validation and `squawk` migration lint.
 - `Desktop`:

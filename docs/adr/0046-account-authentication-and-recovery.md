@@ -40,6 +40,106 @@ otherwise). Free session-revocation allowance evaluation and updates run
 atomically under the user lock, and simple-mode revocation authorization windows
 are keyed per logical login family and versioned by `session_revoke_auth_gen`.
 
+**Implementation note (2026-12-29, account email and password updates, risky-device secondary MFA, 24-hour recovery window, and SSO re-auth):**
+migrations `000300` (`account_recovery_window`) and `000301`
+(`validate_phone_mfa_secondary_purpose`) introduce the schema backing
+`internal/accountrecovery`, `account_change_challenges`, `sso_reauth_proofs`,
+and the append-only recovery snapshot tables. Primary email changes
+(`/users/me/email/begin`, `/users/me/email/confirm`) and password changes
+(`/users/me/password`, including inline `forgot_password` and `e2ee_reset`
+modes) share a single risky-device secondary-MFA gate
+(`/users/me/account-change/secondary-mfa/send`) requiring a distinct factor
+family when the device signal is risky; a factor counts only 72 hours after it was added. When a caller
+has no other secondary factor, for either change, the server emits a degraded
+`risky_device_secondary_mfa_exhausted` event and fails open (accepted harm-reduction residual).
+When the only other factor is newer than 72 hours, or the user removed one within that
+time (`account_factor_removals`), the server refuses the change. Committed email and password
+changes capture an append-only pre-change snapshot and transition the account to
+`recovery_eligible` for 24 hours, followed by a 72-hour `post_recovery`
+cooldown once recovered; sessionless T2b backup-email self-removal
+(`/auth/backup-email/remove/*`) is explicitly exempt from the cooldown so a
+third-party mailbox owner can always disavow an unwanted link. Notice emails are
+tokenless and link to `RECOVERY_PORTAL_URL` (defaulting to
+`https://concordvoice.chat/recovery` on SaaS and `""` on self-hosted).
+Google and Apple fresh SSO re-authentication (`/auth/sso/{provider}/reauth/begin`,
+`/auth/sso/{provider}/reauth/complete`) requires a fresh `id_token` (`iat`
+within 5 minutes) bound to the caller, login family, and credential epoch, and
+checks strict `(user_id, provider, provider_user_id)` ownership without ever
+auto-linking by email (preserving Apple `privaterelay` non-auto-link rules).
+Self-service recovery portal execution and claim redemption remain out of scope
+here and are tracked in `#937`.
+All of this runs only with `ACCOUNT_RECOVERY_WINDOW=true`. It ships off, because the
+released apps do not yet handle `secondary_mfa_required` and the recovery page does not
+exist. While it is off, the handlers have no recovery service, both changes need only the
+current password and the account's own factor, and the new routes are not registered. The
+schema and the record of removed factors are there in both modes, so turning it on needs
+no migration.
+One more change is needed before it is turned on. The device check reads the machine IDs of
+older sessions, and the server now clears those one hour after a session is rotated or ended.
+Most devices would therefore count as new, so an account with a second factor would be asked
+for it on every change. On an account under 24 hours old, an earlier login whose machine ID
+is gone counts as another device. The check errs on the strict side, but it needs its own
+record of known devices. An email change begun while the switch was off cannot be confirmed
+after it is turned on: the user starts again.
+
+**Implementation note (2026-12-31, hardened containment gate, Authentication Crucible, remediation, 72-hour post-recovery, and IOCs — #937):**
+migrations `000305` (`account_recovery_containment_crucible`) and `000306`
+(`validate_account_recovery_containment_checks`) extend `internal/accountrecovery`
+with the self-service recovery portal. Step 1 containment is tokenless
+(notices link only to `RECOVERY_PORTAL_URL`) and requires up-front pre-change
+MFA in a `POST` JSON body (`trust_sso_security=TRUE` never bypasses it),
+anchoring on the earliest unconsumed, unexpired snapshot in the active
+24-hour `recovery_eligible` window. Every Step 1 failure class (missing,
+ineligible, already `in_recovery`, bad credential/MFA/SSO, or locked budget)
+returns an identical `401` (`recovery_containment_failed`) with
+`Cache-Control: no-store` and executes a dummy Argon2id check plus constant-time
+MFA check to satisfy Principle 7. Route registration for the new `#937` portal
+endpoints is asymmetrically gated on `ACCOUNT_RECOVERY_WINDOW=true`, while
+`middleware.RequireInRecoveryLockdown` (HTTP, post-credential login/refresh,
+WebSocket ticket issuance and upgrade, and account erasure, leaving only T2b
+backup-email removal exempt) and the expiry sweeper stay always active and fail
+closed (`503` on database error) so no `in_recovery` account can be stranded
+across a flag rollback. During the Authentication Crucible, switching devices
+forces re-verification of Step 1 credentials and pre-change MFA; channel
+verification requires 2-of-3 pre-change channels (`primary_email`,
+`backup_email`, `phone`), failing open to `primary_email` alone when it is the
+only enrolled channel and failing closed (`409 recovery_unavailable_no_channel`)
+when `users.email` is `NULL` with no backup email or phone; non-email/phone MFA
+verification checks 1 vs 2+ distinct pre-change factor families (`backup_code`
+maps to `totp`, never bypassed by `trust_sso_security`). To survive the
+1-hour `refresh_tokens.machine_id` cleanup without changing
+`sessions.SweepRevokedSignals`, `account_recovery_session_anomalies` snapshots
+the preceding 48 hours of sessions (capped at 50, storing `/24` or `/48` IP
+prefixes and per-snapshot salted `machine_id` HMACs) at window open and again
+before containment revocation. Remediation supports E2EE key re-wrap or
+destructive reset through `ResetKeyMaterialForRecoveryTx`, keeping the
+four-writer invariant on `public_keys`. `"This wasn't me"` reports append to
+`account_recovery_iocs` (opaque `evidence_ref` UUID, HMAC/SHA-256 digests only,
+45-day TTL, `ON DELETE CASCADE` on `users` for GDPR Article 17 erasure, runtime
+`REVOKE UPDATE, DELETE`). Step 6 explicit affirmation transitions `in_recovery`
+to the 72-hour `post_recovery` cooldown, revokes all portal sessions, clears
+the Redis marker, and requires a fresh sign-in.
+
+**Implementation note (2027-01-01, standalone browser Account Recovery Portal — #938):**
+the browser portal lives as an isolated secondary Vite SPA at
+`client/admin/recovery/` (built to `dist-recovery/` without aliasing `/src`
+and copied into the control-plane image at `/home/appuser/recovery-ui`).
+`internal/api/recovery_portal_static.go` serves `/recovery` and `/recovery/`
+only when `ACCOUNT_RECOVERY_WINDOW=true` (`404` when disabled), enforcing a
+strict CSP, `Referrer-Policy: no-referrer`, `Cache-Control: no-store`,
+`X-Frame-Options: DENY`, and a restrictive `Permissions-Policy`. There are no
+URL tokens (query strings on `/recovery` are rejected with `400 Bad Request`)
+and zero browser storage (`localStorage`, `sessionStorage`, IndexedDB, Cache
+API, or Service Workers); wizard state lives strictly in React memory and
+hydrates from the `HttpOnly` portal session cookie. For v1 scope (Option A),
+the portal omits `username` on Step 1b (`DisallowUnknownFields()`), defers
+E2EE key re-wrap to the desktop/mobile app on next sign-in (supporting
+password-only update or explicit destructive `reset_e2ee: true` in the
+browser), renders separate affirmation checkboxes matching `CompleteRecovery`,
+and surfaces honest unavailable notices for not-yet-wired backend paths
+(`RemediateMFA`, phone OTP send, unauthenticated `sso_state` issuance, and
+`webauthn` pre-change MFA).
+
 **Recovery attempt policy (revised 2026-11-18, #344):** email recovery now
 sends a single-use recovery key with 256 random bits. Guessing one is
 infeasible, so the key path has no attempt limit and wrong keys never count

@@ -258,3 +258,27 @@ func TestPhoneSettingsHandlerFaultsWithdrawalWritesRollBackTogether(t *testing.T
 		})
 	}
 }
+
+// An approval whose commit reply is lost still counts.
+func TestPhoneApprovalLostCommitReply(t *testing.T) {
+	ts, hook, provider, user, secret := phoneHandlerFaultFixture(t)
+	id := phoneHandlerFaultEnroll(t, ts, user, secret)
+	provider.onCheck = func() { hook.ArmCommit(true, stmthook.ErrInjected) }
+	require.Equal(t, http.StatusOK, verifyPhoneEnrollment(ts, user.AccessToken, id, "123456", ""))
+}
+
+// A number that cannot be used is refused before the second factor is taken.
+func TestPhoneSetup_RefusedNumberKeepsTheCode(t *testing.T) {
+	ts, _, provider, user, secret := phoneHandlerFaultFixture(t)
+	code := phoneHandlerFaultCode(t, secret, false)
+	setup := func(phone string) int {
+		return ts.DoRequest(http.MethodPost, "/api/v1/mfa/phone/setup", map[string]any{
+			"password": testPassword, "mfa_code": code, "phone": phone, "route": "text",
+			"consent_version": ts.Config.PhoneMFA.ConsentVersion, "consented": true,
+		}, testhelpers.AuthHeaders(user.AccessToken)).Code
+	}
+	require.Equal(t, http.StatusForbidden, setup("not a number"))
+	starts, _ := provider.callCounts()
+	require.Zero(t, starts)
+	require.Equal(t, http.StatusCreated, setup("+14155550188"))
+}

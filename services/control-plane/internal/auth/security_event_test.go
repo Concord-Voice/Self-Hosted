@@ -116,7 +116,7 @@ func TestLoginLockoutEmitsClosedSecurityControlEvent(t *testing.T) {
 	rdb := redis.NewClient(&redis.Options{Addr: mini.Addr()})
 	t.Cleanup(func() { require.NoError(t, rdb.Close()) })
 	const email = "locked@example.test"
-	require.NoError(t, rdb.Set(context.Background(), fmt.Sprintf(redisKeyLoginLockout, email), "1", time.Minute).Err())
+	require.NoError(t, rdb.Set(context.Background(), fmt.Sprintf(redisKeyLoginLockout, unknownLoginLockoutKey(email)), "1", time.Minute).Err())
 	var routineOutput bytes.Buffer
 	handler := NewHandler(nil, rdb, logger.NewWithWriter(&routineOutput), "test", nil)
 	recorder := &securityEventRecorder{}
@@ -589,7 +589,7 @@ func TestRecoveryVerificationAttributesServerRoute(t *testing.T) {
 			h.SetSecurityEvents(recorder)
 			path := strings.TrimPrefix(string(route), "POST ")
 			router := gin.New()
-			router.POST(path, func(c *gin.Context) { h.CompleteRecovery(c, "user", "totp") })
+			router.POST(path, func(c *gin.Context) { h.CompleteRecovery(c, uuid.NewString(), "totp") })
 			response := httptest.NewRecorder()
 			router.ServeHTTP(response, httptest.NewRequest(http.MethodPost, path, nil))
 			require.Equal(t, http.StatusOK, response.Code)
@@ -627,7 +627,7 @@ func TestRecoveryIssuanceRejectsChangedOrUnavailablePolicy(t *testing.T) {
 			response := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(response)
 			c.Request = httptest.NewRequest(http.MethodPost, "/api/v1/auth/recovery/verify-code", nil)
-			require.False(t, h.CompleteRecovery(c, "user", "email"))
+			require.False(t, h.CompleteRecovery(c, uuid.NewString(), "email"))
 			require.Equal(t, tc.status, response.Code)
 			require.NotContains(t, response.Body.String(), "recovery_token")
 			require.NotContains(t, response.Body.String(), "recovery_wrapped_private_key")
@@ -646,6 +646,29 @@ type recoveryIssuanceConn struct{ noRowsConn }
 
 func (recoveryIssuanceConn) BeginTx(context.Context, driver.TxOptions) (driver.Tx, error) {
 	return recoveryIssuanceTx{}, nil
+}
+
+// QueryContext finds only the account's credential state.
+func (c recoveryIssuanceConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	if strings.Contains(query, "credential_protocol") {
+		return &credentialStateRow{}, nil
+	}
+	return c.noRowsConn.QueryContext(ctx, query, args)
+}
+
+type credentialStateRow struct {
+	noRows
+	read bool
+}
+
+func (*credentialStateRow) Columns() []string { return make([]string, 5) }
+func (r *credentialStateRow) Next(dest []driver.Value) error {
+	if r.read {
+		return io.EOF
+	}
+	r.read = true
+	copy(dest, []driver.Value{"legacy", "", int64(1), int64(1), ""})
+	return nil
 }
 
 type recoveryIssuanceTx struct{}

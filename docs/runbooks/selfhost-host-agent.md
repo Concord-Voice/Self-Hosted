@@ -33,8 +33,30 @@ and the caller polls the job:
 | `stop` | none | `concord-selfhost stop` |
 | `restart` | none | `stop`, then `up`; refused with 409 `security_log_boundary_missing` first if `up` would refuse for that |
 | `backup` | none | `backup --json` (into the install's `backups/`) |
-| `restore` | `{"archive":"concord-backup-<UTC>.tar.gz"}` | `restore <backups>/<archive> --confirm --json` |
+| `restore` | `{"archive":"concord-backup-<UTC>.tar.gz.sealed"}`, plus `archive_key` with the approval | `restore <backups>/<archive> --confirm --json` |
 | `update` | `{"tag":"vX.Y.Z"}` | `update --to <tag> --confirm --json` (signed tags only) |
+
+#### Update eligibility
+
+Before the Host Agent starts authorization, it runs the wrapper's fixed local update check. The check does not use the requested tag. It checks that the installation is the root of a Git checkout, that `release-signers` contains a readable SSH key, and that the server has a confirmed backup key. Only signature verification at update time can authorize a tag.
+
+A package or archive installation has no supported Host Agent update. The Host Agent returns 409 `update_requires_checkout`. Use the verified archive procedure in [Self-host archive update and recovery](selfhost-archive-update.md) for that installation.
+
+A checkout returns 409 `update_requires_signers` if the wrapper cannot read a public key from `release-signers`.
+Check for a missing or unreadable file, a symbolic link, or a file that is not a regular file.
+An empty file, comments alone or keys that fail SSH parsing also cause this refusal.
+Obtain verified release keys from the release publisher.
+Do not use the requested tag, remote response or downloaded archive to establish trust.
+
+The agent returns 409 `update_requires_backup_key` if the server has no confirmed backup key, because an update takes an encrypted backup first. [Set up the backup key](selfhost-backup-restore.md#set-up-the-backup-key).
+
+The agent returns 409 `update_check_failed` if the wrapper check fails, times out or returns oversized or unrecognized output.
+Check that the Host Agent and wrapper come from the same release.
+
+An initial refusal prevents the WebAuthn prompt.
+The agent checks again before it consumes the proof and at job admission.
+A refusal at any of these checks does not create a job or consume the hourly backup interval.
+A backup remains available unless an earlier backup or update already used that interval.
 
 - Only one write runs at a time; another gets 409 `write_in_progress`.
   Reads keep working while it runs. The lock covers only the agent: do not
@@ -47,11 +69,19 @@ and the caller polls the job:
   takes only a tag shaped like `vX.Y.Z`; the CLI then refuses any tag that is
   not signed by a release key. Any other field, a body on an action that
   takes none, or a body over 1 KiB gets 400.
-- `update` never moves the host to an older release. The agent compares the
-  tag with the install's `VERSION` file and refuses an older tag with 409
+- `update` checks local eligibility before authorization and admission. It
+  never moves the host to an older release. The agent compares the tag with
+  the install's `VERSION` file and refuses an older tag with 409
   `update_downgrade_refused`. If it cannot read `VERSION`, it refuses with
   409 `running_version_unknown`. To roll back on purpose, run
   `concord-selfhost` as root on the host (see [Break-glass](#break-glass)).
+- `backup` and `update` fail until root has [set up the backup key](selfhost-backup-restore.md#set-up-the-backup-key).
+- To restore an encrypted (`.sealed`) archive, choose it in the console, run the command that the
+  console shows on the machine that holds the private backup key, and paste the result as the
+  archive key. The key is 64 characters (`0-9`, `a-f`) and opens that one archive. It travels with
+  the approval, and the agent gives it to `restore` on standard input. It is never in an argument,
+  an audit row, an alert, a job or a log. A missing or badly formed key, or a key for an
+  unencrypted archive, gets 400. `restore` refuses a wrong key before it stops anything.
 - The agent admits at most one `backup` or `update` per hour (`update` takes
   a backup first). A second one within the hour gets 429
   `backup_rate_limited`. The time of the last admission is kept in the
@@ -66,12 +96,16 @@ and the caller polls the job:
   approval, so these refusals do not use up the admin's key tap.
 - `GET /v1/jobs` lists the last 16 jobs, newest first. `GET /v1/jobs/<id>`
   returns one with `state` (`running`, `succeeded`, `failed`), its start and
-  finish times, the archive a backup wrote, and the last 64 KiB of the CLI's
+  finish times, the archive a backup wrote (`sealed_archive`, or `archive` for
+  an unencrypted one from an older command line), and the last 64 KiB of the CLI's
   output, sanitised like log lines. A failed job ends with a
   `[concord-agent: <action> failed: …]` line saying why. Jobs live in memory,
   so an agent restart forgets them.
-- `GET /v1/backups` lists the archives `restore` accepts, newest first, at
-  most 100: name, size and modification time. A `backups/` that does not
+- `GET /v1/backups` lists archives, newest first, at most 100 of each kind.
+  `backups` holds unencrypted ones (name, size and modification time), which
+  only an older command line can restore. `sealed` holds encrypted ones, with
+  `expires` and `wrapped_key` from the file's header as well. An expired
+  archive, or one with an unreadable header, is left out. A `backups/` that does not
   exist yet is an empty list; one that is not root-only gets 409
   `untrusted_backups`, as restore does.
 - A job is not tied to the request that started it. Stop gets 15 minutes;
@@ -103,6 +137,8 @@ before the answer. A failed audit write is logged as a warning and does not
 block the read, as for every other admin action. Server reads are recorded
 only in the audit log; they emit no separate security event. The routes share a limit
 of 30 requests per minute per client address; more get 429 `rate_limited`.
+Audit rows end 45 days after the event. To keep one for an open case, see
+[Hold or release an audit record](#hold-or-release-an-audit-record).
 
 | Route | Agent request |
 | --- | --- |
@@ -112,17 +148,18 @@ of 30 requests per minute per client address; more get 429 `rate_limited`.
 | `GET /admin/api/v1/server/jobs` | `/v1/jobs` |
 | `GET /admin/api/v1/server/jobs/<id>` | `/v1/jobs/<id>` |
 | `GET /admin/api/v1/server/backups` | `/v1/backups` |
-| `POST /admin/api/v1/server/stepup` | none: starts a WebAuthn check |
+| `POST /admin/api/v1/server/stepup` | `/v1/authorizations` |
 | `POST /admin/api/v1/server/actions/<action>` | `/v1/actions/<action>` |
 
 ### Console write actions
 
-1. Every action starts a fresh, user-verified WebAuthn ceremony in the Host
-   Agent. Its root-owned authorizer store supplies the administrator's
-   credential; the control plane cannot substitute a credential from its
-   database.
+1. Each eligible write requires a new WebAuthn challenge and user verification.
+   The Host Agent reads the administrator's credential from its root-owned
+   authorizer store. The control plane cannot substitute a credential from
+   its database.
 2. The console sends the normalized action and, for update or restore, its
-   tag or archive to begin the ceremony. The agent returns a one-use handle
+   tag or archive to begin the ceremony. For an update, the Host Agent checks
+   eligibility before it issues the challenge. The agent returns a one-use handle
    and assertion options. The handle is bound to that administrator, action
    and exact arguments as the agent recorded them at begin time, expires after
    two minutes, and is spent before the assertion is checked. A retry always
@@ -130,10 +167,12 @@ of 30 requests per minute per client address; more get 429 `rate_limited`.
    the action, not to what the user sees: the authenticator shows the relying
    party, not the action. Login and host actions use the same keys and the
    same root-owned sign counter for each key.
-3. The console then submits only the handle and assertion. The agent executes
-   the normalized arguments stored at begin time after it verifies the
-   assertion, persists the authenticator counter, and durably records the
-   admission.
+3. The console sends the action arguments again, with the handle and
+   assertion in `stepup`. The control plane checks the administrator, action
+   and arguments against the one-use binding. It forwards only the handle, the
+   assertion and, for an encrypted restore, the archive key to the agent. The agent uses the arguments it stored at the start
+   of the ceremony. Before execution, it verifies the assertion, saves the
+   authenticator counter and records the admission.
 4. Every begin and action attempt writes a `server_write` audit
    row with the action, tag or archive, whether a step-up passed, the job id
    when one started, and the reason for a refusal. Step-up begins carry
@@ -144,11 +183,17 @@ of 30 requests per minute per client address; more get 429 `rate_limited`.
    agent did. When the agent may have started a job but its answer was lost,
    the row says `"may_have_started": true`; check `/server/jobs`. Unlike
    reads, these rows also emit a privileged-action security event.
-5. Refusals: 403 `stepup_required`, `stepup_failed` or `stepup_unavailable`
-   (no enrolled key), 400 `invalid_request`, 404 `unknown_action`, 503
-   `audit_unavailable` or `agent_unavailable`, 500 `internal_error`. The
-   agent's own refusals (for example 409 `write_in_progress`) pass through
-   with its code; anything else from the agent becomes 502 `agent_error`. Job
+5. A missing proof returns 403 `stepup_required`. A mismatched binding
+   returns 400 `stepup_binding_mismatch`. An invalid request returns 400
+   `invalid_request`. An unknown write action returns 404 `unknown_action`.
+   Known agent refusals keep their HTTP status and code, including 409
+   `update_requires_checkout`, `update_requires_signers`,
+   `update_requires_backup_key`, `update_check_failed`
+   and `write_in_progress`. If the agent returns no recognized code at
+   authorization begin, the control plane maps 403 to `stepup_failed` and
+   429 or 503 to `stepup_unavailable`. Other errors include 503
+   `audit_unavailable` or `agent_unavailable`, 500 `internal_error`
+   and 502 `agent_error`. Job
    polls answer 400 `invalid_request`, 404 `unknown_job`, 502 `agent_error`
    or 503 `agent_unavailable`. The console shows a plain message for each
    refusal code. On an appliance-managed host, jobs, job polls
@@ -157,8 +202,8 @@ of 30 requests per minute per client address; more get 429 `rate_limited`.
 
 The Server page's Actions panel uses these routes. It has buttons for start,
 stop, restart and back up, a release-tag field for update and a backup picker
-for restore. It asks for the security key before all six write actions,
-follows the running job every 5 seconds, shows its output and lists recent
+for restore. It asks for the security key only after the agent issues a challenge.
+It follows the running job every 5 seconds, shows its output and lists recent
 jobs. While a job runs the buttons are disabled. The panel checks the jobs list
 every 30 seconds, so a job started in another tab or by another admin locks
 them too. A rate-limited or failed poll is retried; it does not drop the job. On an
@@ -210,7 +255,8 @@ store with `concord-agent authorizer list`, `import`, and `revoke`. Import
 requires the exact SHA-256 printed for an admin's exported authorizer file.
 
 Revoke disables every listed credential for root actions, but retains its
-public key and highest authenticator counter as a tombstone. Admin login still
+public key and highest authenticator counter as a tombstone. It removes the
+name of the key. Admin login still
 checks that independent counter, so it cannot fall back to stale database-only
 trust. The store holds at most 64 active records; revoked records do not count
 toward that limit. A revoked record is never removed to make room, because its
@@ -218,8 +264,7 @@ counter keeps login clone detection working and stops a later import from
 bringing back an old count. The file itself is limited to 1 MiB. A write that
 would pass that limit is refused with `authorizer file size limit reached`,
 and the file stays as it was. Reaching it takes thousands of records; to clear
-it, host root removes revoked records from the file by hand and restarts the
-agent. To re-enable a revoked key, import the same administrator's export
+it, [remove the records of retired keys](#remove-the-record-of-a-retired-key). To re-enable a revoked key, import the same administrator's export
 again with `--reinstate`. Without that flag, an export that holds a revoked
 key is refused. A reinstated key keeps its saved counter. These are host-root
 recovery and administration operations; the control plane only receives a
@@ -239,12 +284,28 @@ sudo systemctl restart concord-agent
 Later imports, revocations and counter updates take effect without a restart,
 because the agent reads the file on every check.
 
-Then have the imported administrator begin a host write from the Admin Console.
+Then have the imported administrator begin an eligible host write from the Admin Console.
 It must reach the WebAuthn authorization prompt rather than report
 `authorizer_unavailable`; only complete the action if it is an intended host
 operation. While the Host Agent overlay is active, admin WebAuthn login also
 checks the imported credential's root-owned counter. If the Host Agent is
 unavailable, login fails closed rather than accepting a database-only result.
+
+#### Remove the record of a retired key
+
+Do this only when the key can never come back:
+
+1. The key is destroyed, or its administrator no longer exists.
+2. You [reset the enrollment](#resetting-an-administrator-with-host-agent-trust)
+   of that administrator, so the database no longer holds the key.
+3. That was more than 30 days ago, so no backup holds it. Also delete copies
+   that you keep elsewhere.
+4. You deleted every exported authorizer file with this key.
+
+A key that is still in the database can sign in again after its record is
+removed, because the record is what refuses a copy of it. No command removes a
+record. Host root deletes the entry from the file by hand and keeps the owner,
+the mode and valid JSON.
 
 #### One key per administrator
 
@@ -545,6 +606,26 @@ place; purging it also forgets whether the agent was enabled. Because `/opt/conc
 `concord-selfhost update` cannot update it yet; that waits on signed
 releases.
 
+#### Configure restore after setup
+
+The package keeps `/opt/concord` root-owned. This lets the Host Agent trust its wrapper. Configure a separate local deployment user before you use restore. The user needs a home directory and Docker access.
+
+Do not run another Host Agent write or local `concord-selfhost` command. Then run:
+
+```bash
+sudo /opt/concord/infrastructure/deploy/concord-selfhost configure-restore-user USER
+```
+
+Run this command from `/opt/concord` when you use a relative wrapper path.
+
+Each host has one configured installation. The command stores the installation path, user name, and user ID in `/etc/concord-voice/restore-user`. It prepares the shared deployment lock and restart-association state in `/var/lib/concord`. It does not change ownership of `/opt/concord` or its release files.
+
+The command runs offline. It refuses an unsafe wrapper. It also refuses a user without Docker access or a busy deployment lock. Before stopping services, restore checks the message broker credentials, that Activity History is disabled, and that root or the deployment user owns the installation environment file with mode 0600.
+
+After a package upgrade, apply matching release scripts to `/opt/concord` with the supported release procedure. Run `configure-restore-user` again before restore. The package updates the Host Agent and stores a release archive. It does not replace the existing install.
+
+During restore, root reads secrets and restores the archive. The wrapper runs `up` and `health` as the configured deployment user. A non-root-owned source checkout uses its checkout owner for these commands.
+
 To change a setting such as `CONCORD_AGENT_CLI`, use a drop-in
 (`sudo systemctl edit concord-agent`); edits to the packaged unit are lost on
 upgrade.
@@ -724,6 +805,73 @@ is logged to the journal as `action=… outcome=…`, without parameters.
 | `CONCORD_AGENT_GROUP` | `concord-agent` |
 | `CONCORD_AGENT_CONTROL_PLANE_UID` | `10006` |
 
+## Hold or release an audit record
+
+Administrator and moderation audit records end 45 days after the event. If an
+open case needs one for longer, the operator can hold a copy. Hold only the
+records of that case. Each hold needs a basis, a custodian and a review date.
+Only the database owner can read a hold: no app route shows it.
+
+Open a database prompt from the folder that holds your Compose files:
+
+```bash
+docker compose … exec postgres psql -U concord -d concord
+```
+
+Find the administrator record, then hold it:
+
+```sql
+SELECT id, ts, event_type, result FROM admin_audit_log ORDER BY ts DESC LIMIT 50;
+
+INSERT INTO audit_holds (store, record_id, record, basis, custodian, review_at)
+SELECT 'admin_audit_log', a.id::text, to_jsonb(a), 'CASE', 'CUSTODIAN', now() + interval '30 days'
+FROM admin_audit_log a WHERE a.id = 123;
+```
+
+For a moderation record:
+
+```sql
+SELECT id, created_at, action, target_type, target_id FROM audit_log ORDER BY created_at DESC LIMIT 50;
+
+INSERT INTO audit_holds (store, record_id, record, basis, custodian, review_at)
+SELECT 'audit_log', a.id::text, to_jsonb(a), 'CASE', 'CUSTODIAN', now() + interval '30 days'
+FROM audit_log a WHERE a.id = 'RECORD';
+```
+
+`INSERT 0 1` confirms the hold. `INSERT 0 0` means that the record does not
+exist, or no longer exists. The ordinary record still ends on day 45, and
+deleting the server or the account does not remove the copy.
+
+List the holds that are due for review. Extend a hold that the case still
+needs, and release each other one:
+
+```sql
+SELECT hold_id, store, basis, custodian, review_at FROM audit_holds WHERE review_at < now();
+UPDATE audit_holds SET review_at = now() + interval '30 days', updated_at = now() WHERE hold_id = 'HOLD';
+DELETE FROM audit_holds WHERE hold_id = 'HOLD';
+```
+
+A release deletes the copy at once. A database backup made during the hold
+still contains it until you delete that backup. Nothing releases a hold for you,
+and the update cannot be rolled back while a hold exists.
+
+The update that adds holds also starts the removal of records older than 45
+days, at its first start. If an open case needs such a record, copy it out
+before you update. Run this in the same database prompt, with
+`admin_audit_log` for an administrator record:
+
+```sql
+\pset format unaligned
+\pset tuples_only on
+\o /tmp/case.jsonl
+SELECT to_jsonb(a) FROM audit_log a WHERE a.id = 'RECORD';
+\o
+```
+
+Copy the file off the server with
+`docker compose … cp postgres:/tmp/case.jsonl .` and keep it with the case
+evidence. Then delete it in the container.
+
 ## Limits
 
 - At most 8 requests run at once; more get 429.
@@ -767,7 +915,7 @@ is logged to the journal as `action=… outcome=…`, without parameters.
 - **Denial of service.** The request, follow and output limits above bound
   what a socket user can make the agent run.
 - **Environment.** The wrapper runs with a fixed `PATH`, `LANG` and `HOME`,
-  no stdin, and stderr discarded for reads (writes and the setup wizard keep
+  no stdin (except the archive key for an encrypted restore), and stderr discarded for reads (writes and the setup wizard keep
   stderr to show the CLI's progress and messages). A cancelled request kills its whole process
   group.
 - **Setup wizard on the LAN.** Until the server is installed, anyone on the

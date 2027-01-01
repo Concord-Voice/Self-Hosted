@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -25,6 +26,12 @@ type ExecRunner struct {
 // and no stdin. A cancelled context kills the whole process
 // group, so `docker compose logs -f` children do not outlive the request.
 func (e ExecRunner) Run(ctx context.Context, args []string, w io.Writer) error {
+	return e.RunInput(ctx, args, "", w)
+}
+
+// RunInput is Run with input on standard input, so that a secret in it is
+// never an argument or an environment value.
+func (e ExecRunner) RunInput(ctx context.Context, args []string, input string, w io.Writer) error {
 	cli, err := CheckTrusted(e.CLI)
 	if err != nil {
 		return err
@@ -38,6 +45,9 @@ func (e ExecRunner) Run(ctx context.Context, args []string, w io.Writer) error {
 		"HOME=/root",
 	}
 	cmd.Dir = filepath.Dir(cli)
+	if input != "" {
+		cmd.Stdin = strings.NewReader(input + "\n")
+	}
 	cmd.Stdout = w
 	if e.Combined {
 		cmd.Stderr = w

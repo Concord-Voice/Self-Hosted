@@ -2,6 +2,7 @@ package mfa
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/auth"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/credepoch"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/email"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/middleware"
 	dbtest "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
@@ -25,7 +27,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-const testInternalPassword = "TestPassword123!"
+const testInternalPassword = "TestPassword123!" // pragma: allowlist secret
 
 func newBackupEmailInternalRouter(h *Handler, userID, credEpoch string) *gin.Engine {
 	gin.SetMode(gin.TestMode)
@@ -77,7 +79,7 @@ func TestBackupEmailsInternalClosedDBAndHelperErrors(t *testing.T) {
 	assert.Equal(t, http.StatusInternalServerError, status)
 	status, _ = validateMatureBackupTargetTx(context.Background(), tx, userID, uuid.NewString())
 	assert.Equal(t, http.StatusInternalServerError, status)
-	status, _ = applyPrimaryEmailChangeTx(context.Background(), tx, userID, "a@b.test", "", nil)
+	_, status, _ = (&Handler{}).applyPrimaryEmailChangeTx(context.Background(), tx, userID, "a@b.test", "", "", nil)
 	assert.Equal(t, http.StatusInternalServerError, status)
 
 	mr := miniredis.RunT(t)
@@ -86,7 +88,7 @@ func TestBackupEmailsInternalClosedDBAndHelperErrors(t *testing.T) {
 
 	// Close a separate handle to trigger BeginTx/QueryContext errors.
 	require.NoError(t, db.Close())
-	h := &Handler{db: db, redis: rdb, log: logger.New("error")}
+	h := &Handler{db: db, redis: rdb, log: logger.New("error"), credFence: credepoch.New(db, rdb, logger.New("error"))}
 	r := newBackupEmailInternalRouter(h, userID, "")
 
 	assert.Equal(t, http.StatusInternalServerError, doInternalReq(r, http.MethodGet, "/backup-emails", "").Code)
@@ -103,11 +105,13 @@ func TestBackupEmailsInternalClosedDBAndHelperErrors(t *testing.T) {
 	cid := uuid.NewString()
 	require.NoError(t, rdb.Set(context.Background(), redisKeyPrimaryEmailChangePfx+cid,
 		fmt.Sprintf("%s:new@b.test:%s", userID, hashCodeSHA256("123456")), time.Minute).Err())
+	// Live miniredis allows credepoch.Begin, so closed DB hits BeginTx -> 500.
 	assert.Equal(t, http.StatusInternalServerError, doInternalReq(r, http.MethodPost, "/email/confirm", `{"change_id":"`+cid+`","code":"123456"}`).Code)
 
-	// Closed DB with non-nil credFence hits beginEmailChangeFence -> 503.
-	hNilRedis := &Handler{log: logger.New("error")}
-	hNilRedis.recordWrongOTPAttempt(context.Background(), "k")
+	// Nil credFence fails closed in beginEmailChangeFence -> 503.
+	hNilFence := &Handler{db: db, redis: rdb, log: logger.New("error")}
+	rNilFence := newBackupEmailInternalRouter(hNilFence, userID, "")
+	assert.Equal(t, http.StatusServiceUnavailable, doInternalReq(rNilFence, http.MethodPost, "/email/confirm", `{"change_id":"`+cid+`","code":"123456"}`).Code)
 }
 
 func TestBackupEmailsInternalRedisAndValidationEdges(t *testing.T) {
@@ -146,7 +150,7 @@ func TestBackupEmailsInternalRedisAndValidationEdges(t *testing.T) {
 	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
 	defer func() { _ = rdb.Close() }()
 
-	h := &Handler{db: db, redis: rdb, log: logger.New("error")}
+	h := &Handler{db: db, redis: rdb, log: logger.New("error"), credFence: credepoch.New(db, rdb, logger.New("error"))}
 	r := newBackupEmailInternalRouter(h, userID, "")
 
 	// VerifyBackupEmail: malformed stored string and wrong userID prefix -> 400.
@@ -157,13 +161,18 @@ func TestBackupEmailsInternalRedisAndValidationEdges(t *testing.T) {
 	require.NoError(t, rdb.Set(ctx, fmt.Sprintf(redisKeyBackupEmailVerifyCode, bid), otherID+":x@y.test:"+hashCodeSHA256("123456"), time.Minute).Err())
 	assert.Equal(t, http.StatusBadRequest, doInternalReq(r, http.MethodPost, "/backup-emails/"+bid+"/verify", `{"code":"123456"}`).Code)
 
-	// 5 wrong attempts trigger OTP deletion in recordWrongOTPAttempt.
+	// Five codes are judged; the sixth is refused unread and ends the code.
 	lockKey := fmt.Sprintf(redisKeyBackupEmailVerifyCode, bid)
 	require.NoError(t, rdb.Set(ctx, lockKey, userID+":x@y.test:"+hashCodeSHA256("123456"), time.Minute).Err())
-	for range 5 {
-		assert.Equal(t, http.StatusUnauthorized, doInternalReq(r, http.MethodPost, "/backup-emails/"+bid+"/verify", `{"code":"000000"}`).Code)
+	mr.Del(redisKeyOTPAttemptsPfx + lockKey)
+	for range maxOTPAttempts {
+		assert.Equal(t, http.StatusBadRequest, doInternalReq(r, http.MethodPost, "/backup-emails/"+bid+"/verify", `{"code":"000000"}`).Code)
 	}
-	assert.False(t, mr.Exists(lockKey), "5th wrong OTP attempt must delete code key")
+	wLocked := doInternalReq(r, http.MethodPost, "/backup-emails/"+bid+"/verify", `{"code":"123456"}`)
+	assert.Equal(t, http.StatusBadRequest, wLocked.Code, "the right code must not work once the attempts are spent")
+	assert.Contains(t, wLocked.Body.String(), "Too many incorrect codes")
+	assert.False(t, mr.Exists(lockKey), "a spent code must be deleted")
+	mr.Del(redisKeyOTPAttemptsPfx + lockKey)
 
 	// Valid code for non-existent backupID -> 404.
 	require.NoError(t, rdb.Set(ctx, lockKey, userID+":missing@y.test:"+hashCodeSHA256("123456"), time.Minute).Err())
@@ -184,7 +193,7 @@ func TestBackupEmailsInternalRedisAndValidationEdges(t *testing.T) {
 	require.NoError(t, rdb.Set(ctx, lockKey, userID+":third@y.test:"+hashCodeSHA256("123456"), time.Minute).Err())
 	assert.Equal(t, http.StatusConflict, doInternalReq(r, http.MethodPost, "/backup-emails/"+bid+"/verify", `{"code":"123456"}`).Code)
 
-	// ChangePrimaryEmailConfirm with nil credFence: happy path + address taken race.
+	// ChangePrimaryEmailConfirm: happy path + address taken race.
 	cidTaken := uuid.NewString()
 	require.NoError(t, rdb.Set(ctx, redisKeyPrimaryEmailChangePfx+cidTaken, userID+":"+otherEmail+":"+hashCodeSHA256("123456"), time.Minute).Err())
 	assert.Equal(t, http.StatusConflict, doInternalReq(r, http.MethodPost, "/email/confirm", `{"change_id":"`+cidTaken+`","code":"123456"}`).Code)
@@ -278,7 +287,9 @@ func TestEmailMFATargetResolutionAndStatus(t *testing.T) {
 
 	cidWrong := uuid.NewString()
 	require.NoError(t, rdb.Set(ctx, redisKeyPrimaryEmailChangePfx+cidWrong, userID+":wrong@example.test:"+hashCodeSHA256("123456"), time.Minute).Err())
-	assert.Equal(t, http.StatusUnauthorized, doInternalReq(r, http.MethodPost, "/email/confirm", `{"change_id":"`+cidWrong+`","code":"000000"}`).Code)
+	wrongW := doInternalReq(r, http.MethodPost, "/email/confirm", `{"change_id":"`+cidWrong+`","code":"000000"}`)
+	assert.Equal(t, http.StatusBadRequest, wrongW.Code)
+	assert.Contains(t, wrongW.Body.String(), "Incorrect verification code")
 
 	// 4. resolveEmailMFATarget when pgEmailEnabled == false and Redis key absent -> 400.
 	_, err = db.Exec(`UPDATE users SET email_mfa_enabled = FALSE WHERE id = $1`, userID)
@@ -309,4 +320,31 @@ func TestEmailMFATargetResolutionAndStatus(t *testing.T) {
 	assert.Equal(t, http.StatusInternalServerError, wDBErr.Code)
 
 	assert.Equal(t, http.StatusInternalServerError, doInternalReq(r, http.MethodGet, "/email-sms-status", "").Code)
+}
+
+type stubTokenPairIssuer struct{ err error }
+
+func (s stubTokenPairIssuer) IssueTokenPairWithoutNewMFA(*gin.Context, string, string, sql.NullTime) (string, string, string, error) {
+	return "access", "refresh", "session", s.err
+}
+
+func TestAppendEmailChangeContinuationIsAllOrNothing(t *testing.T) {
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	for name, tc := range map[string]struct {
+		issuer TokenPairIssuer
+		op     *credepoch.Op
+		want   gin.H
+	}{
+		"no issuer":   {nil, &credepoch.Op{}, gin.H{}},
+		"mint failed": {stubTokenPairIssuer{err: auth.ErrContinuationEpochAdvanced}, &credepoch.Op{}, gin.H{}},
+		"minted":      {stubTokenPairIssuer{}, &credepoch.Op{}, gin.H{"access_token": "access", "refresh_token": "refresh", "session_id": "session"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := &Handler{log: logger.New("error")}
+			h.SetTokenPairIssuer(tc.issuer)
+			resp := gin.H{}
+			h.appendEmailChangeContinuation(c, resp, "user", tc.op, sql.NullTime{})
+			assert.Equal(t, tc.want, resp)
+		})
+	}
 }

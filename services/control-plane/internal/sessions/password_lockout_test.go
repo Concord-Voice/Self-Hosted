@@ -100,9 +100,7 @@ func activeSessionCount(t *testing.T, ts *testhelpers.TestServer, userID string)
 func TestUpdateRevocationMode_LockedAccountIs423(t *testing.T) {
 	ts := setupTS(t)
 	user := ts.CreateTestUser(t, "modelocked")
-	var email string
-	require.NoError(t, ts.DB.QueryRow(`SELECT email FROM users WHERE id = $1`, user.ID).Scan(&email))
-	require.NoError(t, ts.Redis.Set(context.Background(), "login_lockout:"+email, "1", time.Hour).Err())
+	require.NoError(t, ts.Redis.Set(context.Background(), "login_lockout:uid:"+user.ID, "1", time.Hour).Err())
 
 	w := ts.DoRequest(http.MethodPut, revocationModePath, map[string]interface{}{
 		"mode": "simple", "password": user.Password,

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/accountrecovery"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/age"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/auth"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/credepoch"
@@ -28,6 +29,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/presencehook"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/securityevent"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/servertag"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/splitcredential"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/stepup"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/websocket"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/config"
@@ -57,6 +59,8 @@ const (
 // *mfa.Handler satisfies this; router.go already passes it.
 type MFAVerifier interface {
 	VerifyCodeTx(ctx context.Context, tx *sql.Tx, userID string, purpose stepup.Purpose, code string) (bool, error)
+	// VerifyCodeWithMethodTx also names the factor that matched.
+	VerifyCodeWithMethodTx(ctx context.Context, tx *sql.Tx, userID string, purpose stepup.Purpose, code string) (verified bool, method string, err error)
 	IsEnabled(ctx context.Context, userID string) bool
 	VerifyCode(ctx context.Context, userID string, purpose stepup.Purpose, code string) (bool, error)
 	GetEnabledMethods(ctx context.Context, userID string) ([]string, error)
@@ -127,8 +131,21 @@ type Handler struct {
 	graphPresence     presencecapture.GraphPresenceCapture
 	voiceNSFWEnforcer VoiceNSFWEnforcer
 
+	// credentials backs the credential upgrade routes with the server's
+	// credential keys and the sign-in lockout. Nil refuses (500).
+	credentials *auth.Handler
+
 	// authorityEnroller backs the key enrollment routes. Nil answers 404.
 	authorityEnroller AuthorityEnroller
+
+	// accountRecovery backs the 24-hour recovery window, cooldown checks,
+	// risky-device challenges, and post-commit notices. Nil while
+	// ACCOUNT_RECOVERY_WINDOW is off: a password change then needs only the
+	// current password and the account's own factor.
+	accountRecovery *accountrecovery.Service
+	secondaryMFA    SecondaryMFAChecker
+	emailService    VerificationMailer
+	securityEvents  securityevent.Emitter
 }
 
 // NewHandler creates a new user handler.
@@ -161,6 +178,11 @@ func NewHandler(db *sql.DB, log *logger.Logger, hub *websocket.Hub, mfaVerifier 
 // SetInstanceType injects deployment policy before the handler serves requests.
 func (h *Handler) SetInstanceType(instanceType string) {
 	h.instanceType = config.NormalizeInstanceType(instanceType)
+}
+
+// SetCredentialServer wires what the credential upgrade routes share with sign-in.
+func (h *Handler) SetCredentialServer(a *auth.Handler) {
+	h.credentials = a
 }
 
 // SetPasswordVerifier wires the lockout-sharing verifier the password routes use.
@@ -290,7 +312,7 @@ func (h *Handler) GetMe(c *gin.Context) {
 	var user models.User
 	var badgeMemberServerID, tagText, tagIcon, tagColor sql.NullString
 	err := h.db.QueryRowContext(c.Request.Context(),
-		`SELECT u.id, u.email, u.username, u.display_name, u.bio, u.avatar_url, u.header_image_url, u.color_scheme,
+		`SELECT u.id, COALESCE(u.email, ''), u.username, u.display_name, u.bio, u.avatar_url, u.header_image_url, u.color_scheme,
 		        COALESCE(u.links, '[]'::jsonb),
 		        u.email_verified, u.age_verified, u.setup_completed_at IS NULL, u.created_at, u.updated_at,
 		        u.username_changed_at, u.badge_server_id,
@@ -367,7 +389,7 @@ func (h *Handler) GetPublicProfile(c *gin.Context) {
 	var user models.User
 	var badgeMemberServerID, tagText, tagIcon, tagColor sql.NullString
 	err = h.db.QueryRowContext(c.Request.Context(),
-		`SELECT u.id, u.email, u.username, u.display_name, u.bio, u.avatar_url, u.header_image_url, u.color_scheme,
+		`SELECT u.id, COALESCE(u.email, ''), u.username, u.display_name, u.bio, u.avatar_url, u.header_image_url, u.color_scheme,
 		        COALESCE(u.links, '[]'::jsonb),
 		        u.email_verified, u.age_verified, (u.id = $2 AND u.setup_completed_at IS NULL), u.created_at, u.updated_at,
 		        sm_badge.server_id, s_badge.tag_text, s_badge.tag_icon, s_badge.tag_color
@@ -533,28 +555,11 @@ func (h *Handler) RevealMyKeys(c *gin.Context) {
 	// The shared verifier applies the email-keyed lockout /login uses, so a
 	// stolen session cannot keep guessing here while /login is locked.
 	_, err = h.passwords.VerifyPassword(c.Request.Context(), uid, req.CurrentPassword)
-	switch {
-	case err == nil:
+	if err == nil {
 		h.writeMyKeys(c, userID)
-	case errors.Is(err, auth.ErrAccountLocked):
-		middleware.MarkNightwatchVerdict(c, middleware.NightwatchVerdict{
-			EventType: securityevent.EventAuthentication, Outcome: securityevent.OutcomeDenied,
-			Severity: securityevent.SeverityHigh, Reason: securityevent.ReasonAccountLocked,
-			AuthMethod: securityevent.AuthPassword,
-		})
-		c.JSON(http.StatusLocked, gin.H{"error": stepup.ErrMsgStepUpLocked, "code": errCodeAccountLocked})
-	case errors.Is(err, auth.ErrInvalidCredentials):
-		// Feed the client IP's auth-failure ban, as the step-up mint does.
-		middleware.MarkNightwatchVerdict(c, middleware.NightwatchVerdict{
-			EventType: securityevent.EventAuthentication, Outcome: securityevent.OutcomeDenied,
-			Severity: securityevent.SeverityMedium, Reason: securityevent.ReasonInvalidCredentials,
-			AuthMethod: securityevent.AuthPassword,
-		})
-		if !middleware.RecordAuthFailure(c, h.redis, middleware.DefaultAuthBanConfig()) {
-			return
-		}
-		c.JSON(http.StatusForbidden, gin.H{"error": errMsgCurrentPasswordIncorrect, "code": errCodeInvalidCurrentPassword})
-	default:
+		return
+	}
+	if !h.refuseWrongSecret(c, err, securityevent.AuthPassword) {
 		// err is deliberately not logged: a hash decode failure can embed the
 		// hash (observability.md principle 1).
 		h.log.Error("Key reveal password verification failed", "failure_class", failureClassRevealVerify)
@@ -562,9 +567,48 @@ func (h *Handler) RevealMyKeys(c *gin.Context) {
 	}
 }
 
+// refuseWrongSecret answers a signed-in request whose password or legacy proof
+// is wrong or locked, and reports whether it did.
+func (h *Handler) refuseWrongSecret(c *gin.Context, err error, method securityevent.AuthMethod) bool {
+	switch {
+	case errors.Is(err, auth.ErrAccountLocked):
+		middleware.MarkNightwatchVerdict(c, middleware.NightwatchVerdict{
+			EventType: securityevent.EventAuthentication, Outcome: securityevent.OutcomeDenied,
+			Severity: securityevent.SeverityHigh, Reason: securityevent.ReasonAccountLocked,
+			AuthMethod: method,
+		})
+		c.JSON(http.StatusLocked, gin.H{"error": stepup.ErrMsgStepUpLocked, "code": errCodeAccountLocked})
+	case errors.Is(err, auth.ErrInvalidCredentials):
+		// Feed the client IP's auth-failure ban, as the step-up mint does.
+		middleware.MarkNightwatchVerdict(c, middleware.NightwatchVerdict{
+			EventType: securityevent.EventAuthentication, Outcome: securityevent.OutcomeDenied,
+			Severity: securityevent.SeverityMedium, Reason: securityevent.ReasonInvalidCredentials,
+			AuthMethod: method,
+		})
+		if !middleware.RecordAuthFailure(c, h.redis, middleware.DefaultAuthBanConfig()) {
+			return true
+		}
+		c.JSON(http.StatusForbidden, gin.H{"error": errMsgCurrentPasswordIncorrect, "code": errCodeInvalidCurrentPassword})
+	default:
+		return false
+	}
+	return true
+}
+
+const errMsgFailedFetchKeys = "Failed to fetch encryption keys"
+
 func (h *Handler) writeMyKeys(c *gin.Context, userID interface{}) {
+	// One snapshot: the credential state must belong to the key beside it.
+	tx, err := h.db.BeginTx(c.Request.Context(), &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	if err != nil {
+		h.log.Error("Failed to begin the E2EE key read", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedFetchKeys})
+		return
+	}
+	defer func() { _ = tx.Rollback() }()
+
 	var keys models.UserKeys
-	err := h.db.QueryRow(
+	err = tx.QueryRowContext(c.Request.Context(),
 		`SELECT user_id, wrapped_private_key, key_derivation_salt, key_version, key_derivation_alg
 		 FROM user_keys WHERE user_id = $1`,
 		userID,
@@ -576,11 +620,22 @@ func (h *Handler) writeMyKeys(c *gin.Context, userID interface{}) {
 			return
 		}
 		h.log.Error("Failed to fetch E2EE keys", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to fetch encryption keys"})
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedFetchKeys})
+		return
+	}
+	id, err := uuid.Parse(keys.UserID)
+	var credential splitcredential.State
+	if err == nil {
+		credential, err = splitcredential.Read(c.Request.Context(), tx, id)
+	}
+	if err != nil {
+		h.log.Error("Failed to read the credential state", "error_class", "credential_state")
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedFetchKeys})
 		return
 	}
 
 	c.JSON(http.StatusOK, gin.H{
+		"credential": credential,
 		"e2ee_keys": gin.H{
 			"wrapped_private_key": base64.StdEncoding.EncodeToString(keys.WrappedPrivateKey),
 			"key_derivation_salt": base64.StdEncoding.EncodeToString(keys.KeyDerivationSalt),
@@ -607,6 +662,10 @@ type ReplaceKeysRequest struct {
 	CurrentPassword     string `json:"current_password" binding:"required"`
 	MFACode             string `json:"mfa_code"` // Required when MFA is enabled
 	AcknowledgeDataLoss bool   `json:"acknowledge_data_loss"`
+	// NewPassword is set exactly beside a credential descriptor: new key
+	// material needs a new descriptor, and its hash changes with it.
+	NewPassword string `json:"new_password"`
+	auth.CredentialFields
 }
 
 // ReplaceMyKeys resets the user's E2EE identity to a new keypair. It atomically
@@ -689,6 +748,20 @@ func (h *Handler) replaceMyKeysCoordinated(
 		c.JSON(status, gin.H{"error": msg})
 		return
 	}
+	newHash := ""
+	if req.NewPassword != "" {
+		var err error
+		if newHash, err = auth.HashPassword(req.NewPassword); err != nil {
+			h.log.Error("Failed to hash the new credential", "error_class", "credential_hash")
+			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedReplaceKeys})
+			return
+		}
+	}
+	credential := req.Change(newHash, req.KeyDerivationAlg, saltBytes)
+	// A certain refusal spends no factor. A failed read falls through to WriteTx.
+	if auth.WriteCredentialError(c, splitcredential.Check(c.Request.Context(), h.db, senderID, credential)) {
+		return
+	}
 	charge, ok := h.chargeDangerousMFA(c, senderID.String(), req.MFACode)
 	mfaCharged := charge.Made()
 	if !ok {
@@ -731,7 +804,7 @@ func (h *Handler) replaceMyKeysCoordinated(
 		return
 	}
 	// Factor consumption is a users-serialized prerequisite to family capture.
-	mfaVerified, err := h.verifyStepUpWithLockedUser(
+	mfaMethod, err := h.verifyStepUpWithLockedUser(
 		c.Request.Context(), tx, senderID, stepup.PurposeE2EEKeyReset, req.CurrentPassword, req.MFACode, mfaCharged,
 	)
 	if err != nil {
@@ -765,6 +838,14 @@ func (h *Handler) replaceMyKeysCoordinated(
 		return
 	}
 
+	if err := splitcredential.WriteTx(c.Request.Context(), tx, senderID, credential); err != nil {
+		fenceOp.Rollback(c.Request.Context())
+		if !auth.WriteCredentialError(c, err) {
+			h.log.Error("Failed to write the credential on key replacement", "error_class", "credential_write")
+			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedReplaceKeys})
+		}
+		return
+	}
 	if err := replaceKeyMaterialTx(tx, userID, wrappedKeyBytes, saltBytes, req.KeyDerivationAlg, publicKeyBytes); err != nil {
 		fenceOp.Rollback(c.Request.Context())
 		h.log.Error("Failed to replace E2EE key material", "error_class", "key_material")
@@ -789,7 +870,7 @@ func (h *Handler) replaceMyKeysCoordinated(
 	if !h.completeKeyReplacementClear(c, tx, forcedClear, fenceOp, owners) {
 		return
 	}
-	if mfaVerified {
+	if mfaMethod != "" {
 		h.clearDangerousMFA(c, senderID.String())
 	}
 
@@ -910,8 +991,15 @@ func parseReplaceKeysRequest(c *gin.Context) (req ReplaceKeysRequest, wrapped, s
 		return req, nil, nil, nil, false
 	}
 
+	// The descriptor has a new salt, so the same auth text is a client fault.
+	if (req.CredentialDescriptor == "") != (req.NewPassword == "") || req.NewPassword == req.CurrentPassword || // pragma: allowlist secret
+		(req.CredentialDescriptor != "" && auth.CheckNewPassword(req.CredentialDescriptor, req.NewPassword) != nil) {
+		auth.WriteCredentialError(c, splitcredential.ErrInvalid)
+		return req, nil, nil, nil, false
+	}
+
 	if req.KeyDerivationAlg == "" {
-		req.KeyDerivationAlg = "argon2id"
+		req.KeyDerivationAlg = splitcredential.LegacyAlg
 	}
 	return req, wrapped, salt, publicKey, true
 }
@@ -965,7 +1053,6 @@ type profileUpdateBuilder struct {
 	// executeProfileUpdate's SQL WHERE so the precheck and the authoritative
 	// double-enforcement use one identical value (no TOCTOU between reads).
 	usernameChangeIntervalMonths int
-	previousUsername             string
 	extraResponse                map[string]interface{} // additional fields to include in error responses
 	// pendingInlineResends are inline data:image/ avatar/banner values the request
 	// carried. A new inline value is always refused (#3856), but an exact re-send of
@@ -1056,7 +1143,6 @@ func (h *Handler) validateUsername(b *profileUpdateBuilder, username string, use
 
 	b.setUsername = true
 	b.username = normalized
-	b.previousUsername = currentUsername
 	b.usernameChangeIntervalMonths = ent.UsernameChangeIntervalMonths // SQL double-enforcement reuses this value
 	b.usernameChanged = true
 	return 0, ""
@@ -1371,7 +1457,7 @@ const (
 			badge_server_id = CASE WHEN $15 THEN $16::uuid ELSE badge_server_id END,
 			updated_at = NOW()
 		WHERE id = $17
-		RETURNING id, email, username, display_name, bio, avatar_url, header_image_url, color_scheme,
+		RETURNING id, COALESCE(email, ''), username, display_name, bio, avatar_url, header_image_url, color_scheme,
 		          COALESCE(links, '[]'::jsonb),
 		          email_verified, age_verified, created_at, updated_at,
 		          username_changed_at, badge_server_id`
@@ -1394,7 +1480,7 @@ const (
 			updated_at = NOW()
 		WHERE id = $17
 		  AND (((username_changed_at AT TIME ZONE 'UTC') + make_interval(months => $18::int)) AT TIME ZONE 'UTC') <= NOW()
-		RETURNING id, email, username, display_name, bio, avatar_url, header_image_url, color_scheme,
+		RETURNING id, COALESCE(email, ''), username, display_name, bio, avatar_url, header_image_url, color_scheme,
 		          COALESCE(links, '[]'::jsonb),
 		          email_verified, age_verified, created_at, updated_at,
 		          username_changed_at, badge_server_id`
@@ -1612,11 +1698,6 @@ func (h *Handler) UpdateMe(c *gin.Context) {
 		h.tier1ErasureWake()
 	}
 
-	// Record username change in history for audit/abuse tracking
-	if b.usernameChanged {
-		h.recordUsernameHistory(userID, b.previousUsername, user.Username)
-	}
-
 	h.log.Info("Profile updated", "user_id", userID)
 
 	// Notify the current profile audience in real time. A lone
@@ -1649,17 +1730,6 @@ func (h *Handler) resolveUpdatedServerTag(
 			return h.loadUserWornServerTag(ctx, user.ID)
 		}
 		return nil
-	}
-}
-
-// recordUsernameHistory logs a username change for audit and abuse tracking.
-// Failure is non-fatal: the username change already succeeded.
-func (h *Handler) recordUsernameHistory(userID any, previous, current string) {
-	if _, err := h.db.Exec(
-		`INSERT INTO username_history (user_id, old_username, new_username) VALUES ($1, $2, $3)`,
-		userID, previous, current,
-	); err != nil {
-		h.log.Error("Failed to record username history", "error", err)
 	}
 }
 
@@ -1722,6 +1792,7 @@ func (h *Handler) validateCanonicalProfileMediaURLs(ctx context.Context, req *Up
 
 // changePasswordPresenceOverride carries the opaque replacement ciphertext
 // and CAS version that must rotate with a password-derived preferences key.
+// An empty ciphertext keeps an unreadable row, as in the sync domains.
 type changePasswordPresenceOverride struct {
 	EncryptedData   string `json:"encrypted_data"`
 	ExpectedVersion int    `json:"expected_version"`
@@ -1729,14 +1800,22 @@ type changePasswordPresenceOverride struct {
 
 // ChangePasswordRequest represents a request to change password.
 type ChangePasswordRequest struct {
-	CurrentPassword   string                          `json:"current_password" binding:"required"`
-	NewPassword       string                          `json:"new_password" binding:"required"`
-	WrappedPrivateKey string                          `json:"wrapped_private_key" binding:"required"`
-	KeyDerivationSalt string                          `json:"key_derivation_salt" binding:"required"`
-	KeyDerivationAlg  string                          `json:"key_derivation_alg"` // "pbkdf2" or "argon2id"
-	MFACode           string                          `json:"mfa_code"`           // Required when MFA is enabled
-	PresenceOverride  *changePasswordPresenceOverride `json:"presence_override"`
-	SyncDomains       *changePasswordSyncDomains      `json:"sync_domains"`
+	CurrentPassword      string                          `json:"current_password"`
+	NewPassword          string                          `json:"new_password" binding:"required"`
+	WrappedPrivateKey    string                          `json:"wrapped_private_key" binding:"required"`
+	KeyDerivationSalt    string                          `json:"key_derivation_salt" binding:"required"`
+	KeyDerivationAlg     string                          `json:"key_derivation_alg"` // splitcredential.LegacyAlg, or Protocol beside a descriptor
+	MFACode              string                          `json:"mfa_code"`           // Required when MFA is enabled
+	PresenceOverride     *changePasswordPresenceOverride `json:"presence_override"`
+	SyncDomains          *changePasswordSyncDomains      `json:"sync_domains"`
+	ForgotPassword       bool                            `json:"forgot_password"`
+	E2EEReset            bool                            `json:"e2ee_reset"`
+	PublicKey            string                          `json:"public_key"`
+	AcknowledgeDataLoss  bool                            `json:"acknowledge_data_loss"`
+	SupplementalMFA      *SupplementalMFACredential      `json:"supplemental_mfa"`
+	SecondaryChallengeID string                          `json:"secondary_challenge_id"`
+	SecondaryMFA         *SecondaryMFACredential         `json:"secondary_mfa"`
+	auth.CredentialFields
 }
 
 // changePasswordDomainRotation is one password-derived sync domain's CAS
@@ -1850,8 +1929,7 @@ func validateChangePasswordPresenceOverride(rotation *changePasswordPresenceOver
 	if rotation == nil {
 		return nil
 	}
-	if rotation.EncryptedData == "" ||
-		len(rotation.EncryptedData) > presenceOverrideMaxEncryptedDataBytes {
+	if len(rotation.EncryptedData) > presenceOverrideMaxEncryptedDataBytes {
 		return fmt.Errorf("presence_override.encrypted_data is invalid")
 	}
 	if _, err := base64.StdEncoding.DecodeString(rotation.EncryptedData); err != nil {
@@ -1905,8 +1983,11 @@ func (h *Handler) verifyCurrentPassword(userID interface{}, currentPassword, fai
 // the one route verifyStepUpWithLockedUser is guarding. Clients branch on the
 // `error` field, never on this text.
 func mfaRequiredMessage(purpose stepup.Purpose) string {
-	if purpose == stepup.PurposeE2EEKeyReset {
+	switch purpose {
+	case stepup.PurposeE2EEKeyReset:
 		return "MFA verification required to replace encryption keys"
+	case stepup.PurposeCredentialUpgrade:
+		return "MFA verification required to upgrade your account"
 	}
 	return "MFA verification required to change password"
 }
@@ -1916,7 +1997,8 @@ func mfaRequiredMessage(purpose stepup.Purpose) string {
 // mfaCharged reports whether chargeDangerousMFA charged this code: a code it
 // did not charge (its probe found no inline factor) is refused for a retry if
 // an inline factor is present under the lock, rather than judged for free.
-// Returns an HTTP status + body on failure. A busy backup-code check also
+// Returns the factor that matched, or "" when the account has no MFA, and an
+// HTTP status + body on failure. A busy backup-code check also
 // returns its cause, so the caller can refund the charge once the
 // transaction has ended (stepup.RefundIfBusy) and answer 503.
 func (h *Handler) verifyMFAWithLockedUser(
@@ -1926,7 +2008,7 @@ func (h *Handler) verifyMFAWithLockedUser(
 	purpose stepup.Purpose,
 	mfaCode string,
 	mfaCharged bool,
-) (bool, int, gin.H, error) {
+) (string, int, gin.H, error) {
 	var enabled bool
 	var methods []string
 	if err := tx.QueryRowContext(ctx,
@@ -1934,13 +2016,13 @@ func (h *Handler) verifyMFAWithLockedUser(
 		uid,
 	).Scan(&enabled, pq.Array(&methods)); err != nil {
 		h.log.Error("MFA state query failed during reauthentication", "error", err)
-		return false, http.StatusInternalServerError, gin.H{"error": errMsgMFAVerificationFailed}, nil
+		return "", http.StatusInternalServerError, gin.H{"error": errMsgMFAVerificationFailed}, nil
 	}
 	if !enabled {
-		return false, 0, nil, nil
+		return "", 0, nil, nil
 	}
 	if mfaCode == "" {
-		return false, http.StatusForbidden, gin.H{
+		return "", http.StatusForbidden, gin.H{
 			"error":   "mfa_required",
 			"message": mfaRequiredMessage(purpose),
 			"methods": methods,
@@ -1948,26 +2030,14 @@ func (h *Handler) verifyMFAWithLockedUser(
 	}
 	if !mfaCharged {
 		if status, body := h.refuseUnchargedInlineFactorTx(ctx, tx, uid); status != 0 {
-			return false, status, body, nil
+			return "", status, body, nil
 		}
 	}
-	if h.mfaVerifier == nil {
-		h.log.Error("MFA verifier is not configured for MFA-enabled user")
-		return false, http.StatusInternalServerError, gin.H{"error": errMsgMFAVerificationFailed}, nil
+	method, status, body, cause := h.verifyFactorTx(ctx, tx, uid, purpose, mfaCode)
+	if status == 0 && method == "" {
+		return "", http.StatusForbidden, gin.H{"error": "Invalid MFA code"}, nil
 	}
-	valid, mfaErr := h.mfaVerifier.VerifyCodeTx(ctx, tx, uid, purpose, mfaCode)
-	if mfaErr != nil {
-		if stepup.IsBusy(mfaErr) {
-			busy := stepup.BusyError(mfaErr)
-			return false, busy.Status, busy.Body, mfaErr
-		}
-		h.log.Error("MFA verification error during reauthentication", "error", mfaErr)
-		return false, http.StatusInternalServerError, gin.H{"error": errMsgMFAVerificationFailed}, nil
-	}
-	if !valid {
-		return false, http.StatusForbidden, gin.H{"error": "Invalid MFA code"}, nil
-	}
-	return true, 0, nil, nil
+	return method, status, body, cause
 }
 
 // errMsgMFAEnrollmentChanged is the 409 for a code whose pre-transaction
@@ -2033,6 +2103,7 @@ func (h *Handler) answerBusyStepUp(c *gin.Context, err error, charged stepup.Cha
 // helper, the password change and the E2EE key reset, and each passes its own:
 // a WebAuthn inline token is bound to one route, so a shared purpose here
 // would let a token minted to change the password reset the E2EE identity.
+// It returns the MFA factor that matched, or "" when the account has no MFA.
 func (h *Handler) verifyStepUpWithLockedUser(
 	ctx context.Context,
 	tx *sql.Tx,
@@ -2040,46 +2111,45 @@ func (h *Handler) verifyStepUpWithLockedUser(
 	purpose stepup.Purpose,
 	currentPassword, mfaCode string,
 	mfaCharged bool,
-) (bool, error) {
+) (string, error) {
 	var passwordHash string
 	err := tx.QueryRowContext(ctx,
 		`SELECT password_hash FROM users WHERE id = $1 FOR NO KEY UPDATE`,
 		userID,
 	).Scan(&passwordHash)
 	if errors.Is(err, sql.ErrNoRows) {
-		return false, &stepUpReauthenticationError{
+		return "", &stepUpReauthenticationError{
 			status: http.StatusNotFound,
 			body:   gin.H{"error": errMsgUserNotFound},
 		}
 	}
 	if err != nil {
-		return false, fmt.Errorf("lock user for reauthentication: %w", err)
+		return "", fmt.Errorf("lock user for reauthentication: %w", err)
 	}
 
 	// Plain verify, not the lockout: verifyCurrentPassword already counted this guess before the lock.
 	match, err := auth.VerifyPassword(currentPassword, passwordHash)
 	if err != nil {
-		return false, fmt.Errorf("verify locked password: %w", err)
+		return "", fmt.Errorf("verify locked password: %w", err)
 	}
 	if !match {
-		return false, &stepUpReauthenticationError{
+		return "", &stepUpReauthenticationError{
 			status: http.StatusUnauthorized,
 			body:   gin.H{"error": errMsgCurrentPasswordIncorrect},
 		}
 	}
 
-	mfaVerified, status, body, cause := h.verifyMFAWithLockedUser(ctx, tx, userID.String(), purpose, mfaCode, mfaCharged)
+	method, status, body, cause := h.verifyMFAWithLockedUser(ctx, tx, userID.String(), purpose, mfaCode, mfaCharged)
 	if status != 0 {
-		return false, &stepUpReauthenticationError{status: status, body: body, cause: cause}
+		return "", &stepUpReauthenticationError{status: status, body: body, cause: cause}
 	}
-	return mfaVerified, nil
+	return method, nil
 }
 
-// validateNewPassword checks strength and ensures it differs from the current password.
-func (h *Handler) validateNewPassword(newPassword, currentHash string) (string, int, string) {
-	if err := auth.ValidatePasswordStrength(newPassword); err != nil {
-		return "", http.StatusBadRequest, err.Error()
-	}
+// hashNewPassword hashes a checked new password and ensures that it differs from
+// the current one. Beside a descriptor it compares the auth texts: only the app
+// can tell that two of them come from one password.
+func (h *Handler) hashNewPassword(newPassword, currentHash string) (string, int, string) {
 	sameAsOld, err := auth.VerifyPassword(newPassword, currentHash)
 	if err != nil {
 		h.log.Error("Failed to compare passwords", "error", err)
@@ -2117,8 +2187,8 @@ func rotatePasswordPresenceOverride(
 	if rotation.ExpectedVersion != currentVersion {
 		return 0, &presenceOverrideVersionConflictError{CurrentVersion: currentVersion}
 	}
-	if currentVersion == 0 {
-		return 0, nil
+	if currentVersion == 0 || rotation.EncryptedData == "" {
+		return currentVersion, nil
 	}
 
 	var newVersion int
@@ -2249,16 +2319,19 @@ func rotateLinkPreviewPolicy(ctx context.Context, tx *sql.Tx, userID uuid.UUID, 
 }
 
 type passwordChangeExecution struct {
-	userID          uuid.UUID
-	currentPassword string
-	mfaCode         string
-	mfaCharged      bool
-	newHash         string
-	wrappedKey      []byte
-	salt            []byte
-	kdAlg           string
-	rotation        *changePasswordPresenceOverride
-	domains         *changePasswordSyncDomains
+	userID               uuid.UUID
+	currentPassword      string
+	mfaCode              string
+	mfaCharged           bool
+	credential           splitcredential.Change
+	wrappedKey           []byte
+	rotation             *changePasswordPresenceOverride
+	domains              *changePasswordSyncDomains
+	session              changeSession
+	risky                bool
+	secondaryChallengeID string
+	secondaryMFA         *SecondaryMFACredential
+	phoneVerified        bool
 }
 
 // errCommitAmbiguous marks a password-change failure where tx.Commit itself
@@ -2271,8 +2344,10 @@ type passwordChangeOutcome struct {
 	presenceOverrideVersion int
 	domainVersions          map[string]int // nil when domains == nil (legacy request)
 	// owners is set even on an ambiguous commit so the caller can still fence.
-	owners      []loginfamily.DeliveryOwner
-	mfaVerified bool
+	owners             []loginfamily.DeliveryOwner
+	mfaVerified        bool
+	recoveryOpened     bool
+	recoveryRecipients []string
 }
 
 // closeCredentialFamilies synchronously fences the families a credential
@@ -2344,18 +2419,13 @@ func (h *Handler) executePasswordChange(ctx context.Context, change passwordChan
 		}
 	}()
 
-	userAuthority, err := lockCredentialUserTx(ctx, tx, change.userID)
+	userAuthority, err := h.lockPasswordChangeTx(ctx, tx, change)
 	if err != nil {
 		return outcome, err
 	}
-	// Keep transactional factor consumption ahead of family capture.
-	mfaVerified, err := h.verifyStepUpWithLockedUser(
-		ctx, tx, change.userID, stepup.PurposePasswordChange, change.currentPassword, change.mfaCode, change.mfaCharged,
-	)
-	if err != nil {
+	if outcome.mfaVerified, err = h.authorizePasswordChangeTx(ctx, tx, change); err != nil {
 		return outcome, err
 	}
-	outcome.mfaVerified = mfaVerified
 
 	// Capture families before any domain mutation; the epoch parent owns them.
 	owners, err := rotateCredentialFamiliesTx(ctx, tx, change.userID, userAuthority, fenceOp)
@@ -2379,18 +2449,16 @@ func (h *Handler) executePasswordChange(ctx context.Context, change passwordChan
 	if err := rotateLinkPreviewPolicy(ctx, tx, change.userID, change.domains, domainVersions); err != nil {
 		return passwordChangeOutcome{}, err
 	}
-	if _, err := tx.ExecContext(
-		ctx,
-		`UPDATE users SET password_hash = $1, updated_at = NOW() WHERE id = $2`,
-		change.newHash,
-		change.userID,
-	); err != nil {
+	if err := h.openPasswordChangeWindowTx(ctx, tx, change.userID, &outcome); err != nil {
+		return passwordChangeOutcome{}, err
+	}
+	if err := splitcredential.WriteTx(ctx, tx, change.userID, change.credential); err != nil {
 		return passwordChangeOutcome{}, fmt.Errorf("update password: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx,
 		`UPDATE user_keys SET wrapped_private_key = $1, key_derivation_salt = $2,
 		 key_derivation_alg = $3, updated_at = NOW() WHERE user_id = $4`,
-		change.wrappedKey, change.salt, change.kdAlg, change.userID,
+		change.wrappedKey, change.credential.KeyDerivationSalt, change.credential.KeyDerivationAlg, change.userID,
 	); err != nil {
 		return passwordChangeOutcome{}, fmt.Errorf("update E2EE keys: %w", err)
 	}
@@ -2407,12 +2475,72 @@ func (h *Handler) executePasswordChange(ctx context.Context, change passwordChan
 	return outcome, nil
 }
 
+// authorizePasswordChangeTx applies the recovery lock and spends the factors of
+// the change. It reports whether a factor besides the password was used.
+func (h *Handler) authorizePasswordChangeTx(ctx context.Context, tx *sql.Tx, change passwordChangeExecution) (bool, error) {
+	if err := accountrecovery.EnforceChangeAllowedTx(ctx, tx, change.userID.String(), true); err != nil {
+		return false, err
+	}
+	if err := accountrecovery.MarkFactorsTx(ctx, tx); err != nil {
+		return false, err
+	}
+	// Keep transactional factor consumption ahead of family capture.
+	primaryMethod, err := h.verifyStepUpWithLockedUser(
+		ctx, tx, change.userID, stepup.PurposePasswordChange, change.currentPassword, change.mfaCode, change.mfaCharged,
+	)
+	if err != nil {
+		return false, err
+	}
+	if change.risky {
+		err = h.checkRiskyDeviceForPasswordChangeTx(ctx, tx, change, primaryMethod)
+	}
+	return primaryMethod != "", err
+}
+
+// openPasswordChangeWindowTx opens the recovery window before the credentials
+// change. It does nothing while the recovery window is off.
+func (h *Handler) openPasswordChangeWindowTx(ctx context.Context, tx *sql.Tx, userID uuid.UUID, outcome *passwordChangeOutcome) error {
+	if h.accountRecovery == nil {
+		return nil
+	}
+	window, err := accountrecovery.OpenRecoveryWindowTx(ctx, tx, accountrecovery.OpenWindowInput{
+		UserID:      userID.String(),
+		TriggerKind: accountrecovery.TriggerPasswordChange,
+	})
+	if err != nil {
+		return fmt.Errorf("open recovery window: %w", err)
+	}
+	outcome.recoveryOpened = true
+	outcome.recoveryRecipients = window.NoticeRecipients
+	return nil
+}
+
 // respondChangePasswordError maps executePasswordChange failures onto their
 // stable HTTP shapes (step-up reauth, presence conflict, domain conflict, 500).
 func (h *Handler) respondChangePasswordError(c *gin.Context, err error) {
+	if h.respondRecoveryStateError(c, err, securityevent.RouteUserPasswordChange) {
+		return
+	}
+	if errors.Is(err, credepoch.ErrEpochMismatch) || errors.Is(err, credepoch.ErrBlocked) {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": errMsgUnauthorized})
+		return
+	}
+	if errors.Is(err, credepoch.ErrFamilyGuardUnavailable) {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": errMsgFailedChangePassword})
+		return
+	}
 	var reauthErr *stepUpReauthenticationError
 	if errors.As(err, &reauthErr) {
 		c.JSON(reauthErr.status, reauthErr.body)
+		return
+	}
+	h.respondCredentialWriteError(c, err, errMsgFailedChangePassword)
+}
+
+// respondCredentialWriteError answers the failures that the password change and
+// the credential upgrade share.
+func (h *Handler) respondCredentialWriteError(c *gin.Context, err error, failMsg string) {
+	if auth.WriteCredentialError(c, err) {
 		return
 	}
 	var conflict *presenceOverrideVersionConflictError
@@ -2440,11 +2568,46 @@ func (h *Handler) respondChangePasswordError(c *gin.Context, err error) {
 		return
 	}
 	if errors.Is(err, loginfamily.ErrUnavailable) {
-		c.JSON(http.StatusServiceUnavailable, gin.H{"error": errMsgFailedChangePassword})
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": failMsg})
 		return
 	}
-	h.log.Error(errMsgFailedChangePassword, "error", err)
-	c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedChangePassword})
+	h.log.Error(failMsg, "error", err)
+	c.JSON(http.StatusInternalServerError, gin.H{"error": failMsg})
+}
+
+// checkedCredentialChange builds the credential write and refuses one that
+// WriteTx would certainly refuse, before any factor is spent. A failed read
+// falls through to WriteTx.
+func (h *Handler) checkedCredentialChange(c *gin.Context, userID uuid.UUID, req *ChangePasswordRequest, newHash string, salt []byte) (splitcredential.Change, bool) {
+	kdAlg := req.KeyDerivationAlg
+	if kdAlg == "" {
+		kdAlg = splitcredential.LegacyAlg
+	}
+	credential := req.Change(newHash, kdAlg, salt)
+	return credential, !auth.WriteCredentialError(c, splitcredential.Check(c.Request.Context(), h.db, userID, credential))
+}
+
+// passwordChangeSession names the caller's session and judges its device. Only
+// the account recovery checks need the login family.
+func (h *Handler) passwordChangeSession(c *gin.Context, userID uuid.UUID) (session changeSession, risky, ok bool) {
+	if h.accountRecovery == nil {
+		return changeSession{epoch: middleware.TokenCredentialEpoch(c)}, false, true
+	}
+	if session, ok = h.requireChangeSession(c); !ok {
+		return changeSession{}, false, false
+	}
+	return session, h.deviceIsRisky(c, userID, session), true
+}
+
+// finishPasswordChange does what a committed change still owes: it clears the
+// charge of a verified code and announces a recovery window that was opened.
+func (h *Handler) finishPasswordChange(c *gin.Context, userID string, outcome passwordChangeOutcome) {
+	if outcome.mfaVerified {
+		h.clearDangerousMFA(c, userID)
+	}
+	if outcome.recoveryOpened {
+		h.announceRecoveryWindow(c.Request.Context(), outcome.recoveryRecipients)
+	}
 }
 
 // ChangePassword changes the current user's password and re-wraps E2EE keys
@@ -2456,56 +2619,49 @@ func (h *Handler) ChangePassword(c *gin.Context) {
 	}
 
 	var req ChangePasswordRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Current password, new password, and re-wrapped keys are required"})
-		return
-	}
-	if err := validateChangePasswordPresenceOverride(req.PresenceOverride); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid presence_override"})
-		return
-	}
-	if err := validateChangePasswordSyncDomains(req.SyncDomains); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid sync_domains"})
+	parsedUID, wrappedKeyBytes, saltBytes, ok := h.parseAndValidateChangePasswordRequest(c, &req)
+	if !ok {
 		return
 	}
 
-	wrappedKeyBytes, err := base64.StdEncoding.DecodeString(req.WrappedPrivateKey)
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid wrapped_private_key format"})
-		return
-	}
-	saltBytes, err := base64.StdEncoding.DecodeString(req.KeyDerivationSalt)
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid key_derivation_salt format"})
+	if req.ForgotPassword {
+		h.handleForgotPasswordChange(c, parsedUID, req, wrappedKeyBytes, saltBytes)
 		return
 	}
 
+	session, risky, ok := h.passwordChangeSession(c, parsedUID)
+	if !ok {
+		return
+	}
 	passwordHash, status, msg := h.verifyCurrentPassword(userID, req.CurrentPassword, errMsgFailedChangePassword)
 	if status != 0 {
 		c.JSON(status, gin.H{"error": msg})
 		return
 	}
 
-	uid := userID.(string)
-	parsedUID, parseErr := uuid.Parse(uid)
-	if parseErr != nil {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": errMsgUnauthorized})
+	if err := auth.CheckNewPassword(req.CredentialDescriptor, req.NewPassword); err != nil {
+		auth.WriteNewPasswordError(c, err)
 		return
 	}
-	newHash, status, msg := h.validateNewPassword(req.NewPassword, passwordHash)
+	newHash, status, msg := h.hashNewPassword(req.NewPassword, passwordHash)
 	if status != 0 {
 		c.JSON(status, gin.H{"error": msg})
 		return
 	}
-	charge, ok := h.chargeDangerousMFA(c, parsedUID.String(), req.MFACode)
+	credential, ok := h.checkedCredentialChange(c, parsedUID, &req, newHash, saltBytes)
+	if !ok {
+		return
+	}
+	_, secCode := forgotPasswordMFACodes(req)
+	charge, ok := h.chargeAnyMFACode(c, parsedUID.String(), req.MFACode, secCode)
 	mfaCharged := charge.Made()
 	if !ok {
 		return
 	}
 
-	kdAlg := req.KeyDerivationAlg
-	if kdAlg == "" {
-		kdAlg = "argon2id"
+	phoneVerified, ok := h.checkPreTxSecondaryPhone(c, parsedUID, session.epoch, req)
+	if !ok {
+		return
 	}
 
 	// Credential-epoch fence (#2201): publish the blocked marker before the
@@ -2521,16 +2677,19 @@ func (h *Handler) ChangePassword(c *gin.Context) {
 	}
 
 	outcome, err := h.executePasswordChange(c.Request.Context(), passwordChangeExecution{
-		userID:          parsedUID,
-		currentPassword: req.CurrentPassword,
-		mfaCode:         req.MFACode,
-		mfaCharged:      mfaCharged,
-		newHash:         newHash,
-		wrappedKey:      wrappedKeyBytes,
-		salt:            saltBytes,
-		kdAlg:           kdAlg,
-		rotation:        req.PresenceOverride,
-		domains:         req.SyncDomains,
+		userID:               parsedUID,
+		currentPassword:      req.CurrentPassword,
+		mfaCode:              req.MFACode,
+		mfaCharged:           mfaCharged,
+		credential:           credential,
+		wrappedKey:           wrappedKeyBytes,
+		rotation:             req.PresenceOverride,
+		domains:              req.SyncDomains,
+		session:              session,
+		risky:                risky,
+		secondaryChallengeID: req.SecondaryChallengeID,
+		secondaryMFA:         req.SecondaryMFA,
+		phoneVerified:        phoneVerified,
 	}, fenceOp)
 	settleCredentialFence(c.Request.Context(), fenceOp, err)
 	if err == nil || errors.Is(err, errCommitAmbiguous) {
@@ -2544,9 +2703,7 @@ func (h *Handler) ChangePassword(c *gin.Context) {
 		h.respondChangePasswordError(c, err)
 		return
 	}
-	if outcome.mfaVerified {
-		h.clearDangerousMFA(c, parsedUID.String())
-	}
+	h.finishPasswordChange(c, parsedUID.String(), outcome)
 
 	// No domain broadcasts: old-key clients reauthenticate through terminal
 	// family authority. The existing epoch evictor targets only the old epoch.
@@ -4065,7 +4222,7 @@ func (h *Handler) PatchSecurity(c *gin.Context) {
 // ungated strengthening. Any other change needs the current passphrase.
 func (h *Handler) admitSecurityPatch(c *gin.Context, userID string, req patchSecurityRequest) (*ssoStepUp, bool) {
 	trustMayEnable := req.TrustSSOSecurity != nil && *req.TrustSSOSecurity
-	onlyTrustDisable := req.TrustSSOSecurity != nil && !*req.TrustSSOSecurity && req.PasswordLoginDisabled == nil
+	onlyTrustDisable := req.TrustSSOSecurity != nil && !*req.TrustSSOSecurity && req.PasswordLoginDisabled == nil // pragma: allowlist secret
 	if onlyTrustDisable {
 		return nil, true
 	}

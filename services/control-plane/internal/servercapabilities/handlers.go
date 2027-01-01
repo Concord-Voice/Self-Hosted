@@ -7,6 +7,7 @@ package servercapabilities
 import (
 	"net/http"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dmlimits"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/entitlements"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/clientversion"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/config"
@@ -109,6 +110,9 @@ type ServerInfo struct {
 type AuthInfo struct {
 	EmailVerificationRequired bool          `json:"emailVerificationRequired"`
 	ServiceInviteRequired     bool          `json:"serviceInviteRequired"`
+	EmailPolicy               string        `json:"emailPolicy"`
+	AgePolicy                 string        `json:"agePolicy"`
+	LocalRecoveryModes        []string      `json:"localRecoveryModes"`
 	MFAEnabled                bool          `json:"mfaEnabled"`
 	MFAMethods                []string      `json:"mfaMethods"`
 	MFARequiredAtSignup       bool          `json:"mfaRequiredAtSignup"`
@@ -137,10 +141,13 @@ type PhoneMFAInfo struct {
 
 // FeaturesInfo advertises the feature surface the client clamps to.
 type FeaturesInfo struct {
-	CollectionPagesV1        bool   `json:"collectionPagesV1"`
-	VoiceTiersSupported      bool   `json:"voiceTiersSupported"`
-	E2EEEnforcedEverywhere   bool   `json:"e2eeEnforcedEverywhere"`
-	MaxMembersPerServer      int    `json:"maxMembersPerServer"`
+	CollectionPagesV1      bool `json:"collectionPagesV1"`
+	VoiceTiersSupported    bool `json:"voiceTiersSupported"`
+	E2EEEnforcedEverywhere bool `json:"e2eeEnforcedEverywhere"`
+	MaxMembersPerServer    int  `json:"maxMembersPerServer"`
+	// Most participants one group DM may hold, the creator included. NOT
+	// omitempty: a client reads its absence as an older server capped at 10.
+	MaxGroupDMMembers        int    `json:"maxGroupDMMembers"`
 	EntitlementMode          string `json:"entitlementMode"`
 	ActivityHistorySupported *bool  `json:"activityHistorySupported,omitempty"`
 	// MemberManagement is the version of the server member-management API.
@@ -234,6 +241,23 @@ func customizedSettings(cfg *config.Config) []CustomizedSetting {
 	return out
 }
 
+func oauthProvidersForInstance(cfg *config.Config, selfHosted bool) []string {
+	if selfHosted {
+		if cfg.CVNetSSO.Enabled {
+			return []string{"cvnet"}
+		}
+		return []string{}
+	}
+	providers := []string{}
+	if cfg.GoogleSSO.Enabled {
+		providers = append(providers, "google")
+	}
+	if cfg.AppleSSO.Enabled {
+		providers = append(providers, "apple")
+	}
+	return providers
+}
+
 // GetCapabilities returns the capability descriptor. Public — no auth.
 func (h *Handler) GetCapabilities(c *gin.Context) {
 	instanceType := config.NormalizeInstanceType(h.cfg.InstanceType)
@@ -244,13 +268,7 @@ func (h *Handler) GetCapabilities(c *gin.Context) {
 	}
 
 	selfHosted := config.IsSelfHostedInstance(instanceType)
-	oauthProviders := []string{}
-	if h.cfg.GoogleSSO.Enabled && !selfHosted {
-		oauthProviders = append(oauthProviders, "google")
-	}
-	if h.cfg.AppleSSO.Enabled && !selfHosted {
-		oauthProviders = append(oauthProviders, "apple")
-	}
+	oauthProviders := oauthProvidersForInstance(h.cfg, selfHosted)
 
 	entitlementMode := config.InstanceTypeSaaS
 	if instanceType == config.InstanceTypeSelfHosted {
@@ -263,6 +281,8 @@ func (h *Handler) GetCapabilities(c *gin.Context) {
 	if serverVersion == "" {
 		serverVersion = defaultServerVersion
 	}
+	emailPolicy := config.EffectiveEmailPolicy(instanceType, h.cfg.EmailPolicy)
+	agePolicy := config.EffectiveAgePolicy(instanceType, h.cfg.AgePolicy)
 
 	resp := Response{
 		Server: ServerInfo{
@@ -271,14 +291,11 @@ func (h *Handler) GetCapabilities(c *gin.Context) {
 			InstanceType: instanceType,
 		},
 		Auth: AuthInfo{
-			// Email verification is structurally required for password
-			// registration on every deployment — SMTP only changes the delivery
-			// channel (real email vs the dev stdout/Redis code path), not whether
-			// verification is enforced (see the internal/auth registration flow:
-			// pending users are not promoted until ConfirmRegistration). So this
-			// is a constant true, not a function of SMTP being configured.
-			EmailVerificationRequired: true,
+			EmailVerificationRequired: emailPolicy == config.EmailPolicyRequired,
 			ServiceInviteRequired:     selfHosted,
+			EmailPolicy:               emailPolicy,
+			AgePolicy:                 agePolicy,
+			LocalRecoveryModes:        config.LocalRecoveryModes(selfHosted, emailPolicy),
 			MFAEnabled:                true,
 			MFAMethods:                mfaMethods,
 			MFARequiredAtSignup:       h.cfg.RequireMFAAtSignup,
@@ -294,6 +311,7 @@ func (h *Handler) GetCapabilities(c *gin.Context) {
 			VoiceTiersSupported:             instanceType == config.InstanceTypeSaaS,
 			E2EEEnforcedEverywhere:          true,
 			MaxMembersPerServer:             maxMembersPerServer,
+			MaxGroupDMMembers:               dmlimits.MaxGroupParticipants,
 			EntitlementMode:                 entitlementMode,
 			ActivityHistorySupported:        activityHistorySupported(h.cfg),
 			MemberManagement:                h.memberManagement,

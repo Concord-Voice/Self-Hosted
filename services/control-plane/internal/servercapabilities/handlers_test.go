@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dmlimits"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/servercapabilities"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/config"
@@ -67,9 +68,12 @@ func TestGetCapabilities_SelfHosted(t *testing.T) {
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
 	assert.Equal(t, "self-hosted", resp.Server.InstanceType)
 	assert.Equal(t, "dev", resp.Server.Version) // zero-value guard
-	assert.True(t, resp.Auth.EmailVerificationRequired,
-		"email verification is structurally required regardless of SMTP")
+	assert.False(t, resp.Auth.EmailVerificationRequired,
+		"self-hosted defaults to EMAIL_POLICY=optional")
 	assert.True(t, resp.Auth.ServiceInviteRequired)
+	assert.Equal(t, config.EmailPolicyOptional, resp.Auth.EmailPolicy)
+	assert.Equal(t, config.AgePolicyDisabled, resp.Auth.AgePolicy)
+	assert.Equal(t, []string{"email", "recovery_key", "trusted_device", "admin_token"}, resp.Auth.LocalRecoveryModes)
 	assert.Equal(t, []string{"totp"}, resp.Auth.MFAMethods)
 	assert.Equal(t, []string{}, resp.Auth.OAuthProviders)
 	assert.False(t, resp.Features.VoiceTiersSupported)
@@ -564,6 +568,19 @@ func TestGetCapabilities_ServerTagsSupported(t *testing.T) {
 	}
 }
 
+// Clients size the group DM member picker from this key.
+func TestGetCapabilities_MaxGroupDMMembers(t *testing.T) {
+	w, c := newTestContext()
+	servercapabilities.NewHandler(&config.Config{}).GetCapabilities(c)
+
+	require.Equal(t, http.StatusOK, w.Code)
+	var body map[string]any
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &body))
+	features, ok := body["features"].(map[string]any)
+	require.True(t, ok, "features object missing")
+	assert.EqualValues(t, dmlimits.MaxGroupParticipants, features["maxGroupDMMembers"])
+}
+
 // Clients gate the Airspace entry point on this key: a server without the
 // directory routes must not be offered a page that only answers 404.
 func TestGetCapabilities_AirspaceSupported(t *testing.T) {
@@ -682,4 +699,47 @@ func TestGetCapabilities_ContentReportingSupported_ClampedFalseOnSelfHosted(t *t
 		assert.True(t, resp.Features.ContentReportingSupported)
 		assert.Contains(t, w.Body.String(), `"contentReportingSupported":true`)
 	})
+}
+
+func TestGetCapabilities_CVNetSSODeploymentIsolation(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		cfg  *config.Config
+		want []string
+	}{
+		{
+			name: "self-hosted disabled",
+			cfg:  &config.Config{InstanceType: config.InstanceTypeSelfHosted, CVNetSSO: config.CVNetSSOConfig{Enabled: false}},
+			want: []string{},
+		},
+		{
+			name: "self-hosted enabled suppresses google and apple",
+			cfg: &config.Config{
+				InstanceType: config.InstanceTypeSelfHosted,
+				CVNetSSO:     config.CVNetSSOConfig{Enabled: true, ClientID: "cvrp_hidden"},
+				GoogleSSO:    config.GoogleSSOConfig{Enabled: true},
+				AppleSSO:     config.AppleSSOConfig{Enabled: true},
+			},
+			want: []string{"cvnet"},
+		},
+		{
+			name: "saas never advertises cvnet",
+			cfg: &config.Config{
+				InstanceType: config.InstanceTypeSaaS,
+				CVNetSSO:     config.CVNetSSOConfig{Enabled: true, ClientID: "cvrp_hidden"},
+				GoogleSSO:    config.GoogleSSOConfig{Enabled: true},
+			},
+			want: []string{"google"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w, c := newTestContext()
+			servercapabilities.NewHandler(tc.cfg).GetCapabilities(c)
+			require.Equal(t, http.StatusOK, w.Code)
+			var resp servercapabilities.Response
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+			assert.Equal(t, tc.want, resp.Auth.OAuthProviders)
+			assert.NotContains(t, w.Body.String(), "cvrp_hidden")
+		})
+	}
 }

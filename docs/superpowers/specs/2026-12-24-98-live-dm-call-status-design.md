@@ -27,14 +27,15 @@ The ring ID is the call ID. The voice call lease already enforces this for an ac
 - `message_id`: the call ID, and the ID of the stored row for a terminal state
 - `created_at`: the position in the timeline
 - `call_event_payload`: the same object that the message list returns, with the two live states and the optional `answered_at`
+- `expires_at`: when the stored row expires, to compare with `expires_before` in `dm_purged`. It is `null` for a live state, or when the conversation has no message expiration. A later policy change can alter the stored value
 
 A terminal event is sent only after its row commits, and only to participants who can see that row, so a repeated event cannot bring back cleared history. The visibility check runs in the background, so the existing `dm_voice_call_timed_out`, `dm_voice_call_canceled` or `room_empty` event can arrive first. If the row could not be stored (for example, message storage is full), no terminal `dm_call_event` is sent, and the existing event still ends the live row. `dm_voice_call_canceled` with `canceled_by: someone_accepted` is not an end.
 
 **`GET /dm/conversations/{id}/voice/participants`** gains `call_event`, for a client that opens the conversation or reconnects in the middle of a call:
 
-- an object with the live state, in the event's shape
+- an object with the live state: the event's `message_id`, `created_at` and `call_event_payload`, without `conversation_id` and `expires_at`
 - `null`: the server confirms that no rung call is live. Participant rows older than the lease window count as left over
-- absent: the server cannot say (the lease lookup failed, or an accepted call has no participant yet, or recent participants have no lease). An older server also omits it. A client must keep what it has.
+- absent: the server cannot say (the lookup of the lease, the pending-ring marker or the marked row failed, or an accepted call has no participant yet, or recent participants have no lease, or a ring is ending, or the shared pending-ring marker names a ring that has no stored row). An older server also omits it. A client must keep what it has.
 
 For an answered call, the snapshot uses the time the first current participant joined for both `started_at` and `answered_at`, because the lease holds no times.
 
@@ -64,5 +65,5 @@ The event carries only what the stored row already gives the same participants: 
 ## Limits
 
 - A call that starts without a ring (joining a room directly) has no live row. Its completed row still appears when it ends.
-- Pending rings live in one control plane process. A client that reconnects to the other process during a deploy can lose a started row until the next event, because that process answers `null`.
-- If a call is accepted but nobody reaches the media room, no terminal event exists. After the accepted call's 60-second lease expires, opening the conversation again or reconnecting clears the live row.
+- Pending rings live in one control plane process. During a deploy, the other process sees only the shared pending-ring marker, so it leaves `call_event` out. The marker is set only when there is someone to ring. It lasts two minutes and names one ring: if both processes ring the same conversation, only the later ring is protected. If a ring ends and its row could not be stored, the row was deleted, or a ring request failed after it set the marker, the field stays out until the marker expires.
+- If a call is accepted but nobody reaches the media room, no terminal event exists. After the accepted call's 60-second lease and the ring's two-minute marker expire, opening the conversation again or reconnecting clears the live row.

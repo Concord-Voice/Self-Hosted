@@ -176,6 +176,8 @@ type ServerInvite struct {
 	ID                string     `json:"id" db:"id"`
 	ServerID          string     `json:"server_id" db:"server_id"`
 	Code              string     `json:"code" db:"code"`
+	StructuredCode    string     `json:"structured_code,omitempty" db:"-"`
+	ServiceID         string     `json:"service_id,omitempty" db:"-"`
 	CreatedBy         *string    `json:"created_by" db:"created_by"`
 	IsDirectoryInvite bool       `json:"is_directory_invite" db:"is_directory_invite"`
 	MaxUses           *int       `json:"max_uses" db:"max_uses"`

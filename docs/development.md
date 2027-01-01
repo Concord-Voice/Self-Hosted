@@ -635,6 +635,8 @@ directory belong to the intended service.
 | `COLLECTION_LIMITS_ENABLED` | `false` | Enables server-side write limits for selected collections. Paged reads use explicit `page=v1` negotiation and work independently of this flag. Before enabling it, run the [collection preflight](runbooks/collection-pagination-preflight.sql) and verify that supported clients handle cursors and legacy fallback. |
 | `INSTANCE_TYPE` | `saas` | Deployment/entitlement mode (`saas` or `self-hosted`) |
 | `RECOVERY_LEGACY_CODE` | `true` | `false` stops issuing and accepting the deprecated 6-digit email recovery code; recovery emails then always carry a recovery key. Clients that cannot accept a key cannot recover by email while it is `false`. Turning it off needs no wait: the next key request replaces any live code. It takes any boolean spelling (`false`, `0`, `FALSE`, …); a value that is not a boolean stops the control plane at startup. |
+| `ACCOUNT_RECOVERY_WINDOW` | `false` | `true` turns on the hardened email and password changes: a second factor on a device the account has not used for long, Google or Apple re-authentication, a new password for a signed-in person who forgot it, and the 24-hour recovery window with its notice. While it is off, those changes need only the current password and the account's own factor, and the routes that only the hardened changes use answer `404`. Turn it on only when every client in use handles the `403` code `secondary_mfa_required`. It takes any boolean spelling; a value that is not a boolean stops the control plane at startup. |
+| `RECOVERY_PORTAL_URL` | `https://concordvoice.chat/recovery` on `saas`, empty on `self-hosted` | Link in the notice that the server emails after an email or password change while `ACCOUNT_RECOVERY_WINDOW` is on. It must use HTTPS and carry no credentials, query or fragment. Any other value stops the control plane at startup. When it is empty, the notice has no link |
 | `SERVER_VERSION` | `dev` | Advertised server version for capability discovery |
 | `NATS_URL` | required | The development wrapper sets `tls://127.0.0.1:4222`. Compose uses `tls://nats:4222`. |
 | `NATS_NKEY_SEED` | required | Service-specific user seed value |
@@ -657,6 +659,13 @@ Main and admin config activation is transactional. Syntax, reload or start, and 
 Activity History stays off by default. For SaaS, the binary fixes the operator and
 privacy URL. For self-hosted development, invalid or missing disclosure keeps new
 opt-in unavailable. It does not prevent existing history reads or deletion.
+
+Installing the staged account erasure schema leaves the history choice disabled.
+Legacy backup, restore and startup remain available when there is no scoped
+erasure state. Scoped records block normal startup, and a recovery marker blocks wrapper
+startup. See
+the [backup and restore runbook](runbooks/selfhost-backup-restore.md#staged-862-recovery-boundary)
+for the checks and the conditions for retrying an interrupted legacy restore.
 
 ### Operations Metrics (Control Plane, Media Plane, and Ops Agent)
 

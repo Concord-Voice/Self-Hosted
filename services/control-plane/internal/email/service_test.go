@@ -11,8 +11,10 @@ import (
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"fmt"
+	"io"
 	"math/big"
 	"net"
+	"net/textproto"
 	"strings"
 	"sync"
 	"testing"
@@ -318,6 +320,7 @@ func TestTemplatesLoad(t *testing.T) {
 	assert.NotNil(t, recoveryTmpl)
 	assert.NotNil(t, ownershipTransferTmpl)
 	assert.NotNil(t, accountErasureConfirmationTmpl)
+	assert.NotNil(t, accountChangeRecoveryNoticeTmpl)
 }
 
 // ── Production Path Tests (mock SMTP) ───────────────────────────────────────
@@ -518,7 +521,16 @@ func TestSendMailAuthFailure(t *testing.T) {
 
 	err := svc.SendVerificationCode(testUserEmail, "123456")
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "SMTP auth")
+	assert.Regexp(t, `^SMTP auth: server answered \d{3}$`, err.Error())
+}
+
+// Of a server's reply only the code is kept.
+func TestSMTPStepErrorDropsTheServerText(t *testing.T) {
+	reply := fmt.Errorf("wrapped: %w", &textproto.Error{Code: 550, Msg: "no such user " + testUserEmail})
+	assert.EqualError(t, smtpStepError("SMTP RCPT TO", reply), "SMTP RCPT TO: server answered 550")
+	malformed := textproto.ProtocolError("invalid response code: no such user " + testUserEmail)
+	assert.EqualError(t, smtpStepError("SMTP RCPT TO", malformed), "SMTP RCPT TO: malformed server reply")
+	require.ErrorIs(t, smtpStepError("SMTP DATA", io.EOF), io.EOF)
 }
 
 func TestSendMailDialFailure(t *testing.T) {
@@ -625,4 +637,121 @@ func TestSendPromotionalGrant_DevModeNeverLogsSecretAndProdRefusesUnsetSMTP(t *t
 		ExpiresLabel:  "April 1, 2027",
 		Code:          secret,
 	}))
+}
+
+func TestSendAccountChangeRecoveryNoticeDevModeFailsClosed(t *testing.T) {
+	svc := newDevService()
+	err := svc.SendAccountChangeRecoveryNotice(testUserEmail, "email", "https://concordvoice.chat/recovery")
+	require.ErrorIs(t, err, ErrDeliveryNotConfigured)
+}
+
+func TestSendAccountChangeRecoveryNoticeProd(t *testing.T) {
+	addr, capture := startMockSMTP(t, mockSMTPOpts{advertiseSTARTTLS: true})
+	svc := newProdService(addr)
+
+	t.Run("email change with portal URL", func(t *testing.T) {
+		portal := "https://concordvoice.chat/recovery"
+		require.NoError(t, svc.SendAccountChangeRecoveryNotice(testUserEmail, "email", portal))
+		msg := capture.last()
+		assert.Contains(t, msg, "Subject: Security alert: your Concord Voice email was changed")
+		assert.Contains(t, msg, "primary email address")
+		assert.Contains(t, msg, "24 hours")
+		assert.Contains(t, msg, "compromised")
+		assert.Contains(t, msg, "different trusted device and network")
+		assert.Contains(t, msg, `href="`+portal+`"`)
+		assert.Contains(t, msg, "concordvoice.chat")
+		assert.NotContains(t, msg, portal+"?")
+		assert.NotContains(t, msg, "token=")
+	})
+
+	t.Run("password change with portal URL", func(t *testing.T) {
+		portal := "https://concordvoice.chat/recovery"
+		require.NoError(t, svc.SendAccountChangeRecoveryNotice(testUserEmail, "password", portal))
+		msg := capture.last()
+		assert.Contains(t, msg, "Subject: Security alert: your Concord Voice password was changed")
+		assert.Contains(t, msg, "Your account password was changed")
+		assert.Contains(t, msg, "24 hours")
+		assert.Contains(t, msg, `href="`+portal+`"`)
+	})
+
+	t.Run("empty portal URL omits link and instructs to open app", func(t *testing.T) {
+		require.NoError(t, svc.SendAccountChangeRecoveryNotice(testUserEmail, "email", ""))
+		msg := capture.last()
+		assert.Contains(t, msg, "Open the Concord Voice app and start the Recovery flow")
+		assert.NotContains(t, msg, "Open Recovery Portal")
+		assert.NotContains(t, msg, `href=""`)
+	})
+}
+
+func TestSendAccountChangeRecoveryNoticeValidation(t *testing.T) {
+	addr, capture := startMockSMTP(t, mockSMTPOpts{advertiseSTARTTLS: true})
+	svc := newProdService(addr)
+
+	for _, kind := range []string{"", "username", "email\r\n", "EMAIL", "phone"} {
+		require.ErrorContains(t, svc.SendAccountChangeRecoveryNotice(testUserEmail, kind, "https://concordvoice.chat/recovery"), "invalid account change kind", kind)
+	}
+
+	for name, portal := range map[string]string{ //nolint:gosec // negative test cases for rejected URL shapes
+		"http scheme":   "http://concordvoice.chat/recovery",
+		"javascript":    "javascript:alert(1)",
+		"missing host":  "https:///recovery",
+		"with query":    "https://concordvoice.chat/recovery?token=secret",
+		"force query":   "https://concordvoice.chat/recovery?",
+		"with fragment": "https://concordvoice.chat/recovery#x",
+		"with userinfo": "https://user:pass@concordvoice.chat/recovery", // pragma: allowlist secret; trufflehog:ignore -- synthetic URL fixture
+		"crlf":          "https://concordvoice.chat/recovery\r\n",
+	} {
+		require.ErrorContains(t, svc.SendAccountChangeRecoveryNotice(testUserEmail, "email", portal), "invalid recovery portal URL", name)
+	}
+
+	require.ErrorContains(t, svc.SendAccountChangeRecoveryNotice("victim@example.com\r\nBcc: evil@example.com", "email", "https://concordvoice.chat/recovery"), "invalid to address")
+	assert.Empty(t, capture.last(), "rejected calls must not send email")
+}
+
+func TestSendSecurityNoticeWithoutDeliveryFails(t *testing.T) {
+	svc := NewService(&config.Config{SMTPHost: "", Environment: "production"}, logger.New("test"))
+	require.ErrorIs(t, svc.SendSecurityNotice(testUserEmail, "Security alert", "Your authenticator changed."), ErrDeliveryNotConfigured)
+}
+
+func TestSendSecurityNoticeDevMode(t *testing.T) {
+	svc := newDevService()
+	require.NoError(t, svc.SendSecurityNotice(testUserEmail, "Security\r\nalert", "Your authenticator changed."))
+}
+
+func TestSendSecurityNoticeRejectsControlCharsInRecipient(t *testing.T) {
+	svc := NewService(&config.Config{SMTPHost: "smtp.example.test", SMTPFrom: testFrom, Environment: "production"}, logger.New("test"))
+	err := svc.SendSecurityNotice("bad\r\n@example.com", "Security alert", "Body")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "control character")
+}
+
+func TestSendSecurityNoticeProd(t *testing.T) {
+	addr, capture := startMockSMTP(t, mockSMTPOpts{advertiseSTARTTLS: true})
+	svc := newProdService(addr)
+	require.NoError(t, svc.SendSecurityNotice(testUserEmail, "Security <alert>", "Authenticator changed & verified."))
+	msg := capture.last()
+	assert.Contains(t, msg, "Security &lt;alert&gt;")
+	assert.Contains(t, msg, "Authenticator changed &amp; verified.")
+	assert.Contains(t, msg, "To: <"+testUserEmail+">")
+}
+
+func TestSendSecurityNoticeAddressValidationErrors(t *testing.T) {
+	tests := []struct {
+		name    string
+		from    string
+		to      string
+		wantErr string
+	}{
+		{name: "control char in from", from: "bad\r\n@example.com", to: testUserEmail, wantErr: "control character"},
+		{name: "invalid from address", from: "not-an-address", to: testUserEmail, wantErr: "invalid from address"},
+		{name: "invalid to address", from: testFrom, to: "not-an-address", wantErr: "invalid to address"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := NewService(&config.Config{SMTPHost: "smtp.example.test", SMTPFrom: tc.from, Environment: "production"}, logger.New("test"))
+			err := svc.SendSecurityNotice(tc.to, "Security alert", "Body")
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.wantErr)
+		})
+	}
 }

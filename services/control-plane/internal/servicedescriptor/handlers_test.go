@@ -70,7 +70,11 @@ func TestGetDescriptor_SelfHosted(t *testing.T) {
 	assert.Equal(t, "0.5.0", resp.Compatibility.MinSPAVersion)
 
 	assert.Equal(t, "invite_only", resp.Registration.Mode)
-	assert.True(t, resp.Registration.EmailVerificationRequired)
+	assert.False(t, resp.Registration.EmailVerificationRequired)
+	assert.True(t, resp.Registration.ServiceInviteRequired)
+	assert.Equal(t, config.EmailPolicyOptional, resp.Registration.EmailPolicy)
+	assert.Equal(t, config.AgePolicyDisabled, resp.Registration.AgePolicy)
+	assert.Equal(t, []string{"email", "recovery_key", "trusted_device", "admin_token"}, resp.Registration.LocalRecoveryModes)
 	assert.Empty(t, resp.Auth.OAuthProviders) // self-hosted suppresses Google/Apple
 	assert.True(t, resp.Auth.PasskeysSupported)
 	assert.Equal(t, []string{"totp", "webauthn"}, resp.Auth.MFAMethods)
@@ -114,4 +118,47 @@ func TestGetDescriptor_NilServiceIDFailsClosed(t *testing.T) {
 	w := performGet(h)
 	require.Equal(t, http.StatusServiceUnavailable, w.Code)
 	assert.Equal(t, "no-store, no-cache, must-revalidate, max-age=0", w.Header().Get("Cache-Control"))
+}
+
+func TestGetDescriptor_CVNetSSODeploymentIsolation(t *testing.T) {
+	serviceID := uuid.New()
+	for _, tc := range []struct {
+		name string
+		cfg  *config.Config
+		want []string
+	}{
+		{
+			name: "self-hosted cvnet disabled",
+			cfg:  &config.Config{InstanceType: config.InstanceTypeSelfHosted, CVNetSSO: config.CVNetSSOConfig{Enabled: false}},
+			want: []string{},
+		},
+		{
+			name: "self-hosted cvnet enabled suppresses google and apple",
+			cfg: &config.Config{
+				InstanceType: config.InstanceTypeSelfHosted,
+				CVNetSSO:     config.CVNetSSOConfig{Enabled: true, ClientID: "cvrp_secret_id"},
+				GoogleSSO:    config.GoogleSSOConfig{Enabled: true, ClientID: "google_cid"},
+				AppleSSO:     config.AppleSSOConfig{Enabled: true, ClientID: "apple_cid"},
+			},
+			want: []string{"cvnet"},
+		},
+		{
+			name: "saas never advertises cvnet",
+			cfg: &config.Config{
+				InstanceType: config.InstanceTypeSaaS,
+				CVNetSSO:     config.CVNetSSOConfig{Enabled: true, ClientID: "cvrp_secret_id"},
+				GoogleSSO:    config.GoogleSSOConfig{Enabled: true, ClientID: "google_cid"},
+			},
+			want: []string{"google"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := performGet(servicedescriptor.NewHandler(tc.cfg, serviceID))
+			require.Equal(t, http.StatusOK, w.Code)
+			var resp servicedescriptor.Response
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+			assert.Equal(t, tc.want, resp.Auth.OAuthProviders)
+			assert.NotContains(t, w.Body.String(), "cvrp_secret_id")
+		})
+	}
 }

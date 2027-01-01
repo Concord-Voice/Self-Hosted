@@ -32,6 +32,8 @@ type Handler struct {
 	allowedOrigins     []string
 	requireAttestation bool
 	attestationLog     *logger.Logger
+	// emailPolicy is the deployment's effective email policy. Empty means required.
+	emailPolicy string
 	// clientMinimums is optional: empty values preserve the existing admission path.
 	clientMinimums middleware.ClientMinimums
 	// fence enforces the per-user credential epoch on both WS auth paths
@@ -93,6 +95,11 @@ func NewHandler(hub *Hub, db *sql.DB, redisClient *redis.Client, jwtSecret strin
 func (h *Handler) SetAttestation(required bool, log *logger.Logger) {
 	h.requireAttestation = required
 	h.attestationLog = log
+}
+
+// SetEmailPolicy sets the effective email policy that token admission applies.
+func (h *Handler) SetEmailPolicy(policy string) {
+	h.emailPolicy = policy
 }
 
 // SetClientMinimums configures the optional per-platform client-version admission floors.
@@ -286,6 +293,18 @@ func (h *Handler) admitRegisteredClient(c *gin.Context, userID uuid.UUID, client
 		client.requestUnregister()
 		return false
 	}
+	if err := h.checkInRecovery(c.Request.Context(), userID.String()); err != nil {
+		client.stopTokenExpiry()
+		log.Printf("Evicting WebSocket client for user %s: recovery containment check refused: %v", sanitizeLogValue(userID.String()), err)
+		if errors.Is(err, errAccountInRecovery) {
+			client.closeRevokedConnection()
+		} else {
+			closeRetryableConnection(client, "Authentication temporarily unavailable")
+		}
+		client.cancelIngressLifecycle()
+		client.requestUnregister()
+		return false
+	}
 	if client.tokenExpired() {
 		client.closeExpiredToken()
 		client.requestUnregister()
@@ -304,10 +323,33 @@ func (h *Handler) admitRegisteredClient(c *gin.Context, userID uuid.UUID, client
 	return true
 }
 
+var errAccountInRecovery = errors.New("account in recovery")
+
+// closeRetryableConnection sends RFC 6455 1013 (Try Again Later) before
+// closing so clients treat transient dependency outages as retryable rather
+// than a terminal session revocation.
+func closeRetryableConnection(client *Client, reason string) {
+	if client.Conn == nil {
+		return
+	}
+	if err := client.Conn.WriteControl(
+		websocket.CloseMessage,
+		websocket.FormatCloseMessage(websocket.CloseTryAgainLater, reason),
+		time.Now().Add(time.Second),
+	); err != nil {
+		log.Printf("WebSocket retryable close frame failed: %s", describeSocketFailure(err))
+	}
+	if err := client.Conn.Close(); err != nil && !alreadyDisconnected(err) {
+		log.Printf("Failed to close retryable WebSocket: %s", describeSocketFailure(err))
+	}
+}
+
 // webSocketAuthFailure maps an authentication error to its HTTP status and
 // client-facing message.
 func webSocketAuthFailure(err error) (int, string) {
 	switch {
+	case errors.Is(err, errAccountInRecovery):
+		return http.StatusForbidden, "Account is currently in recovery"
 	case errors.Is(err, loginfamily.ErrUnavailable):
 		return http.StatusServiceUnavailable, "Authentication temporarily unavailable"
 	case errors.Is(err, loginfamily.ErrContract):
@@ -315,6 +357,23 @@ func webSocketAuthFailure(err error) (int, string) {
 	default:
 		return http.StatusUnauthorized, "Unauthorized"
 	}
+}
+
+// checkInRecovery enforces the always-on in_recovery containment gate for
+// WebSocket authentication and post-registration admission. It fails closed on
+// missing or failing database checks.
+func (h *Handler) checkInRecovery(ctx context.Context, userID string) error {
+	if h.db == nil {
+		return fmt.Errorf("in-recovery check unavailable: %w", loginfamily.ErrUnavailable)
+	}
+	inRecovery, err := middleware.CheckInRecovery(ctx, h.db, h.redis, userID)
+	if err != nil {
+		return fmt.Errorf("in-recovery check unavailable: %w", errors.Join(loginfamily.ErrUnavailable, err))
+	}
+	if inRecovery {
+		return errAccountInRecovery
+	}
+	return nil
 }
 
 // recheckTokenTheft repeats the theft gate after hub registration. The theft
@@ -393,6 +452,9 @@ func (h *Handler) authenticateViaTicket(c *gin.Context, ticket string) (uuid.UUI
 	// keys on userID.String(); this makes the ticket rail state that invariant
 	// itself rather than inherit it from whatever IssueTicket happened to store.
 	if err := h.checkUserDisabled(c, userID.String()); err != nil {
+		return uuid.Nil, "", err
+	}
+	if err := h.checkInRecovery(c.Request.Context(), userID.String()); err != nil {
 		return uuid.Nil, "", err
 	}
 	if h.fence != nil {
@@ -541,13 +603,15 @@ func (h *Handler) validateAccessToken(ctx context.Context, tokenString string) (
 	if err != nil {
 		return accessTokenAuth{}, err
 	}
-	// Share HTTP bearer auth's live disabled/email state while retaining the
-	// WebSocket policy that an explicitly unverified token is rejected here.
+	// Share HTTP bearer auth's live disabled/email state and its email policy.
 	emailVerified, err := middleware.VerifyLiveTokenState(ctx, h.redis, h.db, userID.String(), claims)
 	if err != nil {
 		return accessTokenAuth{}, err
 	}
-	if !emailVerified {
+	if err := h.checkInRecovery(ctx, userID.String()); err != nil {
+		return accessTokenAuth{}, err
+	}
+	if !middleware.EmailRequirementMet(h.emailPolicy, middleware.HasEmailFromClaims(claims), emailVerified) {
 		return accessTokenAuth{}, fmt.Errorf("email verification required")
 	}
 	tokenEpoch, _ := claims["cred_epoch"].(string)

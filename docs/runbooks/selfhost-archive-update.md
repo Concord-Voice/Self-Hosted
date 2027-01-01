@@ -7,10 +7,22 @@ and migration path that passed. The [v0.4.0 acceptance receipt](https://github.c
 covers a fresh install under its documented local and temporary-tunnel scope.
 The [v0.6.0 acceptance](selfhost-release.md#v060-acceptance) covers the update from v0.5.0
 and the rollback to v0.5.0 with its backup.
+The [v0.7.2 acceptance](selfhost-release.md#v072-acceptance) covers the update from v0.6.0.
+It does not cover going back to v0.6.0.
+The [v1.0.1 acceptance](selfhost-release.md#v101-acceptance) covers the update from v0.7.2.
+It does not cover going back to v0.7.2.
 The migration-bearing v0.3.0 upgrade and its paired backup and restore remain unverified.
 
 `concord-selfhost update --to TAG` is the separate
 [Git-checkout update command](selfhost-backup-restore.md#updating-to-a-release-tag).
+It works only from a trusted Git checkout with configured release keys. The
+Host Agent checks those local requirements before WebAuthn authorization or
+backup admission.
+
+A package or extracted archive has no supported automated `update` route.
+Use this runbook for a manually verified archive transition. It does not add
+an archive-update action to the Host Agent or the Admin Console.
+
 The archive procedure uses the official build attestations for both packages
 and keeps the installed Compose project at its original path.
 
@@ -99,20 +111,26 @@ verified identities differ from the release record.
    Backups from the wrapper cover the main database and bundled object
    storage. BYO S3 requires a matching, independently verified bucket backup
    and recovery procedure.
-4. Suspend application writes and automated deploys for the maintenance
+4. If the prior release encrypts backups, [set up the backup key](selfhost-backup-restore.md#set-up-the-backup-key)
+   before this window. Suspend application writes and automated deploys for the maintenance
    window. Check prior health before stopping services. For new-host or
    migration-bearing recovery, follow the [coordinated recovery capture](selfhost-backup-restore.md#capturing-a-coordinated-recovery-set)
    before moving either tree. It requires a stopped JetStream copy, quiesced
    bundled MinIO or BYO S3, and the required PostgreSQL cluster role metadata.
-   Leave PostgreSQL running so the wrapper can capture its dump. Use an
-   independent, private backup destination.
+   Leave PostgreSQL running so the wrapper can capture its dump. For an
+   update on the same host, use the order in
+   [keep a rollback point](selfhost-backup-restore.md#before-the-update-keep-a-rollback-point):
+   stop, copy NATS, start only PostgreSQL, back up. Use an independent,
+   private backup destination.
 
    ```bash
    "$install_root/infrastructure/deploy/concord-selfhost" backup --out "$backup_dir" --json
    ```
 
-   Check for a successful backup and its expected parts. Verify the
-   backup manifest and any companion capture checksums privately. Keep the
+   Check for a successful backup. For a `.sealed` archive, `backup` has
+   already read the file back and checked its manifest: record the file's
+   SHA-256. For an unencrypted archive, check its parts and manifest
+   privately. Verify any companion capture checksums privately. Keep the
    matched set encrypted off-host with the prior archive's exact identity. The backup includes the entire
    `.env`. Keep the backup and all copies of the environment out of evidence
    and logs. See [backup and restore](selfhost-backup-restore.md).
@@ -191,10 +209,19 @@ deployment user. Carry the existing activation receipt only when required
 and approved for the pair, with the same permissions. Apply any reviewed
 target-only changes in the staged `.env` and retain its mode.
 
+The `backups/` directory belongs to the old tree. Move it as the deployment
+user, so that the hourly removal still finds the archives:
+`[ ! -d "$install_root/backups" ] || mv -T -- "$install_root/backups" "$target_root/backups"`.
+If you go back to the prior tree, move it back in the same way. If you have
+run `backup-key confirm` and the prior release does not encrypt backups, first
+[write the original archive](selfhost-backup-restore.md#returning-to-a-release-without-encrypted-backups)
+with the target release.
+
 If the coordinated recovery capture already completed the prior release's
 stop sequence, use the same selected model to stop PostgreSQL after the
 dump. Otherwise stop the stack with the prior wrapper. Continue only after
-the applicable stop completes successfully.
+the applicable stop completes successfully. If v0.6.0's `stop` times out on
+a slow server, see the [v0.7.2 update notes](selfhost-quickstart.md#existing-upgrade-instructions).
 
 ```bash
 "$install_root/infrastructure/deploy/concord-selfhost" stop
@@ -389,6 +416,7 @@ before running restore at the original install root.
    ```
 
 3. Run the prior wrapper's restore using the independently verified backup.
+   For a `.sealed` backup, have the machine with the private backup key ready.
    Restore checks the archive's release, storage
    mode, checksums and environment. It matches the packaged `VERSION`,
    so also use the recorded prior archive digest to establish that this

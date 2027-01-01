@@ -52,6 +52,16 @@ Host Agent serves before a self-hosted server is installed (#187). It shares
 it for development; its `/api/*` calls need the agent or a test intercept. See
 `docs/runbooks/selfhost-host-agent.md`.
 
+## Account Recovery Portal
+
+`recovery/` is an isolated third entry point: the standalone browser Account
+Recovery Portal served by the control plane at `/recovery/` when
+`ACCOUNT_RECOVERY_WINDOW=true` (#938). It does not alias `/src` so zero admin
+code is bundled. `npm run build:recovery` writes it to `dist-recovery/`, with
+`/recovery/` as its base. `npx vite -c vite.recovery.config.ts` serves it for
+development; its `/api/v1/auth/recovery/portal/*` calls need the control plane
+or a test intercept. See `docs/runbooks/account-recovery.md`.
+
 ## Production image
 
 The control-plane Dockerfile reads this package through the named `admin_ui`

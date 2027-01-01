@@ -24,6 +24,7 @@ import (
 	"strings"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/auth"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/cvnetoidc"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/database"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/hostagent"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/managedredis"
@@ -50,7 +51,7 @@ const verbUnlock = "unlock"
 const verbReenableAgeAccount = "reenable-age-account"
 
 // adminCtlUsage is the one verb list shown for a missing or unknown verb.
-const adminCtlUsage = "bootstrap|reset-enrollment|unlock|lookup-id|export-agent-authorizer|service-invite|service-role|reenable-age-account"
+const adminCtlUsage = "bootstrap|reset-enrollment|unlock|lookup-id|export-agent-authorizer|service-invite|service-role|reenable-age-account|issue-user-recovery|oidc-client|oidc-key"
 
 const agentAuthorizerProjectionPath = "/etc/concord-voice/agent-authorizers/authorizers.json"
 
@@ -58,9 +59,11 @@ const agentAuthorizerProjectionPath = "/etc/concord-voice/agent-authorizers/auth
 // Tests construct this against the isolated PG/Redis stack and an in-memory
 // stdin/stdout, so the verbs run with no real TTY and no global state.
 type adminCtlDeps struct {
-	repo   *AdminRepo
-	audit  *AuditLog
-	enroll *EnrollmentStore
+	db           *sql.DB
+	instanceType string
+	repo         *AdminRepo
+	audit        *AuditLog
+	enroll       *EnrollmentStore
 	// lockout is the sign-in lockout the unlock verb clears.
 	lockout *Lockout
 	// redis backs user_disabled:<id> denylist cleanup on reenable-age-account.
@@ -77,6 +80,7 @@ type adminCtlDeps struct {
 	authorizerProjectionPath string
 	listAuthorizers          func(string) ([]hostagent.AuthorizerListing, error)
 	serviceInvites           *serviceinvites.Service
+	oidcStore                *cvnetoidc.Store
 }
 
 type discardSecurityEvents struct{}
@@ -151,6 +155,8 @@ func RunAdminCtl(args []string) int {
 		return writer, writer, nil
 	}
 	deps := adminCtlDeps{
+		db:            db,
+		instanceType:  cfg.InstanceType,
 		repo:          NewAdminRepo(db),
 		audit:         NewAuditLog(db),
 		enroll:        NewEnrollmentStore(rdb),
@@ -167,6 +173,7 @@ func RunAdminCtl(args []string) int {
 	if idErr := db.QueryRowContext(context.Background(), `SELECT public_service_id FROM server_identity LIMIT 1`).Scan(&publicServiceID); idErr == nil && publicServiceID != uuid.Nil {
 		deps.serviceInvites = serviceinvites.NewService(db, publicServiceID)
 	}
+	deps.oidcStore = buildAdminOIDCStore(cfg, db)
 	if hostAgentProjectionEnabled(filepath.Dir(agentAuthorizerProjectionPath)) {
 		deps.authorizerProjectionPath = agentAuthorizerProjectionPath
 	}
@@ -264,6 +271,24 @@ func runAdminCtl(ctx context.Context, deps adminCtlDeps, args []string) int {
 	case verbServiceRole:
 		if err := runServiceRoleCLI(ctx, deps, rest); err != nil {
 			outf(deps.stderr, "admin service-role failed: %v\n", err)
+			return 1
+		}
+		return 0
+	case verbIssueUserRecovery:
+		if err := runIssueUserRecoveryCLI(ctx, deps, rest); err != nil {
+			outf(deps.stderr, "admin issue-user-recovery failed: %v\n", err)
+			return 1
+		}
+		return 0
+	case verbOIDCClient:
+		if err := runOIDCClientCLI(ctx, deps, rest); err != nil {
+			outf(deps.stderr, "admin oidc-client failed: %v\n", err)
+			return 1
+		}
+		return 0
+	case verbOIDCKey:
+		if err := runOIDCKeyCLI(ctx, deps, rest); err != nil {
+			outf(deps.stderr, "admin oidc-key failed: %v\n", err)
 			return 1
 		}
 		return 0

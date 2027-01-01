@@ -945,7 +945,8 @@ export class NatsService {
     try {
       const family = familyForSubject(subject);
       const encoded = family
-        ? jsonCodec.encode(
+        ? // sign() returns the finished wire text. The JSON codec would quote it again.
+          new TextEncoder().encode(
             this.lifecycleKeyring().sign(family, subject, JSON.stringify(data), Date.now())
           )
         : jsonCodec.encode(data);

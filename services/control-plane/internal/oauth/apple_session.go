@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/config"
 	"github.com/gin-gonic/gin"
 )
 
@@ -23,6 +24,40 @@ type appleSessionRequest struct {
 	IDToken       string `json:"id_token" binding:"required"`
 	State         string `json:"state" binding:"required"`
 	AppleUserData string `json:"apple_user_data,omitempty"`
+}
+
+func (h *Handler) resolveClientDrivenProvider(c *gin.Context) (string, Provider, bool) {
+	providerName := c.Param("provider")
+	if providerName != "apple" && providerName != "google" && providerName != CVNetProviderName {
+		c.JSON(http.StatusNotFound, gin.H{"error_code": "unknown_provider"})
+		return "", nil, false
+	}
+	provider, err := h.deps.Registry.Get(providerName)
+	if err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error_code": "unknown_provider"})
+		return "", nil, false
+	}
+	return providerName, provider, true
+}
+
+func bindBoundedSSORequest(c *gin.Context, dst any) bool {
+	if err := bindSSORequest(c, dst); err != nil {
+		if errors.Is(err, errSSORequestTooLarge) {
+			c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error_code": "request_too_large"})
+			return false
+		}
+		c.JSON(http.StatusBadRequest, gin.H{"error_code": "invalid_request"})
+		return false
+	}
+	return true
+}
+
+func (h *Handler) consumeSessionState(c *gin.Context, providerName, state string) (*ssoStateRecord, bool) {
+	if len(state) > maxStateLength {
+		c.JSON(http.StatusBadRequest, gin.H{"error_code": "invalid_request"})
+		return nil, false
+	}
+	return h.consumeAndVerifySSOState(c.Request.Context(), c, providerName, state)
 }
 
 // ProviderSession implements POST /api/v1/auth/sso/:provider/session —
@@ -50,35 +85,24 @@ type appleSessionRequest struct {
 //     existing respond* terminal step — byte-identical response shapes, so
 //     the renderer's register/link/MFA paths are untouched.
 func (h *Handler) ProviderSession(c *gin.Context) {
-	providerName := c.Param("provider")
-	if providerName != "apple" && providerName != "google" {
-		c.JSON(http.StatusNotFound, gin.H{"error_code": "unknown_provider"})
-		return
-	}
-	provider, err := h.deps.Registry.Get(providerName)
-	if err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error_code": "unknown_provider"})
+	providerName, provider, ok := h.resolveClientDrivenProvider(c)
+	if !ok {
 		return
 	}
 
 	var req appleSessionRequest
-	if err := bindSSORequest(c, &req); err != nil {
-		if errors.Is(err, errSSORequestTooLarge) {
-			c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error_code": "request_too_large"})
-			return
-		}
-		c.JSON(http.StatusBadRequest, gin.H{"error_code": "invalid_request"})
-		return
-	}
-	if len(req.State) > maxStateLength {
-		c.JSON(http.StatusBadRequest, gin.H{"error_code": "invalid_request"})
+	if !bindBoundedSSORequest(c, &req) {
 		return
 	}
 
 	ctx := c.Request.Context()
 
-	rec, ok := h.consumeAndVerifySSOState(ctx, c, providerName, req.State)
+	rec, ok := h.consumeSessionState(c, providerName, req.State)
 	if !ok {
+		return
+	}
+	if rec.Intent == ssoIntentReauth {
+		c.JSON(http.StatusUnauthorized, gin.H{"error_code": "invalid_state"})
 		return
 	}
 
@@ -91,6 +115,8 @@ func (h *Handler) ProviderSession(c *gin.Context) {
 		info, ok = h.appleSessionUserInfo(ctx, c, p, &req, rec.Nonce)
 	case *GoogleProvider:
 		info, ok = h.googleSessionUserInfo(ctx, c, p, rec.Nonce, req.IDToken)
+	case *CVNetProvider:
+		info, ok = h.cvnetSessionUserInfo(ctx, c, p, rec.Nonce, req.IDToken)
 	default:
 		c.JSON(http.StatusNotFound, gin.H{"error_code": "unknown_provider"})
 		return
@@ -191,4 +217,49 @@ func (h *Handler) googleSessionUserInfo(ctx context.Context, c *gin.Context, p *
 		AvatarURL:      claims.Picture,
 		IsRelayEmail:   false,
 	}, true
+}
+
+func (h *Handler) cvnetSessionUserInfo(ctx context.Context, c *gin.Context, p *CVNetProvider, nonce, idToken string) (*UserInfo, bool) {
+	claims, vErr := p.ValidateIDToken(ctx, idToken, nonce)
+	if vErr != nil {
+		if errors.Is(vErr, ErrCVNetSSOUnavailable) {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error_code": "cvnet_sso_unavailable"})
+			return nil, false
+		}
+		c.JSON(http.StatusUnauthorized, gin.H{"error_code": "invalid_id_token"})
+		return nil, false
+	}
+	policy := h.effectiveEmailPolicy()
+	claimed, err := h.deps.Redis.SetNX(ctx, cvnetReplayKey(claims.Issuer, claims.JTI), "1", cvnetReplayTTL(claims.ExpiresAt)).Result()
+	if err != nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error_code": "redis_unavailable"})
+		return nil, false
+	}
+	if !claimed {
+		c.JSON(http.StatusUnauthorized, gin.H{"error_code": "invalid_id_token"})
+		return nil, false
+	}
+	email, emailVerified := applyCVNetEmailPolicy(policy, claims)
+	if policy == config.EmailPolicyRequired && !emailVerified {
+		c.JSON(http.StatusForbidden, gin.H{"error_code": "oauth_email_unverified"})
+		return nil, false
+	}
+	return &UserInfo{
+		Provider:       CVNetProviderName,
+		ProviderIssuer: claims.Issuer,
+		ProviderUserID: claims.Subject,
+		Email:          email,
+		EmailVerified:  emailVerified,
+		IsRelayEmail:   false,
+	}, true
+}
+
+func applyCVNetEmailPolicy(policy string, claims *CVNetIDClaims) (string, bool) {
+	if policy == config.EmailPolicyDisabled {
+		return "", false
+	}
+	if claims.Email != "" && claims.EmailVerified {
+		return claims.Email, true
+	}
+	return "", false
 }

@@ -23,6 +23,9 @@ type RekeyResult struct {
 	Skipped int            // rows skipped by the CAS guard (concurrently changed)
 	Pending int            // completed live pass: rows still not sealed under the active version, Failed rows included
 	Failed  []RekeyFailure // rows that could not be decrypted (left untouched)
+	// SnapshotPending counts live account recovery snapshots that still need a
+	// non-active key. It is not part of Pending: a re-run cannot clear it, time can.
+	SnapshotPending int
 }
 
 // Rekey re-encrypts every user_mfa_totp row not sealed under ring's active
@@ -54,11 +57,7 @@ func Rekey(ctx context.Context, db *sql.DB, ring *Keyring, batchSize int, dryRun
 	active := ring.ActiveVersion()
 
 	if dryRun {
-		var err error
-		if res.Scanned, err = countPendingRows(ctx, db, active); err != nil {
-			return res, err
-		}
-		return res, nil
+		return rekeyDryRun(ctx, db, active)
 	}
 
 	// Keyset pagination on the native uuid PK. An empty cursor is the first page
@@ -72,7 +71,7 @@ func Rekey(ctx context.Context, db *sql.DB, ring *Keyring, batchSize int, dryRun
 			return res, err
 		}
 		if len(batch) == 0 {
-			res.Pending, err = countPendingRowsLocked(ctx, db, active)
+			res.Pending, res.SnapshotPending, err = countPendingRowsLocked(ctx, db, active)
 			if err != nil {
 				return res, fmt.Errorf("verify rekey convergence: %w", err)
 			}
@@ -83,6 +82,14 @@ func Rekey(ctx context.Context, db *sql.DB, ring *Keyring, batchSize int, dryRun
 			return res, err
 		}
 	}
+}
+
+func rekeyDryRun(ctx context.Context, db *sql.DB, active int) (res RekeyResult, err error) {
+	if res.Scanned, err = countPendingRows(ctx, db, active); err != nil {
+		return res, err
+	}
+	res.SnapshotPending, err = countSnapshotsOnOldKey(ctx, db, countTOTPSnapshotsSQL, active, false)
+	return res, err
 }
 
 // countPendingRows returns the number of seeds that still require a non-active
@@ -99,14 +106,51 @@ func countPendingRows(ctx context.Context, db *sql.DB, active int) (int, error) 
 
 const countPendingSQL = `SELECT COUNT(*) FROM user_mfa_totp WHERE key_version <> $1`
 
+const (
+	countTOTPSnapshotsSQL = `SELECT COUNT(*) FROM account_recovery_snapshots
+		WHERE expires_at > clock_timestamp() AND totp_key_version <> $1`
+	countPhoneSnapshotsSQL = `SELECT COUNT(*) FROM account_recovery_snapshots
+		WHERE expires_at > clock_timestamp() AND phone_encryption_key_version <> $1`
+)
+
+// countSnapshotsOnOldKey counts the live account recovery snapshots whose copy
+// of a factor still needs a non-active key. They are never re-sealed: they
+// expire on their own, and the old key must stay until they have. With lock it
+// first waits for writes in flight, so q must be a transaction. A database that
+// is older than the snapshots has none.
+func countSnapshotsOnOldKey(ctx context.Context, q rekeyQuerier, countSQL string, active int, lock bool) (int, error) {
+	var available bool
+	if err := q.QueryRowContext(ctx, `SELECT to_regclass('account_recovery_snapshots') IS NOT NULL`).Scan(&available); err != nil {
+		return 0, fmt.Errorf("check recovery snapshot schema: %w", err)
+	}
+	if !available {
+		return 0, nil
+	}
+	if lock {
+		if _, err := q.ExecContext(ctx, `LOCK TABLE account_recovery_snapshots IN SHARE MODE`); err != nil {
+			return 0, fmt.Errorf("lock recovery snapshots for convergence check: %w", err)
+		}
+	}
+	var pending int
+	if err := q.QueryRowContext(ctx, countSQL, active).Scan(&pending); err != nil {
+		return 0, fmt.Errorf("count pending recovery snapshots: %w", err)
+	}
+	return pending, nil
+}
+
+type rekeyQuerier interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}
+
 // countPendingRowsLocked is the live run's final count. The SHARE lock waits for
 // every in-flight write to user_mfa_totp to commit, so a write that read the old
 // key before the count cannot land after it unseen. It blocks writes only for
 // the count itself.
-func countPendingRowsLocked(ctx context.Context, db *sql.DB, active int) (_ int, err error) {
+func countPendingRowsLocked(ctx context.Context, db *sql.DB, active int) (_, _ int, err error) {
 	tx, err := db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
-		return 0, fmt.Errorf("begin convergence check: %w", err)
+		return 0, 0, fmt.Errorf("begin convergence check: %w", err)
 	}
 	defer func() {
 		if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) {
@@ -116,19 +160,23 @@ func countPendingRowsLocked(ctx context.Context, db *sql.DB, active int) (_ int,
 	// The timeout bounds the wait for in-flight writes, so a stuck writer
 	// fails the check instead of hanging the run.
 	if _, err = tx.ExecContext(ctx, `SET LOCAL lock_timeout = '15s'`); err != nil {
-		return 0, fmt.Errorf("set convergence lock timeout: %w", err)
+		return 0, 0, fmt.Errorf("set convergence lock timeout: %w", err)
 	}
 	if _, err = tx.ExecContext(ctx, `LOCK TABLE user_mfa_totp IN SHARE MODE`); err != nil {
-		return 0, fmt.Errorf("lock for convergence check: %w", err)
+		return 0, 0, fmt.Errorf("lock for convergence check: %w", err)
 	}
 	var pending int
 	if err = tx.QueryRowContext(ctx, countPendingSQL, active).Scan(&pending); err != nil {
-		return 0, fmt.Errorf("count pending rows: %w", err)
+		return 0, 0, fmt.Errorf("count pending rows: %w", err)
+	}
+	snapshots, err := countSnapshotsOnOldKey(ctx, tx, countTOTPSnapshotsSQL, active, true)
+	if err != nil {
+		return 0, 0, err
 	}
 	if err = tx.Commit(); err != nil {
-		return 0, fmt.Errorf("commit convergence check: %w", err)
+		return 0, 0, fmt.Errorf("commit convergence check: %w", err)
 	}
-	return pending, nil
+	return pending, snapshots, nil
 }
 
 // rekeyOutcome classifies what happened to a single row. The zero value is

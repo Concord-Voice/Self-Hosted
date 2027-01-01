@@ -71,6 +71,10 @@ func (f *FakeMFAVerifier) GetEnabledMethods(context.Context, string) ([]string, 
 
 // VerifyCodeTx implements stepup.MFATxCodeVerifier.
 func (f *FakeMFAVerifier) VerifyCodeTx(_ context.Context, _ *sql.Tx, _ string, purpose stepup.Purpose, code string) (bool, error) {
+	return f.judge(purpose, code)
+}
+
+func (f *FakeMFAVerifier) judge(purpose stepup.Purpose, code string) (bool, error) {
 	f.mu.Lock()
 	f.purposes = append(f.purposes, purpose)
 	f.mu.Unlock()
@@ -78,6 +82,16 @@ func (f *FakeMFAVerifier) VerifyCodeTx(_ context.Context, _ *sql.Tx, _ string, p
 		return false, f.Err
 	}
 	return f.AcceptCode != "" && code == f.AcceptCode, nil
+}
+
+// VerifyCodeWithMethodTx is VerifyCodeTx for the callers that also ask which
+// factor matched.
+func (f *FakeMFAVerifier) VerifyCodeWithMethodTx(_ context.Context, _ *sql.Tx, _ string, purpose stepup.Purpose, code string) (bool, string, error) {
+	ok, err := f.judge(purpose, code)
+	if !ok || err != nil {
+		return false, "", err
+	}
+	return true, "totp", nil
 }
 
 // Calls is the number of VerifyCodeTx calls so far.

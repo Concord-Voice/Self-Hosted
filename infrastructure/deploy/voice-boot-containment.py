@@ -40,6 +40,10 @@ class OperatorRefusal(Refusal):
     """A refusal whose fixed, identifier-free text the operator must act on."""
 
 
+class NoRetirementRoute(OperatorRefusal):
+    """A running boot that has neither retirement route at this moment."""
+
+
 def unique_object(pairs):
     value = {}
     for key, item in pairs:
@@ -582,9 +586,29 @@ def retirement_route(owner):
         return "graceful"
     if owner.physical_error is None:
         return "physical"
-    raise OperatorRefusal(f"running {owner.slot} cannot self-retire (no live protocol-4 transport) and its "
-                          "physical-stop retirement requires Linux host root (EUID 0) on local rootful Docker; "
-                          "refusing before stop (media left running)")
+    raise NoRetirementRoute(f"running {owner.slot} cannot self-retire (no live protocol-4 transport) and its "
+                            "physical-stop retirement requires Linux host root (EUID 0) on local rootful Docker; "
+                            "refusing before stop (media left running)")
+
+
+# Media asks the control plane for its health every 10 s. A check that fell into
+# the replacement of the control plane says "no transport" until the next one,
+# and a cached image build reaches the preflight before that.
+RECONNECT_SECONDS = 30
+
+
+def retirement_preflight(args):
+    deadline = time.monotonic() + RECONNECT_SECONDS
+    while True:
+        owner = ContainerObservation(args.container_id, args.slot, args.compose_project)
+        try:
+            return retirement_route(owner)
+        except NoRetirementRoute:
+            if time.monotonic() >= deadline:
+                raise
+        finally:
+            owner.close()
+        time.sleep(2)
 
 
 # Bounded budget for the caller's post-stop verify-retired, verify-stopped and
@@ -827,7 +851,7 @@ def main():
     owner_parser.add_argument("--container-id", required=True)
     owner_parser.add_argument("--slot", required=True, choices=sorted(SLOTS))
     owner_parser.add_argument("--compose-project", required=True)
-    owner_parser.add_argument("--timeout-seconds", type=int, choices=[45, 105], required=True)
+    owner_parser.add_argument("--timeout-seconds", type=int, choices=[45, 300], required=True)
     for operation in ("association-state", "association-invalidate", "association-read", "association-consume", "association-match", "stopped-identity"):
         association_parser = commands.add_parser(operation)
         if operation not in ("association-match", "stopped-identity"):
@@ -941,11 +965,7 @@ def main():
             finally:
                 owner.close()
         elif args.operation == "retirement-preflight":
-            owner = ContainerObservation(args.container_id, args.slot, args.compose_project)
-            try:
-                print(retirement_route(owner))
-            finally:
-                owner.close()
+            print(retirement_preflight(args))
         elif args.operation == "inventory":
             project, slots = configured_inventory(sys.stdin.buffer.read(2 * 1024 * 1024 + 1))
             print("\n".join([project] + slots))

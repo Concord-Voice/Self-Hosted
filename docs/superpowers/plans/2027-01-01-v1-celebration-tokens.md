@@ -32,18 +32,18 @@
 
 ---
 
-### Task 1: Squawk-Clean Schema Migrations `000285`–`000288` & Round-Trip Tests (`Self-Hosted`)
+### Task 1: Squawk-Clean Schema Migrations `000310`–`000313` & Round-Trip Tests (`Self-Hosted`)
 
 **Files:**
-- Create: `services/control-plane/migrations/000285_redemption_code_target_user.up.sql`
-- Create: `services/control-plane/migrations/000285_redemption_code_target_user.down.sql`
-- Create: `services/control-plane/migrations/000286_promo_campaign_deliveries.up.sql`
-- Create: `services/control-plane/migrations/000286_promo_campaign_deliveries.down.sql`
-- Create: `services/control-plane/migrations/000287_validate_promo_campaign_fks.up.sql`
-- Create: `services/control-plane/migrations/000287_validate_promo_campaign_fks.down.sql`
-- Create: `services/control-plane/migrations/000288_idx_redemption_codes_target_user.up.sql`
-- Create: `services/control-plane/migrations/000288_idx_redemption_codes_target_user.down.sql`
-- Test: `services/control-plane/internal/database/migration_000285_promo_campaign_test.go`
+- Create: `services/control-plane/migrations/000310_redemption_code_target_user.up.sql`
+- Create: `services/control-plane/migrations/000310_redemption_code_target_user.down.sql`
+- Create: `services/control-plane/migrations/000311_promo_campaign_deliveries.up.sql`
+- Create: `services/control-plane/migrations/000311_promo_campaign_deliveries.down.sql`
+- Create: `services/control-plane/migrations/000312_validate_promo_campaign_fks.up.sql`
+- Create: `services/control-plane/migrations/000312_validate_promo_campaign_fks.down.sql`
+- Create: `services/control-plane/migrations/000313_idx_redemption_codes_target_user.up.sql`
+- Create: `services/control-plane/migrations/000313_idx_redemption_codes_target_user.down.sql`
+- Test: `services/control-plane/internal/database/migration_000310_promo_campaign_test.go`
 
 **Interfaces:**
 - Produces:
@@ -52,7 +52,7 @@
 
 - [ ] **Step 1: Write the failing migration test**
 
-Create `services/control-plane/internal/database/migration_000285_promo_campaign_test.go`:
+Create `services/control-plane/internal/database/migration_000310_promo_campaign_test.go`:
 
 ```go
 package database_test
@@ -67,25 +67,25 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func migration000285SQL(t *testing.T, direction string) string {
+func migration000310SQL(t *testing.T, direction string) string {
 	t.Helper()
-	m285 := migrationReadFile(t, "../../migrations/000285_redemption_code_target_user."+direction+".sql")
-	m286 := migrationReadFile(t, "../../migrations/000286_promo_campaign_deliveries."+direction+".sql")
-	m287 := migrationReadFile(t, "../../migrations/000287_validate_promo_campaign_fks."+direction+".sql")
+	m285 := migrationReadFile(t, "../../migrations/000310_redemption_code_target_user."+direction+".sql")
+	m286 := migrationReadFile(t, "../../migrations/000311_promo_campaign_deliveries."+direction+".sql")
+	m287 := migrationReadFile(t, "../../migrations/000312_validate_promo_campaign_fks."+direction+".sql")
 	if direction == "down" {
 		return m287 + "\n" + m286 + "\n" + m285
 	}
 	return m285 + "\n" + m286 + "\n" + m287
 }
 
-func TestMigration000285_UpDownUpRoundTripAndConstraints(t *testing.T) {
+func TestMigration000310_UpDownUpRoundTripAndConstraints(t *testing.T) {
 	ts := testhelpers.SetupTestServer(t)
 	db := testhelpers.AdminDB(t)
 	tx, err := db.Begin()
 	require.NoError(t, err)
 	t.Cleanup(func() { migrationRollback(t, tx) })
 
-	_, err = tx.Exec(migration000285SQL(t, "down"))
+	_, err = tx.Exec(migration000310SQL(t, "down"))
 	require.NoError(t, err, "down must succeed when promo_campaign_deliveries has no sent rows")
 
 	var colExists, tableExists bool
@@ -96,7 +96,7 @@ func TestMigration000285_UpDownUpRoundTripAndConstraints(t *testing.T) {
 	assert.False(t, colExists)
 	assert.False(t, tableExists)
 
-	_, err = tx.Exec(migration000285SQL(t, "up"))
+	_, err = tx.Exec(migration000310SQL(t, "up"))
 	require.NoError(t, err, "up must reapply cleanly after down")
 
 	for _, name := range []string{
@@ -145,13 +145,13 @@ func TestMigration000285_UpDownUpRoundTripAndConstraints(t *testing.T) {
 
 	_, err = tx.Exec(`SAVEPOINT m285_guarded_down`)
 	require.NoError(t, err)
-	_, err = tx.Exec(migration000285SQL(t, "down"))
+	_, err = tx.Exec(migration000310SQL(t, "down"))
 	migrationRequirePQError(t, err, "23001", "")
 	_, err = tx.Exec(`ROLLBACK TO SAVEPOINT m285_guarded_down`)
 	require.NoError(t, err)
 }
 
-func TestMigration000288_IndexExists(t *testing.T) {
+func TestMigration000313_IndexExists(t *testing.T) {
 	testhelpers.SetupTestServer(t)
 	var exists bool
 	err := testhelpers.AdminDB(t).QueryRow(`
@@ -167,12 +167,12 @@ func TestMigration000288_IndexExists(t *testing.T) {
 
 - [ ] **Step 2: Run test to verify it fails**
 
-Run: `DATABASE_URL="$TEST_DATABASE_URL" go -C services/control-plane test -v -race ./internal/database -run 'TestMigration000285|TestMigration000288'`
-Expected: FAIL because migrations `000285`–`000288` do not exist yet.
+Run: `DATABASE_URL="$TEST_DATABASE_URL" go -C services/control-plane test -v -race ./internal/database -run 'TestMigration000310|TestMigration000313'`
+Expected: FAIL because migrations `000310`–`000313` do not exist yet.
 
-- [ ] **Step 3: Create migrations `000285`–`000288`**
+- [ ] **Step 3: Create migrations `000310`–`000313`**
 
-`000285_redemption_code_target_user.up.sql`:
+`000310_redemption_code_target_user.up.sql`:
 ```sql
 SET LOCAL lock_timeout = '3s';
 
@@ -184,7 +184,7 @@ ALTER TABLE redemption_codes
         FOREIGN KEY (target_user_id) REFERENCES users(id) ON DELETE CASCADE NOT VALID;
 ```
 
-`000285_redemption_code_target_user.down.sql`:
+`000310_redemption_code_target_user.down.sql`:
 ```sql
 SET LOCAL lock_timeout = '3s';
 
@@ -195,7 +195,7 @@ ALTER TABLE redemption_codes
     DROP COLUMN IF EXISTS target_user_id;
 ```
 
-`000286_promo_campaign_deliveries.up.sql`:
+`000311_promo_campaign_deliveries.up.sql`:
 ```sql
 SET LOCAL lock_timeout = '3s';
 
@@ -226,7 +226,7 @@ ALTER TABLE promo_campaign_deliveries
         FOREIGN KEY (code_id) REFERENCES redemption_codes(id) ON DELETE CASCADE NOT VALID;
 ```
 
-`000286_promo_campaign_deliveries.down.sql`:
+`000311_promo_campaign_deliveries.down.sql`:
 ```sql
 SET LOCAL lock_timeout = '3s';
 
@@ -245,7 +245,7 @@ $$;
 DROP TABLE IF EXISTS promo_campaign_deliveries;
 ```
 
-`000287_validate_promo_campaign_fks.up.sql`:
+`000312_validate_promo_campaign_fks.up.sql`:
 ```sql
 SET LOCAL lock_timeout = '5s';
 
@@ -257,33 +257,33 @@ ALTER TABLE promo_campaign_deliveries
     VALIDATE CONSTRAINT promo_campaign_deliveries_code_id_fkey;
 ```
 
-`000287_validate_promo_campaign_fks.down.sql`:
+`000312_validate_promo_campaign_fks.down.sql`:
 ```sql
--- No-op: constraint validation cannot be undone; 000285/000286 down drops the FKs.
+-- No-op: constraint validation cannot be undone; 000310/000311 down drops the FKs.
 ```
 
-`000288_idx_redemption_codes_target_user.up.sql`:
+`000313_idx_redemption_codes_target_user.up.sql`:
 ```sql
 CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_redemption_codes_target_user
     ON redemption_codes (target_user_id)
     WHERE target_user_id IS NOT NULL;
 ```
 
-`000288_idx_redemption_codes_target_user.down.sql`:
+`000313_idx_redemption_codes_target_user.down.sql`:
 ```sql
 DROP INDEX CONCURRENTLY IF EXISTS idx_redemption_codes_target_user;
 ```
 
 - [ ] **Step 4: Run migration tests and pairing check**
 
-Run: `DATABASE_URL="$TEST_DATABASE_URL" go -C services/control-plane test -v -race ./internal/database -run 'TestMigrationVersionsAreUniqueAndPaired|TestMigration000285|TestMigration000288'`
+Run: `DATABASE_URL="$TEST_DATABASE_URL" go -C services/control-plane test -v -race ./internal/database -run 'TestMigrationVersionsAreUniqueAndPaired|TestMigration000310|TestMigration000313'`
 Expected: PASS.
-Also run `squawk --config .squawk.toml services/control-plane/migrations/000285_redemption_code_target_user.up.sql services/control-plane/migrations/000286_promo_campaign_deliveries.up.sql services/control-plane/migrations/000287_validate_promo_campaign_fks.up.sql services/control-plane/migrations/000288_idx_redemption_codes_target_user.up.sql` if `squawk` is installed.
+Also run `squawk --config .squawk.toml services/control-plane/migrations/000310_redemption_code_target_user.up.sql services/control-plane/migrations/000311_promo_campaign_deliveries.up.sql services/control-plane/migrations/000312_validate_promo_campaign_fks.up.sql services/control-plane/migrations/000313_idx_redemption_codes_target_user.up.sql` if `squawk` is installed.
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add services/control-plane/migrations/000285_* services/control-plane/migrations/000286_* services/control-plane/migrations/000287_* services/control-plane/migrations/000288_* services/control-plane/internal/database/migration_000285_promo_campaign_test.go
+git add services/control-plane/migrations/000310_* services/control-plane/migrations/000311_* services/control-plane/migrations/000312_* services/control-plane/migrations/000313_* services/control-plane/internal/database/migration_000310_promo_campaign_test.go
 git commit -m "feat: add target_user_id and promo_campaign_deliveries migrations
 
 Co-Authored-By: Antigravity <noreply@google.com>"
@@ -992,7 +992,7 @@ Expected: All PASS, new-code coverage ≥ 80%.
 ```bash
 go -C /Users/markd/.gemini/antigravity/worktrees/Self-Hosted/v1_release_celebration_tokens/services/control-plane vet ./...
 ```
-Run `squawk --config .squawk.toml` on `000285`–`000288` `.up.sql` and verify OpenAPI schema check passes.
+Run `squawk --config .squawk.toml` on `000310`–`000313` `.up.sql` and verify OpenAPI schema check passes.
 
 - [ ] **Step 3: Visual verification for `Desktop`**
 
