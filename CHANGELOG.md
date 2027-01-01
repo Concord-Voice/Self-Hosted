@@ -32,6 +32,12 @@ belongs in it, and write it if the section has none. Do not edit the
 
 The API description now lists every route that takes a code in the request body.
 
+### Added
+
+- **Invites & Friends:** Added versioned service-bound envelopes (`cvci1.` for community invites, `cvfc1.` for friend codes), additive `structured_code` and `service_id` response fields, issuer/kind validation before DB lookup, and JSON-body preview/claim endpoints (`POST /api/v1/invites/preview`, `POST /api/v1/friends/codes/preview`, `POST /api/v1/friends/codes/claim`) while preserving legacy bare-code compatibility. (Self-Hosted#114)
+- **Accounts:** Added the self-service account recovery portal backend under `/api/v1/auth/recovery/portal/*` (tokenless Step 1 containment with up-front pre-change MFA and uniform `401` anti-enumeration, always-on fail-closed `in_recovery` lockdown, Authentication Crucible verification, 48-hour session-anomaly snapshots, remediation with E2EE key re-wrap or destructive reset, append-only IOC reporting with 90-day retention, and 72-hour `post_recovery` cooldown). Portal routes are registered only when `ACCOUNT_RECOVERY_WINDOW=true`, while `in_recovery` lockdown and expiry sweeping remain active regardless of the flag. Migrations `000305` and `000306`. ([#937](https://github.com/Concord-Voice/Self-Hosted/issues/937))
+- **Self-hosted SSO:** Added CVNet OIDC authorization-code + PKCE (`S256`) identity provider (`/api/v1/oidc/*`, SaaS-only, `ES384` signing keys with zero-downtime rotation, HKDF-SHA256 service-scoped pairwise subjects, `control-plane admin oidc-client`/`oidc-key` CLI) and self-hosted-only CVNet relying-party integration (`CVNET_SSO_ENABLED`, migrations `000302`–`000304`). Keeps Google/Apple suppressed on self-hosted, blocks CVNet production from acting as its own relying party, refuses disabled accounts before MFA, enforces `EMAIL_POLICY`/`AGE_POLICY` and service invites, and adds [docs/self-hosting/cvnet-sso.md](docs/self-hosting/cvnet-sso.md) (`Self-Hosted#117`).
+
 ### Fixed
 
 - **API description:** `docs/api/openapi.yaml` now lists the three routes that take an invite or friend code in the request body, so that the code stays out of the URL: `POST /invites/preview`, `POST /friends/codes/preview` and `POST /friends/codes/claim`. (#114)

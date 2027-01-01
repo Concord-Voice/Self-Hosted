@@ -1,6 +1,6 @@
 # Self-host release guidance
 
-[Self-Hosted v0.7.2](https://github.com/Concord-Voice/Self-Hosted/releases/tag/v0.7.2) is the current release. Use the immutable published archive and this maintained guide. The tag points to `af39d02a551ff2a19f2053f56ba4b0add19fa4cd` and the archive SHA-256 is `066d976858ed290fea8f554a64262e44a89a7f2d5b647abcbc6973b395394ab5`. See its [acceptance record](selfhost-release.md#v072-acceptance).
+[Self-Hosted v1.0.1](https://github.com/Concord-Voice/Self-Hosted/releases/tag/v1.0.1) is the current release and the first published 1.0 release. v1.0.0 was never published. Use the immutable published archive and this maintained guide. The tag points to `3c5bc31d5662facb27721fafb192609d0847a238` and the archive SHA-256 is `f33f6e17a207da4ffb49b5a7a4f2ae6ae1211ff05780ac7faec52ee883b9af72`. See its [acceptance record](selfhost-release.md#v101-acceptance).
 
 ## Verify the release
 
@@ -11,14 +11,14 @@ These commands need a signed-in GitHub CLI. If you don't want a GitHub login on 
 ```sh
 (
   set -eu
-  gh release download v0.7.2 --repo Concord-Voice/Self-Hosted \
-    --pattern concord-selfhost-0.7.2.tar.gz --pattern selfhost-manifest.json \
+  gh release download v1.0.1 --repo Concord-Voice/Self-Hosted \
+    --pattern concord-selfhost-1.0.1.tar.gz --pattern selfhost-manifest.json \
     --pattern SHA256SUMS
-  for asset in concord-selfhost-0.7.2.tar.gz selfhost-manifest.json SHA256SUMS; do
+  for asset in concord-selfhost-1.0.1.tar.gz selfhost-manifest.json SHA256SUMS; do
     gh attestation verify "$asset" --repo Concord-Voice/Self-Hosted \
       --signer-workflow Concord-Voice/Self-Hosted/.github/workflows/release.yml \
-      --source-ref refs/tags/v0.7.2 \
-      --source-digest af39d02a551ff2a19f2053f56ba4b0add19fa4cd
+      --source-ref refs/tags/v1.0.1 \
+      --source-digest 3c5bc31d5662facb27721fafb192609d0847a238
   done
   sha256sum -c SHA256SUMS
 )
@@ -32,9 +32,9 @@ The accepted procedure used a fresh Ubuntu 24.04 amd64 host, Docker Engine and i
 umask go-w
 (
   umask 022
-  tar --extract --gzip --same-permissions --no-same-owner --file concord-selfhost-0.7.2.tar.gz
+  tar --extract --gzip --same-permissions --no-same-owner --file concord-selfhost-1.0.1.tar.gz
 )
-cd concord-selfhost-0.7.2
+cd concord-selfhost-1.0.1
 ./infrastructure/deploy/install-selfhost.sh --preflight-only
 ```
 
@@ -71,14 +71,14 @@ The code is shown once. To invite other people, see [service admission invites](
 
 ## Acceptance scope
 
-The [protected KVM run](https://github.com/Concord-Voice/Self-Hosted/actions/runs/52896743677) passed on the exact published v0.7.2 archive. On a disposable Ubuntu guest it covered installation, the served TLS certificate, port bindings, stopping and restarting with data kept, and the update from v0.6.0 with its sample records kept.
+The [protected KVM run](https://github.com/Concord-Voice/Self-Hosted/actions/runs/53121390393) passed on the exact published v1.0.1 archive. On a disposable Ubuntu guest it covered installation, the served TLS certificate, port bindings, stopping and restarting with data kept, and the update from v0.7.2 with its sample records kept. The [acceptance record](selfhost-release.md#v101-acceptance) also lists what passed on a public test server.
 
-These checks are unverified on the v0.7.2 archive:
+These checks are unverified on the v1.0.1 archive:
 
-- Public HTTPS access and TURN relay. Both passed through temporary tunnels or locally on [v0.4.0](https://github.com/Concord-Voice/Self-Hosted/issues/74#issuecomment-7362976816) only.
-- Direct internet TURN and media UDP, including provider firewall and NAT behavior.
-- ACME issuance and renewal on a deployment-owned hostname.
-- Public SMTP registration, packaged Desktop system-CA trust, and a two-client call.
+- Public HTTPS, ACME issuance and calls through the TURN relay. These passed on a public test server with earlier builds. Renewal passed there only as a dry run.
+- A two-client call. It passed on a test server with a build from just before the release, over UDP, TCP and TLS. Both apps ran on that server, so provider firewalls and NAT between two homes are untested.
+- Public SMTP registration and packaged Desktop system-CA trust.
+- A restore on a different server, and going back to v0.7.2.
 - The migration-bearing v0.3.0 upgrade and its paired backup and restore recovery.
 
 For network layout and settings, see the [architecture](../architecture.md) and the [configuration reference](https://github.com/Concord-Voice/Self-Hosted/wiki/Configuration-and-Secrets).
@@ -288,11 +288,11 @@ The update from v0.6.0 to v0.7.2 [passed](selfhost-release.md#v072-acceptance) o
 - On a slow server, v0.6.0's `stop` can fail before the update, because closing the 2,000 voice ports takes longer than it waits. The server then stays on v0.6.0 with its data. To be safe, run `backup` while the server still runs, before you try `stop`. If `stop` fails, run `down`, which keeps the volumes (never add `-v`), then make the [copy of the NATS volume](selfhost-backup-restore.md#before-the-update-keep-a-rollback-point) before you start v0.7.2. This order is not tested. The backup and the NATS copy are then not from the same moment, so they are a weaker rollback point.
 - If accounts are bound to an account authority, keep the four `ACCOUNT_AUTHORITY_*` variables set. The first start stops without them.
 
-The update from v0.7.2 to v1.0.0 needs no new key or secret before it starts. It passed on a test server with a build from just before the release. Going back to v0.7.2 was not tested. Before you stop the server, [verify the archive](selfhost-archive-update.md#verify-both-archives) and stage it ([step 3](selfhost-archive-update.md#prepare-the-maintenance-window)). Then make the rollback point and [switch the install](selfhost-archive-update.md#switch-the-install). Do or check these things first:
+The update from v0.7.2 to v1.0.1 [passed](selfhost-release.md#v101-acceptance) on a disposable guest and on a public test server. It needs no new key or secret before it starts. Going back to v0.7.2 was not tested. Before you stop the server, [verify the archive](selfhost-archive-update.md#verify-both-archives) and stage it ([step 3](selfhost-archive-update.md#prepare-the-maintenance-window)). Then make the rollback point and [switch the install](selfhost-archive-update.md#switch-the-install). Do or check these things first:
 
-- Plan about 15 minutes of downtime, with the new release already staged. On a small public test server, the rollback point took about 3 minutes and the first `up` of v1.0.0 about 8. Don't interrupt them.
-- Keep the nginx site file that v0.7.2 installed. It does not change in v1.0.0.
-- Keep a rollback point: a backup plus a copy of the NATS volume ([how](selfhost-backup-restore.md#before-the-update-keep-a-rollback-point)). After v1.0.0 has started once, the way back is to restore that rollback point with v0.7.2 in a fresh database, which loses everything newer. v1.0.0 refuses a v0.7.2 backup.
+- Plan about 15 minutes of downtime, with the new release already staged. On a small public test server, the rollback point took about 3 minutes and the first `up` of v1.0.1 about 8. Don't interrupt them.
+- Keep the nginx site file that v0.7.2 installed. It does not change in v1.0.1.
+- Keep a rollback point: a backup plus a copy of the NATS volume ([how](selfhost-backup-restore.md#before-the-update-keep-a-rollback-point)). After v1.0.1 has started once, the way back is to restore that rollback point with v0.7.2 in a fresh database, which loses everything newer. v1.0.1 refuses a v0.7.2 backup.
 - Administrator and moderation audit records now end 45 days after the event, and older ones go from the first start. Before the update, copy out what an open case still needs.
 - Submitted feedback screenshots older than 45 days stop being readable when the update runs and are then deleted. Copy any that you want to keep before the update.
 - After the update, `backup` and the next `update` are refused, and `health` warns `backup_key_missing`, until you [set up the backup key](selfhost-backup-restore.md#set-up-the-backup-key). Do it when you no longer expect to go back: `backup-key confirm` also encrypts the older backups in `./backups`, keeps the newest seven and deletes any that are 30 days old.
