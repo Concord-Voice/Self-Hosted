@@ -2,9 +2,14 @@ package mfa
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
 	"testing"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/auth"
+	"github.com/gin-gonic/gin"
+	"github.com/lib/pq"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -139,4 +144,145 @@ func TestEmailPhonePairRecoveryUsesEffectivePolicy(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, tc.want, locked)
 	}
+}
+
+func TestEmailPhoneHardenedWhenPhoneDisabledOnServer(t *testing.T) {
+	t.Run("status reports false while keeping recovery_hardened and fail-closed login/recovery", func(t *testing.T) {
+		db, h, operations, id := newPhoneLoginPolicyFixture(t)
+		h.redis = iuNewTestRedis(t)
+		ctx := t.Context()
+		kr := iuKeyring(t)
+		h.keyring = kr
+		_ = iuEnrollTOTP(t, db, kr, id)
+		seedPolicyPhoneFactor(t, db, operations, id, true)
+		_, err := db.Exec(`UPDATE users SET mfa_methods = '{totp,email,sms}', recovery_hardened = FALSE, email_phone_hardened = TRUE, email_phone_revision = 1 WHERE id = $1`, id)
+		require.NoError(t, err)
+		require.NoError(t, h.redis.Set(ctx, fmt.Sprintf(redisKeyEmailSmsEnabledEmail, id), "1", 0).Err())
+
+		// Disable phone verification on the server.
+		operations.provider = nil
+		require.False(t, h.phoneAvailable())
+
+		c, w := iuGinContext(http.MethodGet, "/api/v1/mfa/status", "", id, "")
+		h.GetStatus(c)
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		var status map[string]any
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &status))
+		assert.Equal(t, false, status["email_phone_hardened"], "status must report false while phone is disabled on server")
+		assert.Equal(t, true, status["recovery_hardened"], "recovery_hardened must stay true while stale pairing + phone factor exist")
+
+		// Fail-closed sign-in: standalone email must not be offered for a paired account.
+		methods, err := h.GetPrimaryLoginMethods(ctx, id)
+		require.NoError(t, err)
+		assert.NotContains(t, methods, "email")
+		assert.NotContains(t, methods, "email_phone")
+		assert.Contains(t, methods, "totp")
+
+		// Fail-closed recovery: sms must still be required for a previously paired phone factor.
+		recovery, err := h.GetRecoveryMethods(ctx, id)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"sms"}, recovery)
+	})
+
+	t.Run("cannot enable pairing while phone is disabled on server", func(t *testing.T) {
+		db, h, operations, _ := newPhoneLoginPolicyFixture(t)
+		h.redis = iuNewTestRedis(t)
+		ctx := t.Context()
+		kr := iuKeyring(t)
+		h.keyring = kr
+		id := iuCreateUser(t, db, iuPassword)
+		secret := iuEnrollTOTP(t, db, kr, id)
+		seedPolicyPhoneFactor(t, db, operations, id, true)
+		_, err := db.Exec(`UPDATE users SET mfa_methods = '{totp,email,sms}', email_phone_hardened = FALSE WHERE id = $1`, id)
+		require.NoError(t, err)
+		require.NoError(t, h.redis.Set(ctx, fmt.Sprintf(redisKeyEmailSmsEnabledEmail, id), "1", 0).Err())
+
+		operations.provider = nil
+		body := fmt.Sprintf(`{"scope":"email_phone","enabled":true,"password":%q,"mfa_code":%q}`, iuPassword, iuTOTPCode(t, secret))
+		c, w := iuGinContext(http.MethodPut, "/api/v1/mfa/recovery-hardened", body, id, "")
+		h.SetRecoveryHardened(c)
+		require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+
+		var paired bool
+		require.NoError(t, db.QueryRow(`SELECT email_phone_hardened FROM users WHERE id = $1`, id).Scan(&paired))
+		assert.False(t, paired)
+	})
+
+	for _, tc := range []struct {
+		name   string
+		method string
+		path   string
+		body   func(code string) string
+		invoke func(h *Handler, c *gin.Context)
+	}{
+		{
+			name:   "disable email clears stale pairing",
+			method: http.MethodPost,
+			path:   "/api/v1/mfa/email-sms/disable",
+			body:   func(code string) string { return fmt.Sprintf(`{"method":"email","password":%q,"mfa_code":%q}`, iuPassword, code) },
+			invoke: func(h *Handler, c *gin.Context) { h.EmailSmsDisable(c) },
+		},
+		{
+			name:   "disable phone clears stale pairing",
+			method: http.MethodPost,
+			path:   "/api/v1/mfa/phone/disable",
+			body:   func(code string) string { return fmt.Sprintf(`{"password":%q,"mfa_code":%q}`, iuPassword, code) },
+			invoke: func(h *Handler, c *gin.Context) { h.PhoneDisable(c) },
+		},
+		{
+			name:   "recovery-only email clears stale pairing",
+			method: http.MethodPut,
+			path:   "/api/v1/mfa/recovery-only",
+			body:   func(code string) string { return fmt.Sprintf(`{"methods":["email"],"password":%q,"mfa_code":%q}`, iuPassword, code) },
+			invoke: func(h *Handler, c *gin.Context) { h.SetRecoveryOnly(c) },
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, h, operations, _ := newPhoneLoginPolicyFixture(t)
+			h.redis = iuNewTestRedis(t)
+			ctx := t.Context()
+			kr := iuKeyring(t)
+			h.keyring = kr
+			id := iuCreateUser(t, db, iuPassword)
+			secret := iuEnrollTOTP(t, db, kr, id)
+			seedPolicyPhoneFactor(t, db, operations, id, true)
+			_, err := db.Exec(`UPDATE users SET mfa_methods = '{totp,email,sms}', email_phone_hardened = TRUE, email_phone_revision = 3 WHERE id = $1`, id)
+			require.NoError(t, err)
+			require.NoError(t, h.redis.Set(ctx, fmt.Sprintf(redisKeyEmailSmsEnabledEmail, id), "1", 0).Err())
+
+			operations.provider = nil
+			c, w := iuGinContext(tc.method, tc.path, tc.body(iuTOTPCode(t, secret)), id, "")
+			tc.invoke(h, c)
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+
+			var paired bool
+			var revision int64
+			require.NoError(t, db.QueryRow(`SELECT email_phone_hardened, email_phone_revision FROM users WHERE id = $1`, id).Scan(&paired, &revision))
+			assert.False(t, paired)
+			assert.Equal(t, int64(4), revision)
+		})
+	}
+
+	t.Run("clearing stale pairing DB error fails closed with 500", func(t *testing.T) {
+		db, hits := sfFaultDB(t, "SET email_phone_hardened = FALSE")
+		kr := iuKeyring(t)
+		userID := iuCreateUser(t, db, iuPassword)
+		secret := iuEnrollTOTP(t, db, kr, userID)
+		iuSetFlags(t, db, userID, []string{"totp", "email"})
+		_, err := db.Exec(`UPDATE users SET email_phone_hardened = TRUE, email_phone_revision = 2 WHERE id = $1`, userID)
+		require.NoError(t, err)
+		h := iuHandler(db, iuNewTestRedis(t), kr)
+
+		body := fmt.Sprintf(`{"methods":["email"],"password":%q,"mfa_code":%q}`, iuPassword, iuTOTPCode(t, secret))
+		c, w := iuGinContext(http.MethodPut, "/api/v1/mfa/recovery-only", body, userID, "")
+		h.SetRecoveryOnly(c)
+
+		sfRequireFired(t, hits)
+		require.Equal(t, http.StatusInternalServerError, w.Code, w.Body.String())
+		var paired bool
+		var restricted []string
+		require.NoError(t, db.QueryRow(`SELECT email_phone_hardened, recovery_only_methods FROM users WHERE id = $1`, userID).Scan(&paired, pq.Array(&restricted)))
+		assert.True(t, paired)
+		assert.Empty(t, restricted)
+	})
 }
