@@ -91,9 +91,6 @@ func TestIOCHelpersAndValidation(t *testing.T) {
 	if _, err := RecordIOCTx(ctx, nil, RecordIOCInput{}); !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("RecordIOCTx(nil) = %v, want ErrInvalidInput", err)
 	}
-	if _, err := PruneExpiredIOCs(ctx, nil, 10); !errors.Is(err, ErrInvalidInput) {
-		t.Fatalf("PruneExpiredIOCs(nil) = %v, want ErrInvalidInput", err)
-	}
 }
 
 func TestIntegrationIOCLifecycle(t *testing.T) {
@@ -130,42 +127,61 @@ func TestIntegrationIOCLifecycle(t *testing.T) {
 	}
 	mustCommit(t, tx)
 
-	if rec.ID == "" || rec.EvidenceRef == "" || rec.ExpiresAt.Before(rec.ReportedAt.Add(89*24*time.Hour)) {
+	if rec.ID == "" || rec.EvidenceRef == "" || rec.ExpiresAt.Sub(rec.ReportedAt).Round(time.Minute) != 45*24*time.Hour {
 		t.Fatalf("unexpected IOC record: %+v", rec)
 	}
 	if _, leaked := rec.Metadata["email"]; leaked {
 		t.Fatalf("unknown metadata key leaked: %+v", rec.Metadata)
+	}
+
+	if _, err := db.ExecContext(ctx, `DELETE FROM account_recovery_iocs WHERE user_id = $1`, userID); err == nil {
+		t.Fatal("the runtime role must not delete reports itself")
+	}
+	// The sweep ends only the report past its deadline.
+	if _, err := db.ExecContext(ctx, `
+		INSERT INTO account_recovery_iocs (user_id, kind, value_digest, reported_at, expires_at)
+		VALUES ($1, 'session', $2, now() - interval '2 hours', now() - interval '1 hour')`, userID, digest[:]); err != nil {
+		t.Fatalf("insert expired IOC: %v", err)
+	}
+	if n, late, err := OverdueIOCs(ctx, db); err != nil || n != 1 || late < time.Hour {
+		t.Fatalf("OverdueIOCs = %d, %v, %v, want one report an hour late", n, late, err)
+	}
+	if n, err := SweepExpiredIOCs(ctx, db); err != nil || n != 1 {
+		t.Fatalf("SweepExpiredIOCs = %d, %v, want 1", n, err)
+	}
+	if n, _, err := OverdueIOCs(ctx, db); err != nil || n != 0 {
+		t.Fatalf("OverdueIOCs after the sweep = %d, %v, want 0", n, err)
+	}
+	var left string
+	if err := db.QueryRowContext(ctx, `SELECT string_agg(id::text, ',') FROM account_recovery_iocs WHERE user_id = $1`, userID).Scan(&left); err != nil || left != rec.ID {
+		t.Fatalf("reports after sweep = %q (%v), want only %q", left, err, rec.ID)
+	}
+}
+
+func TestSweepExpiredIOCsRepeatsFullBatches(t *testing.T) {
+	batches := []int64{iocBatch, 1}
+	calls := 0
+	db := newFakeDB(t, &fakeDBState{queryFn: func(string, []driver.NamedValue) (driver.Rows, error) {
+		if calls == len(batches) {
+			return nil, errors.New("query fail")
+		}
+		calls++
+		return &fakeRows{cols: []string{"n"}, data: [][]driver.Value{{batches[calls-1]}}}, nil
+	}})
+	if n, err := SweepExpiredIOCs(context.Background(), db); err != nil || n != iocBatch+1 {
+		t.Fatalf("SweepExpiredIOCs = %d, %v after %d calls", n, err, calls)
+	}
+	if _, err := SweepExpiredIOCs(context.Background(), db); err == nil {
+		t.Fatal("SweepExpiredIOCs hides a failed query")
+	}
+	if _, _, err := OverdueIOCs(context.Background(), db); err == nil {
+		t.Fatal("OverdueIOCs hides a failed query")
 	}
 }
 
 func TestIOCUnitBranches(t *testing.T) {
 	ctx := context.Background()
 	digest := sha256.Sum256([]byte("ioc-val"))
-
-	if _, err := PruneExpiredIOCs(ctx, newFakeDB(t, &fakeDBState{}), 0); !errors.Is(err, ErrInvalidInput) {
-		t.Fatalf("limit=0: got %v, want ErrInvalidInput", err)
-	}
-
-	t.Run("PruneExpiredIOCs success and error", func(t *testing.T) {
-		db := newFakeDB(t, &fakeDBState{
-			execFn: func(string, []driver.NamedValue) (driver.Result, error) {
-				return fakeResult{affected: 5}, nil
-			},
-		})
-		n, err := PruneExpiredIOCs(ctx, db, 100)
-		if err != nil || n != 5 {
-			t.Fatalf("PruneExpiredIOCs = (%d, %v), want (5, nil)", n, err)
-		}
-
-		errDB := newFakeDB(t, &fakeDBState{
-			execFn: func(string, []driver.NamedValue) (driver.Result, error) {
-				return nil, errors.New("delete fail")
-			},
-		})
-		if _, err := PruneExpiredIOCs(ctx, errDB, 10); err == nil {
-			t.Fatal("expected error from PruneExpiredIOCs")
-		}
-	})
 
 	t.Run("RecordIOCTx invalid metadata and query error", func(t *testing.T) {
 		db := newFakeDB(t, &fakeDBState{

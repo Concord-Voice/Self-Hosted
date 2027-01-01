@@ -191,7 +191,7 @@ func TestAccountRecoveryContainmentMigrations_RoundTripAndGuards(t *testing.T) {
 	_, err = db.Exec(`
 		INSERT INTO account_recovery_iocs (
 			id, user_id, snapshot_id, kind, value_digest, metadata_redacted, expires_at
-		) VALUES ($1, $2, $3, 'session', $4, '{"ip_prefix":"192.0.2.0/24"}'::jsonb, NOW() + interval '90 days')
+		) VALUES ($1, $2, $3, 'session', $4, '{"ip_prefix":"192.0.2.0/24"}'::jsonb, NOW() + interval '45 days')
 	`, iocID, userID, snapshotID, bytes.Repeat([]byte{0x33}, 32))
 	require.NoError(t, err)
 	requirePQCode(t, execMigrationFile(t, db, "000305_account_recovery_containment_crucible.down.sql"), "55000")
