@@ -295,10 +295,9 @@ func validateRequestedScopes(raw string, allowEmail bool) ([]string, bool) {
 		case "openid":
 			hasOpenID = true
 		case "email":
-			if !allowEmail {
-				return nil, false
+			if allowEmail {
+				hasEmail = true
 			}
-			hasEmail = true
 		default:
 			return nil, false
 		}

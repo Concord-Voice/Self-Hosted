@@ -162,14 +162,32 @@ func TestValidateRequestedScopes(t *testing.T) {
 	assert.True(t, ok)
 	assert.Equal(t, []string{"openid"}, scopes)
 
-	_, ok = validateRequestedScopes("openid email", false)
-	assert.False(t, ok)
+	scopes, ok = validateRequestedScopes("openid email", false)
+	assert.True(t, ok)
+	assert.Equal(t, []string{"openid"}, scopes)
 
 	scopes, ok = validateRequestedScopes("openid email", true)
 	assert.True(t, ok)
 	assert.Equal(t, []string{"openid", "email"}, scopes)
 
+	scopes, ok = validateRequestedScopes("email openid email", false)
+	assert.True(t, ok)
+	assert.Equal(t, []string{"openid"}, scopes)
+
+	scopes, ok = validateRequestedScopes("email openid email", true)
+	assert.True(t, ok)
+	assert.Equal(t, []string{"openid", "email"}, scopes)
+
+	_, ok = validateRequestedScopes("openid email profile", false)
+	assert.False(t, ok)
+
+	_, ok = validateRequestedScopes("openid profile", false)
+	assert.False(t, ok)
+
 	_, ok = validateRequestedScopes("openid profile", true)
+	assert.False(t, ok)
+
+	_, ok = validateRequestedScopes("email", false)
 	assert.False(t, ok)
 
 	_, ok = validateRequestedScopes("email", true)
