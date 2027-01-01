@@ -1015,6 +1015,10 @@ jobs:
         working-directory: client/admin
         run: npm run build:setup
 
+      - name: Build recovery portal
+        working-directory: client/admin
+        run: npm run build:recovery
+
       - name: Install Chromium
         working-directory: client/admin
         # The lockfile-pinned bin, never npm: Scorecard reads any `npm ... install`
@@ -1287,6 +1291,7 @@ jobs:
         run: |
           docker run --rm --entrypoint sh concordvoice-control-plane:local -c '
             test -f /home/appuser/admin-ui/index.html \
+            && test -f /home/appuser/recovery-ui/index.html \
             && test -x /home/appuser/mfa-rekey \
             && ! command -v node \
             && ! command -v npm
