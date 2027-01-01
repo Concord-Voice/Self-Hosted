@@ -403,9 +403,14 @@ func (h *Handler) Authorize(c *gin.Context) {
 	})
 }
 
+var compareAndDeleteConsentScript = redis.NewScript(
+	`if redis.call("GET", KEYS[1]) == ARGV[1] then return redis.call("DEL", KEYS[1]) else return 0 end`,
+)
+
 func (h *Handler) consumeConsentTicket(ctx context.Context, c *gin.Context, rawTicket, userID, sessionID string) (consentTicketRecord, bool) {
 	var ticket consentTicketRecord
-	raw, err := h.deps.Redis.GetDel(ctx, consentKeyPrefix+tokenDigestHex(rawTicket)).Bytes()
+	key := consentKeyPrefix + tokenDigestHex(rawTicket)
+	raw, err := h.deps.Redis.Get(ctx, key).Bytes()
 	if errors.Is(err, redis.Nil) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_request", "error_description": "invalid or expired consent ticket"})
 		return ticket, false
@@ -421,6 +426,15 @@ func (h *Handler) consumeConsentTicket(ctx context.Context, c *gin.Context, rawT
 	if subtle.ConstantTimeCompare([]byte(ticket.UserID), []byte(userID)) != 1 ||
 		subtle.ConstantTimeCompare([]byte(ticket.SessionID), []byte(sessionID)) != 1 {
 		c.JSON(http.StatusForbidden, gin.H{"error": "access_denied"})
+		return ticket, false
+	}
+	deleted, err := compareAndDeleteConsentScript.Run(ctx, h.deps.Redis, []string{key}, raw).Int64()
+	if err != nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "temporarily_unavailable"})
+		return ticket, false
+	}
+	if deleted == 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_request", "error_description": "invalid or expired consent ticket"})
 		return ticket, false
 	}
 	return ticket, true

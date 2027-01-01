@@ -54,7 +54,7 @@ func (p *PhoneOperations) CheckEnrollment(ctx context.Context, r PhoneEnrollment
 
 // CheckChallenge checks the verification pinned to the signed continuation.
 func (p *PhoneOperations) CheckChallenge(ctx context.Context, r PhoneChallengeCheck) (PhoneProof, error) {
-	if r.ChallengeJTI == "" || (r.Purpose != PhonePurposeLogin && r.Purpose != PhonePurposeRecovery) {
+	if r.ChallengeJTI == "" || (r.Purpose != PhonePurposeLogin && r.Purpose != PhonePurposeRecovery && r.Purpose != PhonePurposeSecondaryMFA) {
 		return PhoneProof{}, ErrPhoneMFAInvalid
 	}
 	return p.check(ctx, phoneCheckRequest{

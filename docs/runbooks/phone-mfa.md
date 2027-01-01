@@ -302,6 +302,12 @@ be read. `mfa-rekey` names each record it cannot decrypt and fails on every run
 until that record is purged. Restore the missing key instead of removing the
 record.
 
+`mfa-rekey` also counts the copies of an authenticator secret and phone number
+that the server keeps after an email or password change while
+`ACCOUNT_RECOVERY_WINDOW` is on. It cannot re-encrypt
+them. They expire after 24 hours, or after up to 7 days when the account changes
+again. Keep the old key until that count is zero too.
+
 ## Delivery, retries, and provider uncertainty
 
 Each phone request is bound to one account, purpose, signed challenge and

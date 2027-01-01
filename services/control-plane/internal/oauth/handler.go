@@ -210,6 +210,10 @@ type ssoStateRecord struct {
 	Intent                 string    `json:"intent,omitempty"`
 	ReservationID          string    `json:"reservation_id,omitempty"`
 	ReservationOwnerDigest []byte    `json:"reservation_owner_digest,omitempty"`
+	ReauthUserID           string    `json:"reauth_user_id,omitempty"`
+	ReauthPurpose          string    `json:"reauth_purpose,omitempty"`
+	ReauthEpoch            string    `json:"reauth_epoch,omitempty"`
+	ReauthFamilyID         string    `json:"reauth_family_id,omitempty"`
 }
 
 const clientBindingHeader = "X-Concord-SSO-Client-Binding"
@@ -525,20 +529,27 @@ func (h *Handler) Initiate(c *gin.Context) {
 		RedirectURI:         redirectURI,
 		CreatedAt:           time.Now().UTC(),
 	}
+	h.persistAndRespondAuthStart(c, rec, bridgePort, authURL)
+}
+
+// persistAndRespondAuthStart marshals rec into Redis under stateKeyPrefix,
+// publishes the Apple Worker-bridge state→port mapping when needed, and
+// writes the standard {auth_url, state, nonce} 200 response.
+func (h *Handler) persistAndRespondAuthStart(c *gin.Context, rec ssoStateRecord, bridgePort, authURL string) {
 	payload, err := json.Marshal(rec)
 	if err != nil {
 		// Marshalling a known-shape struct of strings + time.Time cannot fail
 		// in practice; if it does, it's a programmer error and unrecoverable.
 		panic(fmt.Errorf("oauth: marshal state record: %w", err))
 	}
-	if err := h.deps.Redis.Set(c.Request.Context(), stateKeyPrefix+state, payload, stateTTL).Err(); err != nil {
+	if err := h.deps.Redis.Set(c.Request.Context(), stateKeyPrefix+rec.State, payload, stateTTL).Err(); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error_code": "redis_unavailable"})
 		return
 	}
 
 	// Publish state→loopback-port for the apple-sso-bridge Worker (#973).
 	// Apple-only: Google's loopback redirect works without a bridge.
-	if providerName == "apple" && !h.publishAppleBridgeMapping(c, state, bridgePort) {
+	if rec.Provider == "apple" && !h.publishAppleBridgeMapping(c, rec.State, bridgePort) {
 		return
 	}
 
@@ -547,7 +558,7 @@ func (h *Handler) Initiate(c *gin.Context) {
 	// /session. The server re-verifies against rec.Nonce regardless
 	// (CWE-345 defense in depth), so exposing the nonce grants nothing an
 	// attacker could use without also holding the state record.
-	c.JSON(http.StatusOK, gin.H{"auth_url": authURL, "state": state, "nonce": nonce})
+	c.JSON(http.StatusOK, gin.H{"auth_url": authURL, "state": rec.State, "nonce": rec.Nonce})
 }
 
 // initiateClientChallenge enforces the client-driven PKCE ownership contract
@@ -771,8 +782,10 @@ func (h *Handler) respondNewUser(c *gin.Context, info *UserInfo) {
 	// Errcheck-suppressed via _, _ — the worst case is a duplicate-email
 	// constraint violation downstream that the user can self-resolve.
 	if strings.TrimSpace(info.Email) != "" {
-		_, _ = h.deps.DB.ExecContext(c.Request.Context(),
-			`DELETE FROM pending_registrations WHERE LOWER(email) = LOWER($1)`, info.Email)
+		if _, delErr := h.deps.DB.ExecContext(c.Request.Context(),
+			`DELETE FROM pending_registrations WHERE LOWER(email) = LOWER($1)`, info.Email); delErr != nil && h.deps.Log != nil {
+			h.deps.Log.Warn("oauth: best-effort pending_registrations cleanup failed", "error", delErr)
+		}
 	}
 
 	c.JSON(http.StatusOK, gin.H{

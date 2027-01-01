@@ -116,20 +116,24 @@ const (
 	// works correctly forever and reports nothing, so the defect class #3362
 	// closes would become undetectable rather than merely harmless. This is the
 	// witness that the provenance property still holds.
-	ReasonIdentityClaimNonCanonical ReasonCode = "identity_claim_non_canonical"
-	ReasonChallengeRequired         ReasonCode = "challenge_required"
-	ReasonChallengeVerified         ReasonCode = "challenge_verified"
-	ReasonChallengeInvalid          ReasonCode = "challenge_invalid"
-	ReasonChallengeExpired          ReasonCode = "challenge_expired"
-	ReasonChallengeLocked           ReasonCode = "challenge_locked"
-	ReasonFactorEnabled             ReasonCode = "factor_enabled"
-	ReasonFactorDisabled            ReasonCode = "factor_disabled"
-	ReasonFactorRotated             ReasonCode = "factor_rotated"
-	ReasonFactorSecretRevealed      ReasonCode = "factor_secret_revealed"
-	ReasonRecoveryVerified          ReasonCode = "recovery_verified"
-	ReasonRecoveryReset             ReasonCode = "recovery_reset"
-	ReasonRefreshRotated            ReasonCode = "refresh_rotated"
-	ReasonRefreshReplay             ReasonCode = "refresh_replay"
+	ReasonIdentityClaimNonCanonical        ReasonCode = "identity_claim_non_canonical"
+	ReasonChallengeRequired                ReasonCode = "challenge_required"
+	ReasonChallengeVerified                ReasonCode = "challenge_verified"
+	ReasonChallengeInvalid                 ReasonCode = "challenge_invalid"
+	ReasonChallengeExpired                 ReasonCode = "challenge_expired"
+	ReasonChallengeLocked                  ReasonCode = "challenge_locked"
+	ReasonFactorEnabled                    ReasonCode = "factor_enabled"
+	ReasonFactorDisabled                   ReasonCode = "factor_disabled"
+	ReasonFactorRotated                    ReasonCode = "factor_rotated"
+	ReasonFactorSecretRevealed             ReasonCode = "factor_secret_revealed"
+	ReasonRecoveryVerified                 ReasonCode = "recovery_verified"
+	ReasonRecoveryReset                    ReasonCode = "recovery_reset"
+	ReasonRecoveryEligibleOpened           ReasonCode = "recovery_eligible_opened"
+	ReasonRiskyDeviceSecondaryMFATriggered ReasonCode = "risky_device_secondary_mfa_triggered"
+	ReasonRiskyDeviceSecondaryMFAExhausted ReasonCode = "risky_device_secondary_mfa_exhausted"
+	ReasonPostRecoveryCooldownEnforced     ReasonCode = "post_recovery_cooldown_enforced"
+	ReasonRefreshRotated                   ReasonCode = "refresh_rotated"
+	ReasonRefreshReplay                    ReasonCode = "refresh_replay"
 	// #nosec G101 -- public schema enum, not a credential.
 	ReasonTokenTheftSuspected                ReasonCode = "token_theft_suspected"
 	ReasonSessionRevoked                     ReasonCode = "session_revoked"
@@ -228,6 +232,9 @@ const (
 	RouteRecoveryVerifyCode        RouteTemplate = "POST /api/v1/auth/recovery/verify-code"
 	RouteRecoveryResetPassword     RouteTemplate = "POST /api/v1/auth/recovery/reset-password" // #nosec G101 -- public route template, not a credential.
 	RouteRecoveryResetAccount      RouteTemplate = "POST /api/v1/auth/recovery/reset-account"
+	RouteUserEmailBegin            RouteTemplate = "POST /api/v1/users/me/email/begin"
+	RouteUserEmailConfirm          RouteTemplate = "POST /api/v1/users/me/email/confirm"
+	RouteUserPasswordChange        RouteTemplate = "POST /api/v1/users/me/password" // #nosec G101 -- public route template, not a credential.
 	RouteSessionDelete             RouteTemplate = "DELETE /api/v1/sessions/:id"
 	RouteSessionsRevokeAll         RouteTemplate = "POST /api/v1/sessions/revoke-all"
 	RouteSessionsRevocationMode    RouteTemplate = "PUT /api/v1/sessions/revocation-mode"
@@ -807,8 +814,8 @@ var eventTypes = set(EventAuthentication, EventMFA, EventSession, EventCredentia
 var outcomes = set(OutcomeSuccess, OutcomeFailure, OutcomeDenied, OutcomeDegraded, OutcomeRestored)
 var severities = set(SeverityInformational, SeverityLow, SeverityMedium, SeverityHigh, SeverityCritical)
 var authMethods = set(AuthPassword, AuthWebAuthn, AuthTOTP, AuthBackupCode, AuthSSO, AuthRecovery, AuthSession, AuthLegacyProof)
-var routes = set(RouteAuthLogin, RouteAuthCredentialSettings, RouteAuthRefresh, RouteAuthLogout, RouteAuthMFAVerify, RouteRecoveryVerifyCode, RouteRecoveryResetPassword, RouteRecoveryResetAccount, RouteSessionDelete, RouteSessionsRevokeAll, RouteSessionsRevocationMode, RouteServerMemberPatch, RouteServerMemberDelete, RouteServerBanCreate, RouteServerBanDelete, RouteServerRoleCreate, RouteServerRolePatch, RouteServerRoleDelete, RouteServerMemberRoleCreate, RouteServerMemberRoleDelete, RouteServerMemberManagementGet, RouteServerMemberPrunePreview, RouteServerMemberPruneConfirm, RouteServerMemberPruneStatus, RouteServerTransferOwnership, RouteServerTransferOwnershipOK, RouteServerMFAEnforcement, RouteStepUpPassword, RouteSocketJoin, RouteSocketProduce, RouteSocketConsume, RouteSocketPermissionsUpdate, RouteSocketForceDisconnect)
-var reasons = set(ReasonAuthenticationSucceeded, ReasonInvalidCredentials, ReasonAccountLocked, ReasonAccountDisabled, ReasonIdentityClaimMalformed, ReasonIdentityClaimNonCanonical, ReasonChallengeRequired, ReasonChallengeVerified, ReasonChallengeInvalid, ReasonChallengeExpired, ReasonChallengeLocked, ReasonFactorEnabled, ReasonFactorDisabled, ReasonFactorRotated, ReasonFactorSecretRevealed, ReasonRecoveryVerified, ReasonRecoveryReset, ReasonRefreshRotated, ReasonRefreshReplay, ReasonTokenTheftSuspected, ReasonSessionRevoked, ReasonSessionsRevoked, ReasonRevocationModeChanged, ReasonCredentialEpochMismatch, ReasonCredentialEpochOperationInProgress, ReasonCredentialEpochBackendUnavailable, ReasonRateLimitExceeded, ReasonRateLimitBackendUnavailable, ReasonSourceBanned, ReasonSourceBanCreated, ReasonCloudflareAccessDenied, ReasonAttestationRejected, ReasonAttestationIssued, ReasonAttestationCacheDegraded, ReasonAuditCommitted, ReasonAuditWriteFailed, ReasonPrivilegedRouteDenied, ReasonServerMFAEnforcementEnabled, ReasonServerMFAEnforcementDisabled, ReasonOriginRejected, ReasonAdmissionRejected, ReasonAdmissionGateInactive, ReasonSocketRateLimited, ReasonSocketHandlerFailed, ReasonRoomClaimConflict, ReasonAuthorizationDenied, ReasonAuthorizationRevoked, ReasonAuthorityRequestRejected, ReasonAuthorityRequestConflict, ReasonAuthorityDelegationRefused, ReasonAuthorityTrustHalted, ReasonAuthorityTrustUnreadable, ReasonAuthorityHeadRefused, ReasonAuthorityEnrollReceiptRefused, ReasonAuthorityKeyBindingBlocked, ReasonAuthorityKeyBindingSuperseded, ReasonAuthorityHeadRollback, ReasonIdentityAuthorityMismatch, ReasonIdentityAuthorityMissing, ReasonCryptoVersionInvalid, ReasonPermissionDenied, ReasonRevocationEnforced, ReasonStructuralLimitExceeded, ReasonMediaSchemaRejected, ReasonDependencyUnavailable, ReasonDependencyRecovered, ReasonSignedTelemetryRejected, ReasonDiskWatermark, ReasonWriterValidationDrop, ReasonWriterBudgetDrop, ReasonWriterWriteFailed, ReasonWriterRecovered, ReasonWriterSizeRefused)
+var routes = set(RouteAuthLogin, RouteAuthCredentialSettings, RouteAuthRefresh, RouteAuthLogout, RouteAuthMFAVerify, RouteRecoveryVerifyCode, RouteRecoveryResetPassword, RouteRecoveryResetAccount, RouteUserEmailBegin, RouteUserEmailConfirm, RouteUserPasswordChange, RouteSessionDelete, RouteSessionsRevokeAll, RouteSessionsRevocationMode, RouteServerMemberPatch, RouteServerMemberDelete, RouteServerBanCreate, RouteServerBanDelete, RouteServerRoleCreate, RouteServerRolePatch, RouteServerRoleDelete, RouteServerMemberRoleCreate, RouteServerMemberRoleDelete, RouteServerMemberManagementGet, RouteServerMemberPrunePreview, RouteServerMemberPruneConfirm, RouteServerMemberPruneStatus, RouteServerTransferOwnership, RouteServerTransferOwnershipOK, RouteServerMFAEnforcement, RouteStepUpPassword, RouteSocketJoin, RouteSocketProduce, RouteSocketConsume, RouteSocketPermissionsUpdate, RouteSocketForceDisconnect)
+var reasons = set(ReasonAuthenticationSucceeded, ReasonInvalidCredentials, ReasonAccountLocked, ReasonAccountDisabled, ReasonIdentityClaimMalformed, ReasonIdentityClaimNonCanonical, ReasonChallengeRequired, ReasonChallengeVerified, ReasonChallengeInvalid, ReasonChallengeExpired, ReasonChallengeLocked, ReasonFactorEnabled, ReasonFactorDisabled, ReasonFactorRotated, ReasonFactorSecretRevealed, ReasonRecoveryVerified, ReasonRecoveryReset, ReasonRecoveryEligibleOpened, ReasonRiskyDeviceSecondaryMFATriggered, ReasonRiskyDeviceSecondaryMFAExhausted, ReasonPostRecoveryCooldownEnforced, ReasonRefreshRotated, ReasonRefreshReplay, ReasonTokenTheftSuspected, ReasonSessionRevoked, ReasonSessionsRevoked, ReasonRevocationModeChanged, ReasonCredentialEpochMismatch, ReasonCredentialEpochOperationInProgress, ReasonCredentialEpochBackendUnavailable, ReasonRateLimitExceeded, ReasonRateLimitBackendUnavailable, ReasonSourceBanned, ReasonSourceBanCreated, ReasonCloudflareAccessDenied, ReasonAttestationRejected, ReasonAttestationIssued, ReasonAttestationCacheDegraded, ReasonAuditCommitted, ReasonAuditWriteFailed, ReasonPrivilegedRouteDenied, ReasonServerMFAEnforcementEnabled, ReasonServerMFAEnforcementDisabled, ReasonOriginRejected, ReasonAdmissionRejected, ReasonAdmissionGateInactive, ReasonSocketRateLimited, ReasonSocketHandlerFailed, ReasonRoomClaimConflict, ReasonAuthorizationDenied, ReasonAuthorizationRevoked, ReasonAuthorityRequestRejected, ReasonAuthorityRequestConflict, ReasonAuthorityDelegationRefused, ReasonAuthorityTrustHalted, ReasonAuthorityTrustUnreadable, ReasonAuthorityHeadRefused, ReasonAuthorityEnrollReceiptRefused, ReasonAuthorityKeyBindingBlocked, ReasonAuthorityKeyBindingSuperseded, ReasonAuthorityHeadRollback, ReasonIdentityAuthorityMismatch, ReasonIdentityAuthorityMissing, ReasonCryptoVersionInvalid, ReasonPermissionDenied, ReasonRevocationEnforced, ReasonStructuralLimitExceeded, ReasonMediaSchemaRejected, ReasonDependencyUnavailable, ReasonDependencyRecovered, ReasonSignedTelemetryRejected, ReasonDiskWatermark, ReasonWriterValidationDrop, ReasonWriterBudgetDrop, ReasonWriterWriteFailed, ReasonWriterRecovered, ReasonWriterSizeRefused)
 var writerOwnedReasonSet = set(ReasonWriterValidationDrop, ReasonWriterBudgetDrop, ReasonWriterWriteFailed, ReasonWriterRecovered, ReasonWriterSizeRefused)
 
 func set[T comparable](values ...T) map[T]struct{} {

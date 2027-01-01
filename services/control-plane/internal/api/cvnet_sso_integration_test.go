@@ -178,9 +178,10 @@ func TestCVNetSSO_EndToEndTwoServicesRotationReplayAndPolicies(t *testing.T) {
 	opRouter.GET("/api/v1/oidc/.well-known/openid-configuration", opHandler.Discovery)
 	opRouter.GET("/api/v1/oidc/jwks", opHandler.JWKS)
 	opRouter.POST("/api/v1/oidc/token", opHandler.Token)
+	cvnetSessionID := uuid.NewString()
 	authInject := func(c *gin.Context) {
 		c.Set("user_id", cvnetUserID)
-		c.Set("session_id", uuid.NewString())
+		c.Set("session_id", cvnetSessionID)
 		c.Next()
 	}
 	opRouter.POST("/api/v1/oidc/authorize/preview", authInject, opHandler.AuthorizePreview)
@@ -334,6 +335,12 @@ func TestCVNetSSO_EndToEndTwoServicesRotationReplayAndPolicies(t *testing.T) {
 	assert.Equal(t, "openid email", initA.Scope)
 
 	idTokA, _ := runAuthorizeAndToken(clientA.ClientID, "http://127.0.0.1:43210/oauth/callback", initA.Scope, initA.State, initA.Nonce, chalA, verA)
+
+	// OP and RP run on the same shared test DB in-process; move the OP user's email
+	// aside after minting the id_token (which still carries alice@cvnet.example) so
+	// Service A's CheckAddressAvailableTx models an independent RP database.
+	_, err = db.ExecContext(ctx, `UPDATE users SET email = 'alice+op@cvnet.example' WHERE id = $1`, cvnetUserID)
+	require.NoError(t, err)
 
 	sessBodyA, err := json.Marshal(map[string]any{"id_token": idTokA, "state": initA.State})
 	require.NoError(t, err)

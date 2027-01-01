@@ -424,5 +424,5 @@ func (h *Handler) issueCredentialUpgradeTicket(ctx context.Context, userID uuid.
 	if err := tx.Commit(); err != nil {
 		return fail(fmt.Errorf("commit upgrade ticket: %w", err))
 	}
-	return offer, verified, nil
+	return offer, verified != "", nil
 }

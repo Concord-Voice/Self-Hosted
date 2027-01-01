@@ -1,4 +1,4 @@
--- Guarded down migration for 000300_cvnet_oidc_sso.
+-- Guarded down migration for 000302_cvnet_oidc_sso.
 -- Refuses to drop issuer tables or provider_issuer while any CVNet SSO row,
 -- registered OIDC client, or OIDC signing key exists.
 
@@ -7,15 +7,15 @@ LOCK TABLE cvnet_oidc_clients, cvnet_oidc_signing_keys, user_sso_identities IN A
 DO $$
 BEGIN
     IF EXISTS (SELECT 1 FROM cvnet_oidc_clients) THEN
-        RAISE EXCEPTION 'cannot roll back 000300 while cvnet_oidc_clients contains rows'
+        RAISE EXCEPTION 'cannot roll back 000302 while cvnet_oidc_clients contains rows'
             USING ERRCODE = '23001';
     END IF;
     IF EXISTS (SELECT 1 FROM cvnet_oidc_signing_keys) THEN
-        RAISE EXCEPTION 'cannot roll back 000300 while cvnet_oidc_signing_keys contains rows'
+        RAISE EXCEPTION 'cannot roll back 000302 while cvnet_oidc_signing_keys contains rows'
             USING ERRCODE = '23001';
     END IF;
     IF EXISTS (SELECT 1 FROM user_sso_identities WHERE provider = 'cvnet' OR provider_issuer <> '') THEN
-        RAISE EXCEPTION 'cannot roll back 000300 while user_sso_identities contains issuer-scoped rows'
+        RAISE EXCEPTION 'cannot roll back 000302 while user_sso_identities contains issuer-scoped rows'
             USING ERRCODE = '23001';
     END IF;
 END

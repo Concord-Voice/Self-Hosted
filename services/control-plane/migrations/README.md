@@ -89,18 +89,25 @@ ALTER TABLE users ADD COLUMN status VARCHAR(20) DEFAULT 'active';
 ALTER TABLE users DROP COLUMN IF EXISTS status;
 ```
 
-## Existing Migrations (000001–000299)
+## Existing Migrations (000001–000301)
 
 Migrations 000243–000244 add custom vanity invite links (`server_vanity_invites`, `server_vanity_invite_holdbacks`, the `BEFORE DELETE ON servers` holdback trigger `record_deleted_server_vanity_holdback`, and the concurrent `idx_server_invites_lower_code` index). The 000243 down migration refuses while any active/in-grace slug or unexpired holdback remains.
 
+
+### Account recovery window (#936)
+
+| # | Name | Tables/Changes |
+| --- | --- | --- |
+| 000301 | validate_phone_mfa_secondary_purpose | Validates the widened `phone_mfa_operations_purpose_check` constraint admitting `'secondary_mfa'` added by `000300` in a separate transaction (`SHARE UPDATE EXCLUSIVE`). After a failed up, force **300** and migrate again. Down migration is a no-op. |
+| 000300 | account_recovery_window | Adds `account_recovery_states`, `account_recovery_snapshots`, `account_change_challenges`, `sso_reauth_proofs` and `account_factor_removals` (with triggers on the four factor tables that record a removed factor), and widens `phone_mfa_operations_purpose_check` to admit `'secondary_mfa'` via `NOT VALID` + constraint swap (no change to `users`). Fail-closed down migration refuses while a recovery window or cooldown is active or a `secondary_mfa` phone operation exists; Stop the control plane before a down, because a running server writes to these tables. After a failed up, confirm `account_recovery_states` is absent, force the highest lower version that exists in this directory, and migrate again. After a refused down, confirm `account_recovery_states` is still there and force **300**. |
 
 ### DM expiration backfill scope
 
 | # | Name | Tables/Changes |
 | --- | --- | --- |
-| 000300 | cvnet_oidc_sso | Adds `cvnet_oidc_clients` (immutable `client_id`, `public_service_id`, `pairwise_sector_salt` trigger), `cvnet_oidc_signing_keys` (single-active partial unique index, AES-256-GCM wrapped PKCS#8), `user_sso_identities.provider_issuer` (with `NOT VALID` check and updated 000189 `accountguard_material_user_sso_identities` trigger), and `000229`/`000230` runtime-role hardening (no `DELETE`/`TRUNCATE`) for Self-Hosted#117. Guarded down migration refuses while any client, key, or issuer-scoped SSO row exists. |
-| 000301 | cvnet_oidc_sso_unique_index | Concurrently creates `idx_user_sso_identities_provider_issuer_user_id` on `user_sso_identities (provider, provider_issuer, provider_user_id)` outside a transaction block. Down drops the index concurrently. |
-| 000302 | validate_cvnet_oidc_sso_constraints | Validates `chk_user_sso_identities_cvnet_issuer`, promotes `idx_user_sso_identities_provider_issuer_user_id` to `UNIQUE`, and drops legacy `user_sso_identities_provider_provider_user_id_key`. Down restores the legacy constraint. |
+| 000302 | cvnet_oidc_sso | Adds `cvnet_oidc_clients` (immutable `client_id`, `public_service_id`, `pairwise_sector_salt` trigger), `cvnet_oidc_signing_keys` (single-active partial unique index, AES-256-GCM wrapped PKCS#8), `user_sso_identities.provider_issuer` (with `NOT VALID` check and updated 000189 `accountguard_material_user_sso_identities` trigger), and `000229`/`000230` runtime-role hardening (no `DELETE`/`TRUNCATE`) for Self-Hosted#117. Guarded down migration refuses while any client, key, or issuer-scoped SSO row exists. |
+| 000303 | cvnet_oidc_sso_unique_index | Concurrently creates `idx_user_sso_identities_provider_issuer_user_id` on `user_sso_identities (provider, provider_issuer, provider_user_id)` outside a transaction block. Down drops the index concurrently. |
+| 000304 | validate_cvnet_oidc_sso_constraints | Validates `chk_user_sso_identities_cvnet_issuer`, promotes `idx_user_sso_identities_provider_issuer_user_id` to `UNIQUE`, and drops legacy `user_sso_identities_provider_provider_user_id_key`. Down restores the legacy constraint. |
 | 000297 | audit_expiry | Adds `expire_audit_records(batch)`, which removes `admin_audit_log` and `audit_log` rows 45 days after the event, and takes `UPDATE` and `DELETE` on `audit_log` from the runtime role. Adds the owner-only `audit_holds` and `admin_users.signin_notice_at` (backfilled from the last seen sign-in). Guarded down refuses while any hold exists; rows that already expired stay gone (#875). After a failed up, confirm `audit_holds` is absent, force **295** and migrate again. After a refused or failed down, confirm `audit_holds` exists, then force **296**, never 295. Stop the control plane before a down. |
 | 000298 | audit_log_created_at_index | Adds `idx_audit_log_created_at` on `audit_log (created_at)` for the hourly expiry. One `CREATE INDEX CONCURRENTLY` statement; the down drops the index concurrently. |
 | 000299 | erasure_reader_single_plan | Checks erasure readers in one query. The nested function of 000293 was planned again for every message. Access rules, owner and rights stay the same. The down restores the nested form. After a failed up, force 298 and migrate again; after a failed down, force 299 and retry. The nested form is installed when `prosrc` of `erasure_history_can_read` names `erasure_history_reader_eligible`. |

@@ -47,6 +47,9 @@ const (
 	PhonePurposeLogin PhoneOperationPurpose = "login"
 	// PhonePurposeRecovery is available only after a verified recovery email.
 	PhonePurposeRecovery PhoneOperationPurpose = "recovery_challenge"
+	// PhonePurposeSecondaryMFA covers risky-device secondary MFA challenges for
+	// primary email and password changes.
+	PhonePurposeSecondaryMFA PhoneOperationPurpose = "secondary_mfa"
 	// PhonePurposeTOTPRotate binds a sole-TOTP rotation recovery code to the
 	// caller's login family, reusing the pre-provisioned 'mfa_upgrade'
 	// slot in phone_mfa_operations_purpose_check so no CHECK migration is needed.
@@ -221,7 +224,7 @@ func (p *PhoneOperations) reserveDestinationTx(ctx context.Context, tx *sql.Tx, 
 		return err
 	}
 	if n == 0 {
-		if r.purpose == PhonePurposeLogin || r.purpose == PhonePurposeTOTPRotate {
+		if r.purpose == PhonePurposeLogin || r.purpose == PhonePurposeTOTPRotate || r.purpose == PhonePurposeSecondaryMFA {
 			return p.replaceExpiredApprovalTx(ctx, tx, f, operationID, r)
 		}
 		return ErrPhoneMFAConflict

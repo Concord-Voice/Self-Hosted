@@ -257,8 +257,16 @@ func (p *CVNetProvider) discoverOnce(ctx context.Context) error {
 		p.mu.Unlock()
 		return ErrCVNetSSOUnavailable
 	}
-	p.lastAttempt = now
 	p.mu.Unlock()
+
+	failed := true
+	defer func() {
+		if failed {
+			p.mu.Lock()
+			p.lastAttempt = time.Now()
+			p.mu.Unlock()
+		}
+	}()
 
 	discoverCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
@@ -285,7 +293,9 @@ func (p *CVNetProvider) discoverOnce(ctx context.Context) error {
 		AuthorizationEndpoint: doc.AuthorizationEndpoint,
 		TokenEndpoint:         doc.TokenEndpoint,
 	}
+	p.lastAttempt = time.Time{}
 	p.mu.Unlock()
+	failed = false
 	return nil
 }
 
@@ -340,6 +350,7 @@ var (
 )
 
 func isAllowedRemoteIP(ip netip.Addr, allowLoopback bool) bool {
+	ip = ip.Unmap()
 	if !ip.IsValid() || ip.IsUnspecified() || ip.IsMulticast() ||
 		ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsPrivate() ||
 		cgnatPrefix.Contains(ip) || benchmarkPrefix.Contains(ip) ||

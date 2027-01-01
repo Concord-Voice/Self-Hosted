@@ -12,11 +12,13 @@ import (
 	"fmt"
 	"math/big"
 	"net/http"
+	"net/mail"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/accountguard"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/accountrecovery"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/auth"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/backuphash"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/credepoch"
@@ -203,6 +205,9 @@ type Handler struct {
 	credFence         *credepoch.Fence
 	tokenPairs        TokenPairIssuer
 	familyCloser      loginfamily.FamilyCloser
+
+	acctRecovery *accountrecovery.Service
+	instanceType string
 }
 
 // Ensure Handler implements Verifier at compile time.
@@ -298,10 +303,27 @@ func (h *Handler) HasPermissionChangeNotifier() bool {
 	return h.permNotifier != nil
 }
 
+// SetAccountRecovery injects the account recovery service for cooldown checks,
+// snapshot capture, secondary-MFA challenges, and post-commit notices.
+func (h *Handler) SetAccountRecovery(svc *accountrecovery.Service) {
+	h.acctRecovery = svc
+}
+
+// HasAccountRecovery reports whether SetAccountRecovery ran with a non-nil value.
+func (h *Handler) HasAccountRecovery() bool {
+	return h.acctRecovery != nil
+}
+
 // SetTokenPairIssuer injects the issuer of the continuation pair returned after
 // a primary email change.
 func (h *Handler) SetTokenPairIssuer(issuer TokenPairIssuer) {
 	h.tokenPairs = issuer
+}
+
+// SetInstanceType sets the deployment instance mode ("saas" / "self-hosted")
+// used to apply auth.EffectivePasswordLoginDisabled on primary email change.
+func (h *Handler) SetInstanceType(instanceType string) {
+	h.instanceType = instanceType
 }
 
 // SetFamilyCloser injects the hub that closes the sockets of sessions a primary
@@ -407,6 +429,138 @@ func (h *Handler) VerifyCodeTx(ctx context.Context, tx *sql.Tx, userID string, p
 	return h.verifyCode(ctx, tx, userID, purpose, code)
 }
 
+// VerifyCodeWithMethodTx verifies code on tx and returns the server-observed
+// factor name ("webauthn", "totp", or "backup_code") alongside the result.
+func (h *Handler) VerifyCodeWithMethodTx(ctx context.Context, tx *sql.Tx, userID string, purpose stepup.Purpose, code string) (verified bool, method string, err error) {
+	if tx == nil {
+		return false, "", fmt.Errorf("MFA verification transaction is required")
+	}
+	if !purpose.Valid() {
+		return false, "", errInvalidStepUpPurpose
+	}
+	return h.verifyCodeMatchedMethod(ctx, tx, userID, purpose, code)
+}
+
+// CheckPhoneSecondaryMFA verifies a phone code for a secondary_mfa challenge
+// outside any database transaction.
+func (h *Handler) CheckPhoneSecondaryMFA(ctx context.Context, userID, challengeID, credEpoch, code string) (bool, error) {
+	if h.phone == nil || !h.phone.PhoneAvailable() {
+		return false, ErrPhoneMFAUnavailable
+	}
+	_, err := h.phone.CheckChallenge(ctx, PhoneChallengeCheck{
+		UserID:          userID,
+		ChallengeJTI:    challengeID,
+		CredentialEpoch: credEpoch,
+		Code:            code,
+		Purpose:         PhonePurposeSecondaryMFA,
+	})
+	if errors.Is(err, ErrPhoneMFAInvalid) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// ConsumePhoneSecondaryTx spends the approval CheckPhoneSecondaryMFA left for
+// challengeID, in the transaction that spends the challenge itself.
+func (h *Handler) ConsumePhoneSecondaryTx(ctx context.Context, tx *sql.Tx, userID, challengeID, credEpoch string) (bool, error) {
+	if h.phone == nil {
+		return false, ErrPhoneMFAUnavailable
+	}
+	return h.phone.consumeSecondaryTx(ctx, tx, userID, challengeID, credEpoch)
+}
+
+// SecondaryFactorAvailability says which out-of-band factors this server can
+// deliver a code to.
+func (h *Handler) SecondaryFactorAvailability() accountrecovery.FactorAvailability {
+	return accountrecovery.FactorAvailability{
+		Email: h.canSendSetupEmail(),
+		Phone: h.phone.PhoneAvailable(),
+	}
+}
+
+// requiresMatureFactor reports whether purpose asks for a second, independent
+// factor. A factor added a moment ago proves nothing there: whoever holds the
+// session could have added it.
+func requiresMatureFactor(purpose stepup.Purpose) bool {
+	switch purpose {
+	case stepup.PurposePasswordChangeSecondary, stepup.PurposePrimaryEmailChangeSecondary, stepup.PurposePasswordForgotSupplemental:
+		return true
+	default:
+		return false
+	}
+}
+
+// inlineCredentialMature reports whether the security key that just answered an
+// inline ceremony is old enough for purpose.
+func (h *Handler) inlineCredentialMature(ctx context.Context, userID string, credentialID []byte, purpose stepup.Purpose) (bool, error) {
+	if !requiresMatureFactor(purpose) {
+		return true, nil
+	}
+	var mature bool
+	if err := h.db.QueryRowContext(ctx, `SELECT EXISTS (
+		SELECT 1 FROM user_mfa_webauthn
+		WHERE user_id = $1 AND credential_id = $2 AND matures_at <= clock_timestamp())`,
+		userID, credentialID).Scan(&mature); err != nil {
+		return false, fmt.Errorf("read security key maturity: %w", err)
+	}
+	return mature, nil
+}
+
+// PhoneSecondaryOffer returns the active masked phone offer and consented
+// routes for a secondary MFA challenge when phone MFA is available and the
+// user has an enabled eligible factor, or (nil, nil) otherwise.
+func (h *Handler) PhoneSecondaryOffer(ctx context.Context, userID string) (*auth.PhoneMFAOffer, error) {
+	p := h.phone
+	if !p.PhoneAvailable() {
+		return nil, nil
+	}
+	var factorID, destinationDigest string
+	var ciphertext, nonce []byte
+	var version int
+	var grants []string
+	err := p.db.QueryRowContext(ctx, `SELECT f.factor_id::text, f.destination_digest, f.phone_ciphertext,
+		f.phone_nonce, f.encryption_key_version, ARRAY(
+			SELECT DISTINCT c.route FROM phone_mfa_consent_events c
+			WHERE c.factor_id=f.factor_id AND c.user_id=f.user_id
+				AND c.action='grant' AND c.retained_until IS NULL AND c.consent_version=f.consent_version)
+		FROM user_mfa_phone_factors f JOIN users u ON u.id=f.user_id
+		WHERE f.user_id=$1 AND f.enabled AND f.consent_version=$2
+			AND EXISTS (SELECT 1 FROM phone_mfa_deployment_state s
+				JOIN phone_mfa_provider_generations g ON g.generation_id=s.generation_id
+				WHERE s.singleton AND g.generation_id=$3::uuid AND g.provider_service_sid=$4 AND g.state='active')`,
+		userID, p.phone.ConsentVersion, p.generationID, p.phone.ServiceSID).
+		Scan(&factorID, &destinationDigest, &ciphertext, &nonce, &version, pq.Array(&grants))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read secondary phone offer: %w", err)
+	}
+	var routes []string
+	for _, route := range p.phone.Routes {
+		name := string(route)
+		if slices.Contains(grants, name) && !slices.Contains(routes, name) &&
+			p.allowsPhoneOffer(ctx, userID, PhonePurposeSecondaryMFA, destinationDigest, route) {
+			routes = append(routes, name)
+		}
+	}
+	if len(routes) == 0 {
+		return nil, nil
+	}
+	phone, err := p.keyring.openPhone(userID, factorID, false, ciphertext, nonce, version)
+	if err != nil {
+		return nil, fmt.Errorf("read secondary phone mask: %w", err)
+	}
+	mask := phoneMaskE164(phone)
+	if mask == "" {
+		return nil, ErrPhoneMFAUnavailable
+	}
+	return &auth.PhoneMFAOffer{MaskedDestination: mask, Routes: routes}, nil
+}
+
 func (h *Handler) verifyCode(ctx context.Context, store codeVerificationStore, userID string, purpose stepup.Purpose, code string) (bool, error) {
 	verified, _, err := h.verifyCodeMatchedMethod(ctx, store, userID, purpose, code)
 	return verified, err
@@ -432,8 +586,9 @@ func (h *Handler) verifyCodeMatchedMethod(ctx context.Context, store codeVerific
 	var keyVersion int
 	var totpEnabled, totpConfirmed bool
 	err = store.QueryRowContext(ctx,
-		`SELECT totp_secret_enc, totp_secret_nonce, key_version, enabled, confirmed FROM user_mfa_totp WHERE user_id = $1`,
-		userID,
+		`SELECT totp_secret_enc, totp_secret_nonce, key_version, enabled, confirmed FROM user_mfa_totp
+		 WHERE user_id = $1 AND (NOT $2::boolean OR matures_at <= clock_timestamp())`,
+		userID, requiresMatureFactor(purpose),
 	).Scan(&secretEnc, &secretNonce, &keyVersion, &totpEnabled, &totpConfirmed)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return false, "", fmt.Errorf("read TOTP MFA state: %w", err)
@@ -3787,6 +3942,16 @@ func (h *Handler) WebAuthnVerifyInlineFinish(c *gin.Context) {
 		c.JSON(http.StatusForbidden, gin.H{"error": errMsgInlineVerificationFailed})
 		return
 	}
+	mature, err := h.inlineCredentialMature(ctx, userID, credential.ID, session.Purpose)
+	if err != nil {
+		h.log.Error("Failed to check the security key's age", "error", err, "user_id", userID)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedVerify})
+		return
+	}
+	if !mature {
+		c.JSON(http.StatusForbidden, gin.H{"error": errMsgInlineVerificationFailed})
+		return
+	}
 	if credential.Authenticator.CloneWarning {
 		h.log.Warn("WebAuthn clone warning", "user_id", userID)
 		h.emitHTTPEvent(c, securityevent.Event{
@@ -4608,6 +4773,8 @@ var (
 		"Enter your password to turn off email verification. If you aren't asked for it, update Concord Voice.")
 	backupEmailStepUp = newSettingsStepUp(stepup.PurposeBackupEmailSet, "Changing your backup email",
 		"Enter your password to change your backup email. If you aren't asked for it, update Concord Voice.")
+	primaryEmailChangeStepUp = newSettingsStepUp(stepup.PurposePrimaryEmailChange, "Changing your primary email",
+		"Enter your password to change your primary email.")
 	recoveryKeyReplaceStepUp = newSettingsStepUp(stepup.PurposeRecoveryKeyReplace, "Replacing your recovery key",
 		"Enter your password to replace your recovery key.")
 	recoveryKeyRemoveStepUp = newSettingsStepUp(stepup.PurposeRecoveryKeyRemove, "Removing your recovery key",
@@ -4890,7 +5057,7 @@ func (h *Handler) SetBackupEmail(c *gin.Context) {
 	// Basic email validation (or allow empty to clear). Shape errors are
 	// answered before the budget and the transaction, so they consume nothing.
 	if req.Email != "" && !isValidEmail(req.Email) {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid email address"})
+		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgInvalidEmailAddress})
 		return
 	}
 
@@ -4900,6 +5067,13 @@ func (h *Handler) SetBackupEmail(c *gin.Context) {
 	}
 	defer h.endMFASettingsTx(tx, attempt)
 	ctx := c.Request.Context()
+	if err := accountrecovery.EnforceChangeAllowedTx(ctx, tx, userID, true); err != nil {
+		if !h.handleRecoveryStateErr(c, err) {
+			h.log.Error(errMsgFailedUpdateBackupEmail, "error", err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedUpdateBackupEmail})
+		}
+		return
+	}
 	// Gated on the requested action, set or clear alike; the prior value is
 	// never read.
 	if e, stage := h.verifyMFASettingsStepUpTx(ctx, tx, userID, subj, req.mfaStepUpCredentials, backupEmailStepUp, stepUpCharge{attempt, charged}); e != nil {
@@ -4927,17 +5101,10 @@ func (h *Handler) SetBackupEmail(c *gin.Context) {
 }
 
 func isValidEmail(email string) bool {
-	// Simple validation: has @ with something on both sides
-	at := -1
-	for i, c := range email {
-		if c == '@' {
-			if at >= 0 {
-				return false // multiple @
-			}
-			at = i
-		}
-	}
-	return at > 0 && at < len(email)-1
+	// The mailer parses addresses the same way, so a display-name form
+	// ("x <a@b>") would reach a@b under another spelling.
+	addr, err := mail.ParseAddress(email)
+	return err == nil && addr.Address == email
 }
 
 // ── Recovery Token Methods ──────────────────────────────────────────────────

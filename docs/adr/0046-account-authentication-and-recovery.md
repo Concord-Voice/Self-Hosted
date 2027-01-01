@@ -40,6 +40,48 @@ otherwise). Free session-revocation allowance evaluation and updates run
 atomically under the user lock, and simple-mode revocation authorization windows
 are keyed per logical login family and versioned by `session_revoke_auth_gen`.
 
+**Implementation note (2026-12-29, account email and password updates, risky-device secondary MFA, 24-hour recovery window, and SSO re-auth):**
+migrations `000300` (`account_recovery_window`) and `000301`
+(`validate_phone_mfa_secondary_purpose`) introduce the schema backing
+`internal/accountrecovery`, `account_change_challenges`, `sso_reauth_proofs`,
+and the append-only recovery snapshot tables. Primary email changes
+(`/users/me/email/begin`, `/users/me/email/confirm`) and password changes
+(`/users/me/password`, including inline `forgot_password` and `e2ee_reset`
+modes) share a single risky-device secondary-MFA gate
+(`/users/me/account-change/secondary-mfa/send`) requiring a distinct factor
+family when the device signal is risky; a factor counts only 72 hours after it was added. When a caller
+has no other secondary factor, for either change, the server emits a degraded
+`risky_device_secondary_mfa_exhausted` event and fails open (accepted harm-reduction residual).
+When the only other factor is newer than 72 hours, or the user removed one within that
+time (`account_factor_removals`), the server refuses the change. Committed email and password
+changes capture an append-only pre-change snapshot and transition the account to
+`recovery_eligible` for 24 hours, followed by a 72-hour `post_recovery`
+cooldown once recovered; sessionless T2b backup-email self-removal
+(`/auth/backup-email/remove/*`) is explicitly exempt from the cooldown so a
+third-party mailbox owner can always disavow an unwanted link. Notice emails are
+tokenless and link to `RECOVERY_PORTAL_URL` (defaulting to
+`https://concordvoice.chat/recovery` on SaaS and `""` on self-hosted).
+Google and Apple fresh SSO re-authentication (`/auth/sso/{provider}/reauth/begin`,
+`/auth/sso/{provider}/reauth/complete`) requires a fresh `id_token` (`iat`
+within 5 minutes) bound to the caller, login family, and credential epoch, and
+checks strict `(user_id, provider, provider_user_id)` ownership without ever
+auto-linking by email (preserving Apple `privaterelay` non-auto-link rules).
+Self-service recovery portal execution and claim redemption remain out of scope
+here and are tracked in `#937`.
+All of this runs only with `ACCOUNT_RECOVERY_WINDOW=true`. It ships off, because the
+released apps do not yet handle `secondary_mfa_required` and the recovery page does not
+exist. While it is off, the handlers have no recovery service, both changes need only the
+current password and the account's own factor, and the new routes are not registered. The
+schema and the record of removed factors are there in both modes, so turning it on needs
+no migration.
+One more change is needed before it is turned on. The device check reads the machine IDs of
+older sessions, and the server now clears those one hour after a session is rotated or ended.
+Most devices would therefore count as new, so an account with a second factor would be asked
+for it on every change. On an account under 24 hours old, an earlier login whose machine ID
+is gone counts as another device. The check errs on the strict side, but it needs its own
+record of known devices. An email change begun while the switch was off cannot be confirmed
+after it is turned on: the user starts again.
+
 **Recovery attempt policy (revised 2026-11-18, #344):** email recovery now
 sends a single-use recovery key with 256 random bits. Guessing one is
 infeasible, so the key path has no attempt limit and wrong keys never count

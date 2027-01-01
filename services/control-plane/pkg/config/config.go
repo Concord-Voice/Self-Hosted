@@ -326,6 +326,19 @@ type Config struct {
 	// cannot accept a recovery key.
 	RecoveryLegacyCodeDisabled bool
 
+	// AccountRecoveryWindow turns on the hardened email and password changes
+	// (ACCOUNT_RECOVERY_WINDOW=true): the 24-hour recovery window and its notice,
+	// the second factor on a new device, SSO re-authentication and the signed-in
+	// forgot-password change. Off by default, because clients must understand the
+	// secondary_mfa_required answer first.
+	AccountRecoveryWindow bool
+
+	// RecoveryPortalURL is the static HTTPS URL linked in tokenless account
+	// change recovery notices. Defaults to "https://concordvoice.chat/recovery"
+	// on SaaS instances and "" on self-hosted instances. Empty omits the link
+	// and instructs the user to open the app's Recovery flow.
+	RecoveryPortalURL string
+
 	// Client config (#155 Tier 2 + Tier 3)
 	ClientMinVersion string // Minimum desktop client version allowed (e.g. "0.1.3"); empty = no enforcement
 	// Minimum mobile versions, selected by the X-Concord-Client-Platform header
@@ -582,6 +595,50 @@ func recoveryLegacyCodeDisabled(raw string) (bool, error) {
 	return !on, nil
 }
 
+// accountRecoveryWindow reads ACCOUNT_RECOVERY_WINDOW. Unset keeps it off. A
+// value that is not a boolean is an error, so a typo cannot leave the
+// protection off while the operator believes it is on.
+func accountRecoveryWindow(raw string) (bool, error) {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return false, nil
+	}
+	on, err := strconv.ParseBool(v)
+	if err != nil {
+		return false, fmt.Errorf("ACCOUNT_RECOVERY_WINDOW=%q is not true or false", v)
+	}
+	return on, nil
+}
+
+const defaultSaaSRecoveryPortalURL = "https://concordvoice.chat/recovery"
+
+// loadRecoveryPortalURL reads RECOVERY_PORTAL_URL. When unset, SaaS instances
+// default to defaultSaaSRecoveryPortalURL and self-hosted instances default to "".
+// Any non-empty value must be a static HTTPS URL without credentials, query
+// string, or fragment.
+func loadRecoveryPortalURL(raw, instanceType string) (string, error) {
+	portalURL := strings.TrimSpace(raw)
+	if portalURL == "" && !IsSelfHostedInstance(instanceType) {
+		portalURL = defaultSaaSRecoveryPortalURL
+	}
+	if err := validateRecoveryPortalURL(portalURL); err != nil {
+		return "", err
+	}
+	return portalURL, nil
+}
+
+func validateRecoveryPortalURL(raw string) error {
+	if raw == "" {
+		return nil
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Scheme != "https" || parsed.Host == "" ||
+		parsed.User != nil || parsed.RawQuery != "" || parsed.ForceQuery || parsed.Fragment != "" {
+		return fmt.Errorf("RECOVERY_PORTAL_URL must be an absolute https URL without userinfo, query, or fragment")
+	}
+	return nil
+}
+
 // Load reads configuration from environment variables
 func Load() (*Config, error) {
 	// Load .env file if it exists (development)
@@ -800,6 +857,12 @@ func Load() (*Config, error) {
 		OIDCBinaryRef:      getEnv("ATTESTATION_OIDC_BINARY_REF", "refs/heads/main"),
 	}
 	if cfg.RecoveryLegacyCodeDisabled, err = recoveryLegacyCodeDisabled(os.Getenv("RECOVERY_LEGACY_CODE")); err != nil {
+		return nil, err
+	}
+	if cfg.AccountRecoveryWindow, err = accountRecoveryWindow(os.Getenv("ACCOUNT_RECOVERY_WINDOW")); err != nil {
+		return nil, err
+	}
+	if cfg.RecoveryPortalURL, err = loadRecoveryPortalURL(os.Getenv("RECOVERY_PORTAL_URL"), instanceType); err != nil {
 		return nil, err
 	}
 
@@ -1164,6 +1227,9 @@ func (c *Config) validate() error {
 		return err
 	}
 	if _, err := ValidateAgeLevel2VerifierURL(c.AgeLevel2VerifierURL); err != nil {
+		return err
+	}
+	if err := validateRecoveryPortalURL(c.RecoveryPortalURL); err != nil {
 		return err
 	}
 	// #1283 env-integrity invariant. CONCORD_ENV=test enables two test-only

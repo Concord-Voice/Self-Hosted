@@ -28,8 +28,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/stepup"
 	"github.com/go-webauthn/webauthn/webauthn"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
@@ -47,8 +49,21 @@ func ipBegin(t *testing.T, h *Handler, userID, body string) (int, map[string]int
 // ipMintInlineToken runs a real begin+finish ceremony for purpose and returns
 // the minted mfa_token. It requires begin to succeed (200), which is true
 // today for any body (the purpose contract does not exist yet) and must
-// remain true once purpose validation lands, for a KNOWN valid purpose.
+// remain true once purpose validation lands, for a KNOWN valid purpose. The
+// user's keys are matured first, since some purposes refuse a new one.
 func ipMintInlineToken(t *testing.T, h *Handler, rdb *redis.Client, auth *sfAuthenticator, userID, purpose string) string {
+	t.Helper()
+	_, err := h.db.Exec(`UPDATE user_mfa_webauthn SET matures_at = NOW() - INTERVAL '1 hour' WHERE user_id = $1`, userID)
+	require.NoError(t, err)
+	w := ipInlineCeremony(t, h, rdb, auth, userID, purpose)
+	require.Equal(t, http.StatusOK, w.Code, "inline finish must succeed for a real ceremony: %s", w.Body.String())
+	token, _ := iuBody(t, w)["mfa_token"].(string)
+	require.NotEmpty(t, token, "a successful finish must hand back a non-empty token")
+	return token
+}
+
+// ipInlineCeremony runs a real begin+finish ceremony and returns the finish.
+func ipInlineCeremony(t *testing.T, h *Handler, rdb *redis.Client, auth *sfAuthenticator, userID, purpose string) *httptest.ResponseRecorder {
 	t.Helper()
 	beginBody := fmt.Sprintf(`{"purpose":%q}`, purpose)
 	status, body := ipBegin(t, h, userID, beginBody)
@@ -61,10 +76,26 @@ func ipMintInlineToken(t *testing.T, h *Handler, rdb *redis.Client, auth *sfAuth
 
 	c, w := iuGinContext(http.MethodPost, "/api/v1/mfa/webauthn/verify-inline/finish", auth.assertion(t, session.Challenge), userID, "")
 	h.WebAuthnVerifyInlineFinish(c)
-	require.Equal(t, http.StatusOK, w.Code, "inline finish must succeed for a real ceremony: %s", w.Body.String())
-	token, _ := iuBody(t, w)["mfa_token"].(string)
-	require.NotEmpty(t, token, "a successful finish must hand back a non-empty token")
-	return token
+	return w
+}
+
+// A security key added moments ago cannot stand as the second factor of an
+// account change, but still answers an ordinary step-up.
+func TestInlinePurpose_NewKeyIsRefusedAsASecondFactor(t *testing.T) {
+	db := iuNewTestDB(t)
+	rdb := iuNewTestRedis(t)
+	h := sfWebAuthnHandler(t, db, rdb, iuKeyring(t))
+	userID := iuCreateUser(t, db, iuPassword)
+	auth := sfNewAuthenticator(t, db, userID)
+	for purpose, want := range map[stepup.Purpose]int{
+		stepup.PurposePasswordChangeSecondary:     http.StatusForbidden,
+		stepup.PurposePrimaryEmailChangeSecondary: http.StatusForbidden,
+		stepup.PurposePasswordForgotSupplemental:  http.StatusForbidden,
+		stepup.PurposePasswordChange:              http.StatusOK,
+	} {
+		w := ipInlineCeremony(t, h, rdb, auth, userID, string(purpose))
+		assert.Equal(t, want, w.Code, "%s: %s", purpose, w.Body.String())
+	}
 }
 
 // ipEmailSmsDisable drives EmailSmsDisable's step-up gate directly.

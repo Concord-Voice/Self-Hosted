@@ -260,7 +260,7 @@ Epic #1615
 
 - **Standards-based OP & RP:** Added the SaaS-only CVNet OIDC authorization-code + PKCE (`S256`) issuer (`internal/cvnetoidc/`, `ES384` via `go-jose/v4`, HKDF-SHA256 pairwise subjects, host-shell `oidc-client`/`oidc-key` CLI) and the self-hosted-only CVNet RP (`internal/oauth/cvnet.go`, `coreos/go-oidc/v3` with caller-owned nonce + Redis `jti` replay protection and SSRF-safe transport).
 - **Strict isolation:** Google/Apple remain suppressed on self-hosted; CVNet production refuses itself as an RP; `auth.oauthProviders` advertises `["cvnet"]` iff `selfHosted && CVNET_SSO_ENABLED=true`.
-- **Policy & E2EE:** Enforces `service_invites` reservations, disabled/banned refusal before MFA, `EMAIL_POLICY=disabled` email suppression, `AGE_POLICY=enabled` acknowledgement, and independent local E2EE key custody (`user_sso_identities.provider_issuer` migrations `000300`–`000302`).
+- **Policy & E2EE:** Enforces `service_invites` reservations, disabled/banned refusal before MFA, `EMAIL_POLICY=disabled` email suppression, `AGE_POLICY=enabled` acknowledgement, and independent local E2EE key custody (`user_sso_identities.provider_issuer` migrations `000302`–`000304`).
 - **ADR & Operator Guide:** [`docs/adr/0053-cvnet-oidc-sso.md`](../../adr/0053-cvnet-oidc-sso.md) and [`docs/self-hosting/cvnet-sso.md`](../../self-hosting/cvnet-sso.md).
 
 ---

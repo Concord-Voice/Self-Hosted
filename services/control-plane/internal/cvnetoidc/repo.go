@@ -28,6 +28,8 @@ var (
 	ErrClientNotFound = errors.New("cvnet oidc client not found")
 	// ErrClientInactive is returned when a client is suspended or revoked.
 	ErrClientInactive = errors.New("cvnet oidc client is not active")
+	// ErrClientRevoked is returned when attempting to reactivate a revoked client.
+	ErrClientRevoked = errors.New("revoked client cannot be reactivated")
 )
 
 // Client represents a registered self-hosted relying service.
@@ -309,7 +311,10 @@ func (s *Store) SetClientStatus(ctx context.Context, clientID, status, reason st
 		&updated.CreatedBy, &updated.CreatedAt, &updated.UpdatedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, fmt.Errorf("revoked client cannot be reactivated")
+		if _, checkErr := s.GetClientByClientID(ctx, current.ClientID); errors.Is(checkErr, ErrClientNotFound) {
+			return nil, ErrClientNotFound
+		}
+		return nil, ErrClientRevoked
 	}
 	if err != nil {
 		return nil, fmt.Errorf("update cvnet oidc client status: %w", err)

@@ -1,6 +1,6 @@
--- 000302_validate_cvnet_oidc_sso_constraints.up.sql
--- Validates chk_user_sso_identities_cvnet_issuer from 000300, promotes the
--- concurrently built index from 000301 to a UNIQUE constraint, and drops the
+-- 000304_validate_cvnet_oidc_sso_constraints.up.sql
+-- Validates chk_user_sso_identities_cvnet_issuer from 000302, promotes the
+-- concurrently built index from 000303 to a UNIQUE constraint, and drops the
 -- legacy (provider, provider_user_id) constraint.
 
 ALTER TABLE user_sso_identities VALIDATE CONSTRAINT chk_user_sso_identities_cvnet_issuer;

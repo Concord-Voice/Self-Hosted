@@ -65,7 +65,7 @@ sub = "cvp1_" + base64url(HKDF-SHA256(
 
 ### 6. Local Account Resolution, Policies, and E2EE Custody
 
-- `user_sso_identities.provider_issuer` (migration `000300`–`000302`) scopes uniqueness to `(provider, provider_issuer, provider_user_id)` and is classified as material in the `000189` `accountguard` trigger.
+- `user_sso_identities.provider_issuer` (migration `000302`–`000304`) scopes uniqueness to `(provider, provider_issuer, provider_user_id)` and is classified as material in the `000189` `accountguard` trigger.
 - Disabled/banned accounts are refused with `403 account_disabled` before issuing MFA challenges or consuming invites.
 - `EMAIL_POLICY=disabled` requests only `openid`, strips any upstream email claim on RP, stores `users.email = NULL` and `email_verified = FALSE`.
 - `AGE_POLICY=enabled` requires `age_acknowledged: true` on `complete-registration` and stamps `age_acknowledged_at`.
