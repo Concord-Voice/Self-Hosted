@@ -27,7 +27,7 @@ var departedRequests = []struct{ table, sweep, late string }{
 			WHERE r.created_at <= now() - make_interval(secs => $2) AND NOT EXISTS (
 				SELECT 1 FROM channels c JOIN server_members m ON m.server_id = c.server_id
 				WHERE c.id = r.channel_id AND m.user_id = r.user_id)
-			LIMIT $1 FOR UPDATE SKIP LOCKED) AND NOT EXISTS (
+			LIMIT $1 FOR UPDATE OF r SKIP LOCKED) AND NOT EXISTS (
 				SELECT 1 FROM channels c JOIN server_members m ON m.server_id = c.server_id
 				WHERE c.id = r.channel_id AND m.user_id = r.user_id)`,
 		`SELECT count(*), COALESCE(extract(epoch FROM now() - min(r.created_at)) - $1, 0) FROM pending_key_requests r
@@ -42,7 +42,7 @@ var departedRequests = []struct{ table, sweep, late string }{
 			WHERE r.created_at <= now() - make_interval(secs => $2) AND NOT EXISTS (
 				SELECT 1 FROM dm_participants p
 				WHERE p.conversation_id = r.conversation_id AND p.user_id = r.user_id)
-			LIMIT $1 FOR UPDATE SKIP LOCKED) AND NOT EXISTS (
+			LIMIT $1 FOR UPDATE OF r SKIP LOCKED) AND NOT EXISTS (
 				SELECT 1 FROM dm_participants p
 				WHERE p.conversation_id = r.conversation_id AND p.user_id = r.user_id)`,
 		`SELECT count(*), COALESCE(extract(epoch FROM now() - min(r.created_at)) - $1, 0) FROM dm_pending_key_requests r
