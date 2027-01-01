@@ -17564,6 +17564,8 @@ paths:
       description: 'Scope `email_phone` requires an explicit `enabled` value.
         Enabling pairing requires email and phone to be enrolled and eligible for sign-in,
         plus an authenticator app or security key that is not reserved for recovery.
+        While phone verification is disabled on the server, `email_phone_hardened` stays `false`,
+        pairing cannot be enabled, and email/phone settings mutations clear any stale pairing flag.
         The pair also requires both codes for recovery. Disabling pairing restores the
         previous recovery setting without requiring either delivery method to be available.
         The default scope controls recovery only. It cannot lower the requirement while paired.
@@ -36991,7 +36993,7 @@ components:
           description: Effective recovery requirement, including any active email and phone pairing.
         email_phone_hardened:
           type: boolean
-          description: Explicit sign-in pairing. Legacy recovery hardening alone leaves this false.
+          description: Explicit sign-in pairing. Reports false while phone verification is disabled on the server. Legacy recovery hardening alone leaves this false.
         backup_email:
           type: string
           description: Empty string when unset

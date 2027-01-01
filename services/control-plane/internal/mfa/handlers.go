@@ -1357,7 +1357,7 @@ func (h *Handler) GetStatus(c *gin.Context) {
 		h.failMFAStatus(c, "email_phone_hardened", err)
 		return
 	}
-	result["email_phone_hardened"] = emailPhoneHardened
+	result["email_phone_hardened"] = emailPhoneHardened && h.phoneAvailable()
 	result["recovery_hardened"] = flags.recoveryHardened || emailPhoneHardened
 	if flags.backupEmail.Valid {
 		result["backup_email"] = flags.backupEmail.String
