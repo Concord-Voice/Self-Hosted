@@ -61,11 +61,17 @@ assert_contains "services/control-plane/Dockerfile" \
     "COPY --chown=appuser:appuser --from=admin-ui-builder /src/dist ./admin-ui" \
     "the runtime image receives only built Admin Portal assets"
 assert_contains "services/control-plane/Dockerfile" \
+    "COPY --chown=appuser:appuser --from=admin-ui-builder /src/dist-recovery ./recovery-ui" \
+    "the runtime image receives only built Recovery Portal assets"
+assert_contains "services/control-plane/Dockerfile" \
     "npm ci --ignore-scripts" \
     "the Admin Portal dependency install disables lifecycle scripts"
 assert_contains ".github/workflows/build.yml" \
     "test -f /home/appuser/admin-ui/index.html" \
     "production Docker CI verifies the Admin Portal entrypoint"
+assert_contains ".github/workflows/build.yml" \
+    "test -f /home/appuser/recovery-ui/index.html" \
+    "production Docker CI verifies the Recovery Portal entrypoint"
 assert_contains ".github/workflows/build.yml" \
     "! command -v node" \
     "production Docker CI verifies Node is absent from the runtime"
@@ -76,6 +82,8 @@ assert_contains "client/admin/.dockerignore" "node_modules" \
     "the named context excludes host node_modules"
 assert_contains "client/admin/.dockerignore" "dist" \
     "the named context excludes host build output"
+assert_contains "client/admin/.dockerignore" "dist-recovery" \
+    "the named context excludes host recovery build output"
 
 if [ "$failures" -ne 0 ]; then
     printf '\n%d production wiring assertion(s) failed.\n' "$failures" >&2

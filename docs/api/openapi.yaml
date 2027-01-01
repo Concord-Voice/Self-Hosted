@@ -2176,6 +2176,71 @@ paths:
           description: Unsupported media type (application/json required)
         '429':
           $ref: '#/components/responses/RateLimited'
+  /recovery:
+    get:
+      tags:
+      - Auth
+      summary: Redirect bare recovery portal URL to /recovery/
+      description: >-
+        Issues a 308 permanent redirect to /recovery/ with strict security headers
+        when ACCOUNT_RECOVERY_WINDOW=true (404 when disabled). Rejects any query
+        string with 400 Bad Request so tokens are never admitted via URLs.
+      operationId: recoveryPortalRedirectRoot
+      responses:
+        '308':
+          description: Permanent redirect to /recovery/
+        '400':
+          description: Query strings are not permitted on /recovery
+        '404':
+          description: Recovery portal disabled (ACCOUNT_RECOVERY_WINDOW=false)
+  /recovery/:
+    get:
+      tags:
+      - Auth
+      summary: Serve standalone browser account recovery portal HTML shell
+      description: >-
+        Serves the built dist-recovery/index.html shell with strict CSP,
+        Referrer-Policy no-referrer, Cache-Control no-store, X-Frame-Options DENY,
+        and Permissions-Policy when ACCOUNT_RECOVERY_WINDOW=true (404 when disabled).
+        Rejects any query string with 400 Bad Request.
+      operationId: recoveryPortalIndex
+      responses:
+        '200':
+          description: Recovery portal HTML shell
+          content:
+            text/html:
+              schema:
+                type: string
+        '400':
+          description: Query strings are not permitted on /recovery/
+        '404':
+          description: Recovery portal disabled (ACCOUNT_RECOVERY_WINDOW=false)
+        '503':
+          description: Built recovery portal assets are unavailable
+  /recovery/assets/{filepath}:
+    get:
+      tags:
+      - Auth
+      summary: Serve hashed static asset for the browser account recovery portal
+      description: >-
+        Serves a validated regular file beneath assets/ with immutable private caching,
+        X-Content-Type-Options nosniff, and Cross-Origin-Resource-Policy same-origin.
+        Rejects query strings (400), symlinks, and traversal attempts (404).
+      operationId: recoveryPortalAsset
+      parameters:
+      - name: filepath
+        in: path
+        required: true
+        schema:
+          type: string
+        description: Asset path relative to assets/
+      responses:
+        '200':
+          description: Static recovery portal asset
+        '400':
+          description: Query strings are not permitted on /recovery/assets/*
+        '404':
+          description: Asset not found or recovery portal disabled
   /auth/recovery/begin:
     post:
       tags:
