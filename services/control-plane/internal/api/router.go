@@ -3020,6 +3020,20 @@ func NewRouter(
 					usersHandler.UpdateLinkPreviewPolicy,
 				)
 
+				// Encrypted CVNet connection descriptor vault (opt-in, SaaS-only — Desktop#91)
+				userRoutes.GET("/me/connection-vault",
+					middleware.RateLimitByUser(redis, 30, 1*time.Minute),
+					usersHandler.GetConnectionVault,
+				)
+				userRoutes.PUT("/me/connection-vault",
+					middleware.RateLimitByUser(redis, 10, 1*time.Minute),
+					usersHandler.UpdateConnectionVault,
+				)
+				userRoutes.DELETE("/me/connection-vault",
+					middleware.RateLimitByUser(redis, 10, 1*time.Minute),
+					usersHandler.DeleteConnectionVault,
+				)
+
 				// Encrypted saved GIFs (cross-device sync)
 				userRoutes.GET("/me/saved-gifs",
 					middleware.RateLimitByUser(redis, 30, 1*time.Minute),

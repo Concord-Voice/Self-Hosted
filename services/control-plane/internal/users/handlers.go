@@ -1830,12 +1830,36 @@ type changePasswordDomainRotation struct {
 }
 
 // The original three domains remain required as a group. Older clients omit
-// link_preview_policy, which is safe only if no policy exists under the user lock.
+// link_preview_policy and connection_vault, which is safe only if no row exists
+// under the user lock.
 type changePasswordSyncDomains struct {
 	Preferences        *changePasswordDomainRotation `json:"preferences"`
 	SavedGifs          *changePasswordDomainRotation `json:"saved_gifs"`
 	FriendOrganization *changePasswordDomainRotation `json:"friend_organization"`
 	LinkPreviewPolicy  *changePasswordDomainRotation `json:"link_preview_policy,omitempty"`
+	ConnectionVault    *changePasswordDomainRotation `json:"connection_vault,omitempty"`
+}
+
+func decodeOptionalSyncDomainRotation(raw json.RawMessage, label string) (*changePasswordDomainRotation, error) {
+	var parsed struct {
+		ExpectedVersion *int            `json:"expected_version"`
+		EncryptedData   json.RawMessage `json:"encrypted_data"`
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&parsed); err != nil {
+		return nil, err
+	}
+	if parsed.ExpectedVersion == nil {
+		return nil, fmt.Errorf("%s version required", label)
+	}
+	rotation := &changePasswordDomainRotation{ExpectedVersion: *parsed.ExpectedVersion}
+	if parsed.EncryptedData != nil {
+		if err := json.Unmarshal(parsed.EncryptedData, &rotation.EncryptedData); err != nil || rotation.EncryptedData == "" {
+			return nil, fmt.Errorf("invalid %s ciphertext", label)
+		}
+	}
+	return rotation, nil
 }
 
 // UnmarshalJSON distinguishes legacy omission from null or a missing version.
@@ -1845,33 +1869,26 @@ func (d *changePasswordSyncDomains) UnmarshalJSON(data []byte) error {
 	var wire struct {
 		legacy
 		Policy json.RawMessage `json:"link_preview_policy"`
+		Vault  json.RawMessage `json:"connection_vault"`
 	}
 	if err := json.Unmarshal(data, &wire); err != nil {
 		return err
 	}
 	*d = changePasswordSyncDomains(wire.legacy)
-	if wire.Policy == nil {
-		return nil
-	}
-	var policy struct {
-		ExpectedVersion *int            `json:"expected_version"`
-		EncryptedData   json.RawMessage `json:"encrypted_data"`
-	}
-	decoder := json.NewDecoder(bytes.NewReader(wire.Policy))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&policy); err != nil {
-		return err
-	}
-	if policy.ExpectedVersion == nil {
-		return errors.New("link preview policy version required")
-	}
-	rotation := &changePasswordDomainRotation{ExpectedVersion: *policy.ExpectedVersion}
-	if policy.EncryptedData != nil {
-		if err := json.Unmarshal(policy.EncryptedData, &rotation.EncryptedData); err != nil || rotation.EncryptedData == "" {
-			return errors.New("invalid link preview policy ciphertext")
+	if wire.Policy != nil {
+		rotation, err := decodeOptionalSyncDomainRotation(wire.Policy, "link preview policy")
+		if err != nil {
+			return err
 		}
+		d.LinkPreviewPolicy = rotation
 	}
-	d.LinkPreviewPolicy = rotation
+	if wire.Vault != nil {
+		rotation, err := decodeOptionalSyncDomainRotation(wire.Vault, "connection vault")
+		if err != nil {
+			return err
+		}
+		d.ConnectionVault = rotation
+	}
 	return nil
 }
 
@@ -1882,6 +1899,9 @@ func validateChangePasswordDomainRotation(name string, rotation *changePasswordD
 	if name == "link_preview_policy" && (rotation.ExpectedVersion > linkPreviewPolicyMaxVersion || strings.ContainsAny(rotation.EncryptedData, "\r\n")) {
 		return errors.New("invalid link preview policy rotation")
 	}
+	if name == "connection_vault" && rotation.ExpectedVersion > connectionVaultMaxVersion {
+		return errors.New("invalid connection vault rotation")
+	}
 	if rotation.ExpectedVersion < 0 {
 		return fmt.Errorf("sync_domains.%s.expected_version must be nonnegative", name)
 	}
@@ -1889,6 +1909,9 @@ func validateChangePasswordDomainRotation(name string, rotation *changePasswordD
 		return fmt.Errorf("sync_domains.%s cannot assert absence with encrypted_data", name)
 	}
 	if rotation.EncryptedData != "" {
+		if name == "connection_vault" {
+			return validateConnectionVaultCiphertext(rotation.EncryptedData)
+		}
 		limit := presenceOverrideMaxEncryptedDataBytes
 		if name == "link_preview_policy" {
 			limit = linkPreviewPolicyMaxEncryptedDataBytes
@@ -1920,7 +1943,14 @@ func validateChangePasswordSyncDomains(domains *changePasswordSyncDomains) error
 		}
 	}
 	if domains.LinkPreviewPolicy != nil {
-		return validateChangePasswordDomainRotation("link_preview_policy", domains.LinkPreviewPolicy)
+		if err := validateChangePasswordDomainRotation("link_preview_policy", domains.LinkPreviewPolicy); err != nil {
+			return err
+		}
+	}
+	if domains.ConnectionVault != nil {
+		if err := validateChangePasswordDomainRotation("connection_vault", domains.ConnectionVault); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -2295,7 +2325,10 @@ func rotateAllPasswordSyncDomains(
 	return versions, nil
 }
 
-var errPolicyClientUpdate = errors.New("password change requires link preview policy support")
+var (
+	errPolicyClientUpdate = errors.New("password change requires link preview policy support")
+	errVaultClientUpdate  = errors.New("password change requires connection vault support")
+)
 
 // The user lock prevents a concurrent create even when there is no row to lock.
 // Take this domain after presence overrides to preserve migration-age ordering.
@@ -2315,6 +2348,28 @@ func rotateLinkPreviewPolicy(ctx context.Context, tx *sql.Tx, userID uuid.UUID, 
 		return err
 	}
 	versions["link_preview_policy"] = version
+	return nil
+}
+
+// Take connection_vaults after link_preview_policies to preserve migration-age ordering.
+func rotateConnectionVault(ctx context.Context, tx *sql.Tx, userID uuid.UUID, domains *changePasswordSyncDomains, versions map[string]int) error {
+	if domains == nil || domains.ConnectionVault == nil {
+		var present bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM connection_vaults WHERE user_id = $1)`, userID).Scan(&present); err != nil {
+			return fmt.Errorf("check connection vault: %w", err)
+		}
+		if present {
+			return errVaultClientUpdate
+		}
+		return nil
+	}
+	version, err := rotatePasswordSyncDomain(ctx, tx, userID, connectionVaultBlobConfig, "connection_vault", domains.ConnectionVault)
+	if err != nil {
+		return err
+	}
+	if versions != nil {
+		versions["connection_vault"] = version
+	}
 	return nil
 }
 
@@ -2449,6 +2504,9 @@ func (h *Handler) executePasswordChange(ctx context.Context, change passwordChan
 	if err := rotateLinkPreviewPolicy(ctx, tx, change.userID, change.domains, domainVersions); err != nil {
 		return passwordChangeOutcome{}, err
 	}
+	if err := rotateConnectionVault(ctx, tx, change.userID, change.domains, domainVersions); err != nil {
+		return passwordChangeOutcome{}, err
+	}
 	if err := h.openPasswordChangeWindowTx(ctx, tx, change.userID, &outcome); err != nil {
 		return passwordChangeOutcome{}, err
 	}
@@ -2555,6 +2613,13 @@ func (h *Handler) respondCredentialWriteError(c *gin.Context, err error, failMsg
 		c.JSON(http.StatusConflict, gin.H{
 			"code":  "client_update_required",
 			"error": "Update your app before changing your password to keep your encrypted link preview settings.",
+		})
+		return
+	}
+	if errors.Is(err, errVaultClientUpdate) {
+		c.JSON(http.StatusConflict, gin.H{
+			"code":  "client_update_required",
+			"error": "Update your app before changing your password to keep your encrypted connection backup.",
 		})
 		return
 	}

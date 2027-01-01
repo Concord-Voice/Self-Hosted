@@ -1291,6 +1291,7 @@ func (h *Handler) applyForgotPasswordResetTx(
 		`DELETE FROM saved_gifs WHERE user_id = $1`,
 		`DELETE FROM friend_organization WHERE user_id = $1`,
 		`DELETE FROM link_preview_policies WHERE user_id = $1`,
+		`DELETE FROM connection_vaults WHERE user_id = $1`,
 	} {
 		if _, err := tx.ExecContext(ctx, stmt, in.parsedUID); err != nil {
 			fenceOp.Rollback(ctx)

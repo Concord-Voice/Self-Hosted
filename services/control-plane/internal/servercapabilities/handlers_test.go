@@ -630,6 +630,17 @@ func TestGetCapabilities_AdvertisesLinkPreviewPolicySync(t *testing.T) {
 	var response servercapabilities.Response
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &response))
 	assert.True(t, response.Features.LinkPreviewPolicySync)
+	assert.False(t, response.Features.ConnectionVaultSync)
+}
+
+func TestGetCapabilities_ConnectionVaultSyncSaaSOnly(t *testing.T) {
+	w, c := newTestContext()
+	servercapabilities.NewHandler(&config.Config{InstanceType: config.InstanceTypeSaaS}).GetCapabilities(c)
+
+	require.Equal(t, http.StatusOK, w.Code)
+	var response servercapabilities.Response
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &response))
+	assert.True(t, response.Features.ConnectionVaultSync)
 }
 
 func TestGetCapabilities_AccountErasureHistoryRemainsExplicitlyDisabled(t *testing.T) {

@@ -25,6 +25,15 @@ control plane stores opaque ciphertext, and if every decryptable copy is gone,
 the owner must make a new policy choice. Keep the migration and a compatible
 server binary during rollback until the stored rows are safely preserved.
 
+**Implementation note (2027-01-01, CVNet connection descriptor vault):** the
+optional CVNet-only `connection_vault` ciphertext (`b1:` envelope, migration
+`000310`, [ADR 0054](0054-cvnet-connection-descriptor-vault.md)) is a fifth
+sync domain, separate from general preferences and link-preview policy. Once a
+row exists, a password change omitting `sync_domains.connection_vault` receives
+`409 client_update_required`; destructive key resets (`replaceKeyMaterialTx`,
+`RecoveryResetAccount`, and forgot-password reset) delete it atomically inside
+the same transaction.
+
 **Implementation note (2026-12-25, sensitive-action step-up and session isolation):**
 destructive and security-sensitive account actions require fresh password proof
 plus the account's enrolled inline MFA factor, charged pre-transaction to the

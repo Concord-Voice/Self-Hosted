@@ -27711,6 +27711,167 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+  /users/me/connection-vault:
+    get:
+      tags:
+      - Users
+      summary: Get CVNet connection descriptor vault
+      operationId: getConnectionVault
+      description: >-
+        Retrieve the caller's opaque encrypted CVNet connection descriptor vault.
+        SaaS-only (returns 403 connection_vault_unavailable on self-hosted instances).
+        Rate limit: 30 requests per minute (user-based).
+      security:
+      - BearerAuth: []
+      responses:
+        '200':
+          description: Connection vault record, or null when no record exists
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [connection_vault]
+                properties:
+                  connection_vault:
+                    nullable: true
+                    type: object
+                    properties:
+                      encrypted_data:
+                        type: string
+                        description: Single-line b1:<canonical base64> AES-256-GCM ciphertext
+                      version:
+                        type: integer
+                        minimum: 1
+                      updated_at:
+                        type: string
+                        format: date-time
+        '403':
+          description: Unavailable on self-hosted instances
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+    put:
+      tags:
+      - Users
+      summary: Update CVNet connection descriptor vault
+      operationId: updateConnectionVault
+      description: >-
+        Conditionally create or update the caller's opaque encrypted CVNet connection
+        descriptor vault (b1: envelope, max 196,608 bytes). expected_version 0 creates
+        only when absent; positive values update only that version. SaaS-only.
+        Rate limit: 10 requests per minute (user-based).
+      security:
+      - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [encrypted_data, expected_version]
+              properties:
+                encrypted_data:
+                  type: string
+                expected_version:
+                  type: integer
+                  minimum: 0
+      responses:
+        '200':
+          description: Connection vault stored
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [version]
+                properties:
+                  version:
+                    type: integer
+                    minimum: 1
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Unavailable on self-hosted instances
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: expected_version did not match current_version
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  code:
+                    type: string
+                  current_version:
+                    type: integer
+        '413':
+          description: Request body exceeds 256 KiB
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+    delete:
+      tags:
+      - Users
+      summary: Delete CVNet connection descriptor vault
+      operationId: deleteConnectionVault
+      description: >-
+        Conditionally delete the caller's encrypted CVNet connection descriptor vault.
+        Requires a positive canonical base-10 expected_version query parameter.
+        SaaS-only. Rate limit: 10 requests per minute (user-based).
+      security:
+      - BearerAuth: []
+      parameters:
+      - name: expected_version
+        in: query
+        required: true
+        schema:
+          type: integer
+          minimum: 1
+      responses:
+        '200':
+          description: Connection vault deleted
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [deleted]
+                properties:
+                  deleted:
+                    type: boolean
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Unavailable on self-hosted instances
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: expected_version did not match current_version or vault absent
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  code:
+                    type: string
+                  current_version:
+                    type: integer
+        '429':
+          $ref: '#/components/responses/RateLimited'
   /users/me/privacy:
     get:
       tags:
