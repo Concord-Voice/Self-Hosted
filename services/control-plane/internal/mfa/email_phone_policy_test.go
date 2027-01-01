@@ -209,32 +209,36 @@ func TestEmailPhoneHardenedWhenPhoneDisabledOnServer(t *testing.T) {
 	})
 
 	for _, tc := range []struct {
-		name   string
-		method string
-		path   string
-		body   func(code string) string
-		invoke func(h *Handler, c *gin.Context)
+		name       string
+		method     string
+		path       string
+		wantStatus int
+		body       func(code string) string
+		invoke     func(h *Handler, c *gin.Context)
 	}{
 		{
-			name:   "disable email clears stale pairing",
-			method: http.MethodPost,
-			path:   "/api/v1/mfa/email-sms/disable",
-			body:   func(code string) string { return fmt.Sprintf(`{"method":"email","password":%q,"mfa_code":%q}`, iuPassword, code) },
-			invoke: func(h *Handler, c *gin.Context) { h.EmailSmsDisable(c) },
+			name:       "disable email clears stale pairing",
+			method:     http.MethodPost,
+			path:       "/api/v1/mfa/email-sms/disable",
+			wantStatus: http.StatusOK,
+			body:       func(code string) string { return fmt.Sprintf(`{"method":"email","password":%q,"mfa_code":%q}`, iuPassword, code) },
+			invoke:     func(h *Handler, c *gin.Context) { h.EmailSmsDisable(c) },
 		},
 		{
-			name:   "disable phone clears stale pairing",
-			method: http.MethodPost,
-			path:   "/api/v1/mfa/phone/disable",
-			body:   func(code string) string { return fmt.Sprintf(`{"password":%q,"mfa_code":%q}`, iuPassword, code) },
-			invoke: func(h *Handler, c *gin.Context) { h.PhoneDisable(c) },
+			name:       "disable phone clears stale pairing",
+			method:     http.MethodPost,
+			path:       "/api/v1/mfa/phone/disable",
+			wantStatus: http.StatusNoContent,
+			body:       func(code string) string { return fmt.Sprintf(`{"password":%q,"mfa_code":%q}`, iuPassword, code) },
+			invoke:     func(h *Handler, c *gin.Context) { h.PhoneDisable(c) },
 		},
 		{
-			name:   "recovery-only email clears stale pairing",
-			method: http.MethodPut,
-			path:   "/api/v1/mfa/recovery-only",
-			body:   func(code string) string { return fmt.Sprintf(`{"methods":["email"],"password":%q,"mfa_code":%q}`, iuPassword, code) },
-			invoke: func(h *Handler, c *gin.Context) { h.SetRecoveryOnly(c) },
+			name:       "recovery-only email clears stale pairing",
+			method:     http.MethodPut,
+			path:       "/api/v1/mfa/recovery-only",
+			wantStatus: http.StatusOK,
+			body:       func(code string) string { return fmt.Sprintf(`{"methods":["email"],"password":%q,"mfa_code":%q}`, iuPassword, code) },
+			invoke:     func(h *Handler, c *gin.Context) { h.SetRecoveryOnly(c) },
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -253,7 +257,9 @@ func TestEmailPhoneHardenedWhenPhoneDisabledOnServer(t *testing.T) {
 			operations.provider = nil
 			c, w := iuGinContext(tc.method, tc.path, tc.body(iuTOTPCode(t, secret)), id, "")
 			tc.invoke(h, c)
-			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+			c.Writer.WriteHeaderNow()
+			require.Equal(t, tc.wantStatus, c.Writer.Status(), w.Body.String())
+			require.Equal(t, tc.wantStatus, w.Code, w.Body.String())
 
 			var paired bool
 			var revision int64
