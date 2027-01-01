@@ -5,14 +5,15 @@ The harness output stays private. This runner writes one line for each failed
 check and, for an `up` that ended with an error, its number, duration and exit
 status (one `up` must be refused when the previous release lacks the database
 roles), the last
-messages that appear word for word in the release's own controller script, and
-what Compose reported, in fixed words. Nothing else from the output is kept.
+messages that appear word for word in the release's own controller script, what
+Compose reported, in fixed words, and the state of the media containers. Nothing else from the output is kept.
 """
 
 from contextlib import suppress
 from pathlib import Path
 from runpy import run_path
 import re
+import subprocess
 import sys
 import time
 
@@ -28,6 +29,17 @@ _COMPOSE = {
     r"is already in use by container": "container name in use",
 }
 
+_STATE = ("{{.State.Status}}, exit {{.State.ExitCode}}, out of memory {{.State.OOMKilled}}, "
+          "restarts {{.RestartCount}}, health {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}, "
+          "started {{.State.StartedAt}}, finished {{.State.FinishedAt}}")
+_MEDIA_LOG = {
+    "owner held": "voice_command_owner_held",
+    "shutdown deadline": "voice_command_shutdown_deadline",
+    "shutdown failed": "voice_command_shutdown_failed",
+    "teardown deadline": "exceeded deadline",
+    "startup failed": "media_startup_failed",
+}
+
 
 def describe(stdout: str, stderr: str, controller: str) -> list[str]:
     """Keep controller messages that are source text, and Compose causes as fixed words."""
@@ -41,6 +53,26 @@ def describe(stdout: str, stderr: str, controller: str) -> list[str]:
         if match:
             lines.append("compose: " + " ".join(filter(None, (*match.groups(), cause))))
     return lines
+
+
+def media_state() -> list[str]:
+    """Each media container's state fields, and yes or no for a few known log messages."""
+    notes = []
+    try:
+        listed = _docker("ps", "--all", "--quiet", "--filter", "label=com.docker.compose.service=media-plane")
+        for container in listed.split():
+            state = _docker("inspect", "--format", _STATE, container).strip()
+            log = _docker("logs", "--tail", "2000", container)
+            found = ", ".join(f"{name} {'yes' if text in log else 'no'}" for name, text in _MEDIA_LOG.items())
+            notes += [f"media: {state}", f"media log: {found}"]
+    except (OSError, ValueError, subprocess.SubprocessError):
+        notes.append("media: unknown")
+    return notes
+
+
+def _docker(*arguments: str) -> str:
+    result = subprocess.run(["docker", *arguments], capture_output=True, text=True, timeout=60, check=True)
+    return result.stdout + result.stderr
 
 
 def observe(harness: dict, notes: list[str]) -> None:
@@ -64,6 +96,7 @@ def observe(harness: dict, notes: list[str]) -> None:
             except (OSError, ValueError):
                 controller = ""
             notes.extend(describe(result.stdout, result.stderr, controller))
+            notes.extend(media_state())
         return result
 
     def observed_record(self, stage, assertion, status, code="OK"):
