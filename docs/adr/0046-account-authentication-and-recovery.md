@@ -120,6 +120,26 @@ four-writer invariant on `public_keys`. `"This wasn't me"` reports append to
 to the 72-hour `post_recovery` cooldown, revokes all portal sessions, clears
 the Redis marker, and requires a fresh sign-in.
 
+**Implementation note (2027-01-01, standalone browser Account Recovery Portal — #938):**
+the browser portal lives as an isolated secondary Vite SPA at
+`client/admin/recovery/` (built to `dist-recovery/` without aliasing `/src`
+and copied into the control-plane image at `/home/appuser/recovery-ui`).
+`internal/api/recovery_portal_static.go` serves `/recovery` and `/recovery/`
+only when `ACCOUNT_RECOVERY_WINDOW=true` (`404` when disabled), enforcing a
+strict CSP, `Referrer-Policy: no-referrer`, `Cache-Control: no-store`,
+`X-Frame-Options: DENY`, and a restrictive `Permissions-Policy`. There are no
+URL tokens (query strings on `/recovery` are rejected with `400 Bad Request`)
+and zero browser storage (`localStorage`, `sessionStorage`, IndexedDB, Cache
+API, or Service Workers); wizard state lives strictly in React memory and
+hydrates from the `HttpOnly` portal session cookie. For v1 scope (Option A),
+the portal omits `username` on Step 1b (`DisallowUnknownFields()`), defers
+E2EE key re-wrap to the desktop/mobile app on next sign-in (supporting
+password-only update or explicit destructive `reset_e2ee: true` in the
+browser), renders separate affirmation checkboxes matching `CompleteRecovery`,
+and surfaces honest unavailable notices for not-yet-wired backend paths
+(`RemediateMFA`, phone OTP send, unauthenticated `sso_state` issuance, and
+`webauthn` pre-change MFA).
+
 **Recovery attempt policy (revised 2026-11-18, #344):** email recovery now
 sends a single-use recovery key with 256 random bits. Guessing one is
 infeasible, so the key path has no attempt limit and wrong keys never count
