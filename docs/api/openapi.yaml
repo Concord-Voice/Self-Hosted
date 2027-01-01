@@ -12022,6 +12022,78 @@ paths:
                     type: array
                     items:
                       $ref: '#/components/schemas/FriendCode'
+  /friends/codes/preview:
+    post:
+      tags:
+      - FriendCodes
+      summary: Preview a friend code from the request body
+      operationId: previewFriendCodeBody
+      description: 'Same answer as `GET /friends/codes/{code}`. The code stays out of the URL.
+
+        Rate limit: 30 requests per minute (user-based).
+
+        '
+      security:
+      - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                code:
+                  type: string
+                  description: The code, alone or in the form that names its service.
+              required:
+              - code
+      responses:
+        '200':
+          description: Friend code owner info
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  user_id:
+                    type: string
+                    format: uuid
+                    description: Always present, including when valid is false.
+                  username:
+                    type: string
+                    description: Present only when valid is true; omitted otherwise (#945).
+                  display_name:
+                    type: string
+                    nullable: true
+                    description: Present only when valid is true; omitted otherwise (#945).
+                  avatar_url:
+                    type: string
+                    nullable: true
+                    description: Present only when valid is true; omitted otherwise (#945).
+                  valid:
+                    type: boolean
+                    description: False when revoked, expired, or at max uses
+                  service_id:
+                    type: string
+                    format: uuid
+                    description: The service that owns the code. Absent when valid is false, or when the server has no service identity.
+                required:
+                - user_id
+                - valid
+        '400':
+          description: Body or code missing or malformed, or the code is not a friend code
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Code not found, or it names another service
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          $ref: '#/components/responses/RateLimited'
   /friends/codes/{code}:
     get:
       tags:
@@ -12115,6 +12187,93 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/SuccessMessage'
+  /friends/codes/claim:
+    post:
+      tags:
+      - FriendCodes
+      summary: Claim a friend code from the request body
+      operationId: claimFriendCodeBody
+      description: 'Same result as `POST /friends/codes/{code}/claim`. The code stays out of the URL.
+
+        Rate limit: 10 requests per minute (user-based).
+
+        '
+      security:
+      - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                code:
+                  type: string
+                  description: The code, alone or in the form that names its service.
+              required:
+              - code
+      responses:
+        '200':
+          description: Friend code claimed
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    enum:
+                    - pending
+                    - accepted
+                  friendship_id:
+                    type: string
+                    format: uuid
+                  user:
+                    type: object
+                    properties:
+                      user_id:
+                        type: string
+                        format: uuid
+                      username:
+                        type: string
+                      display_name:
+                        type: string
+                        nullable: true
+                      avatar_url:
+                        type: string
+                        nullable: true
+        '400':
+          description: Body or code missing or malformed, the code is not a friend code, or it is your own
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: This user cannot be added as a friend
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Code not found, or it names another service
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Already friends, or a friend request is pending
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '410':
+          description: Friend code revoked, expired or used up
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          $ref: '#/components/responses/RateLimited'
   /friends/codes/{code}/claim:
     post:
       tags:
@@ -12569,6 +12728,97 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+  /invites/preview:
+    post:
+      tags:
+      - Invites
+      summary: Preview an invite from the request body
+      operationId: previewInviteBody
+      description: 'Same answer as `GET /invites/{code}`. The code stays out of the URL.
+
+        Rate limit: 30 requests per minute (user-based).
+
+        '
+      security:
+      - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                code:
+                  type: string
+                  description: The code, alone or in the form that names its service.
+              required:
+              - code
+      responses:
+        '200':
+          description: >-
+            Invite info. For revoked, expired, or exhausted invites the endpoint returns
+            `200 {"valid": false}` without server metadata (after any directory NSFW gate).
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  server_id:
+                    type: string
+                    format: uuid
+                    description: >-
+                      The invited server's id, so an authenticated client can
+                      recognise an invite to a server it is already in and offer
+                      "Joined" rather than a Join that can only 409. Absent on a
+                      control plane predating this field; absent means "cannot
+                      tell", never "not a member". Deliberately NOT present on
+                      the anonymous /invites/{code}/preview response.
+                  server_name:
+                    type: string
+                  server_icon:
+                    type: string
+                    nullable: true
+                  server_tag:
+                    $ref: '#/components/schemas/ServerTag'
+                    description: >-
+                      Active server tag when the invite is valid, the server's tier allows server
+                      tags, and one is configured; omitted otherwise.
+                  member_count:
+                    type: integer
+                  server_banner:
+                    type: string
+                    nullable: true
+                  valid:
+                    type: boolean
+                  service_id:
+                    type: string
+                    format: uuid
+                    description: The service that owns the code. Absent when the server has no service identity.
+                  structured_code:
+                    type: string
+                    description: The code in the form that names its service. Absent when the server has no service identity.
+                required:
+                - valid
+        '400':
+          description: Body or code missing or malformed, or the code is not an invite code
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: The server is NSFW and this account has no NSFW access
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PolicyError'
+        '404':
+          description: Code not found, or it names another service
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          $ref: '#/components/responses/RateLimited'
   /invites/{code}:
     get:
       tags:
