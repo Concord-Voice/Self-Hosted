@@ -25,7 +25,7 @@ func SweepExpiredIOCs(ctx context.Context, db *sql.DB) (changed int64, err error
 func OverdueIOCs(ctx context.Context, db *sql.DB) (count int64, oldest time.Duration, err error) {
 	var seconds float64
 	if err := db.QueryRowContext(ctx, `
-		SELECT count(*), COALESCE(extract(epoch FROM now() - min(expires_at)), 0)
+		SELECT count(*), LEAST(COALESCE(extract(epoch FROM now() - min(expires_at)), 0), 9e9)
 		FROM account_recovery_iocs WHERE expires_at <= now()`).Scan(&count, &seconds); err != nil {
 		return 0, 0, fmt.Errorf("accountrecovery: count overdue iocs: %w", err)
 	}

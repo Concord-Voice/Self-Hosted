@@ -158,6 +158,53 @@ func TestIntegrationIOCLifecycle(t *testing.T) {
 	}
 }
 
+// The batch limit must hold while the statistics still describe a small table.
+func TestIntegrationSweepExpiredIOCsWithOldStatistics(t *testing.T) {
+	db, cleanup := dbtest.SetupTestDB(t)
+	defer cleanup()
+	ctx := context.Background()
+	userID, _ := insertTestUser(t, db)
+	insert := func(rows int) {
+		t.Helper()
+		if _, err := db.ExecContext(ctx, `
+			INSERT INTO account_recovery_iocs (user_id, kind, value_digest, reported_at, expires_at)
+			SELECT $1, 'session', decode(repeat('ab', 32), 'hex'), now() - interval '2 hours', now() - interval '1 hour'
+			FROM generate_series(1, $2)`, userID, rows); err != nil {
+			t.Fatalf("insert expired IOCs: %v", err)
+		}
+	}
+	sweep := func(want int64) {
+		t.Helper()
+		if n, err := SweepExpiredIOCs(ctx, db); err != nil || n != want {
+			t.Fatalf("SweepExpiredIOCs = %d, %v, want %d", n, err, want)
+		}
+	}
+	// A cleared backlog leaves many pages and, for the planner, one row.
+	insert(12000)
+	if _, err := db.ExecContext(ctx, `
+		INSERT INTO account_recovery_iocs (user_id, kind, value_digest, expires_at)
+		VALUES ($1, 'session', decode(repeat('cd', 32), 'hex'), now() + interval '45 days')`, userID); err != nil {
+		t.Fatalf("insert live IOC: %v", err)
+	}
+	sweep(12000)
+	if _, err := dbtest.AdminDB(t).ExecContext(ctx, `VACUUM (ANALYZE) account_recovery_iocs`); err != nil {
+		t.Fatalf("analyze: %v", err)
+	}
+	insert(6000)
+	sweep(6000)
+
+	// A deadline too old for a time.Duration still counts as late.
+	if _, err := db.ExecContext(ctx, `
+		INSERT INTO account_recovery_iocs (user_id, kind, value_digest, reported_at, expires_at)
+		VALUES ($1, 'session', decode(repeat('ab', 32), 'hex'), '0001-01-01', '0001-01-02')`, userID); err != nil {
+		t.Fatalf("insert ancient IOC: %v", err)
+	}
+	if n, late, err := OverdueIOCs(ctx, db); err != nil || n != 1 || late < time.Hour {
+		t.Fatalf("OverdueIOCs = %d, %v, %v, want one very late report", n, late, err)
+	}
+	sweep(1)
+}
+
 func TestSweepExpiredIOCsRepeatsFullBatches(t *testing.T) {
 	batches := []int64{iocBatch, 1}
 	calls := 0

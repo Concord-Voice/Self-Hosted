@@ -25,6 +25,14 @@ func TestMigration000309RoundTrip(t *testing.T) {
 	_, err = tx.Exec(`INSERT INTO account_recovery_iocs (user_id, kind, value_digest, expires_at)
 		SELECT $1, 'session', decode(repeat('ab', 32), 'hex'), now() + d * interval '24 hours' FROM unnest(ARRAY[90, 10]) d`, user)
 	require.NoError(t, err)
+	// A time that no clock gives must not stop the upgrade.
+	var odd string
+	require.NoError(t, tx.QueryRow(`INSERT INTO users (email, username, password_hash)
+		VALUES ('ioc309b@example.com', 'ioc309b', 'x') RETURNING id`).Scan(&odd))
+	_, err = tx.Exec(`INSERT INTO account_recovery_iocs (user_id, kind, value_digest, reported_at, expires_at)
+		VALUES ($1, 'session', decode(repeat('ab', 32), 'hex'), '-infinity', now()),
+			($1, 'session', decode(repeat('ab', 32), 'hex'), '294276-12-15', 'infinity')`, odd)
+	require.NoError(t, err)
 	for _, step := range []struct {
 		file string
 		want bool
