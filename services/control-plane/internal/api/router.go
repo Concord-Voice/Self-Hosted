@@ -4131,6 +4131,10 @@ func NewRouter(
 		adminHandler.SetServiceInvites(serviceInvitesSvc)
 	}
 
+	// Account-recovery portal SPA static routes (#938), gated on
+	// ACCOUNT_RECOVERY_WINDOW so they answer 404 when disabled.
+	registerRecoveryPortalStaticRoutes(router, cfg)
+
 	opsRuntime := wireOpsMetricsRuntimeWithSecurityEvents(db, natsClient, hub, opsCounters, cfg.OpsMetrics, log, securityEvents)
 	// Start only after every dependency, observer, and route has been injected.
 	go hub.Run()
@@ -4291,6 +4295,19 @@ type recoveryPortalWiring struct {
 	emailSvc       *email.Service
 	mfaKeyring     *mfa.Keyring
 	oauthHandler   *oauth.Handler
+}
+
+// registerRecoveryPortalStaticRoutes mounts the static recovery portal SPA
+// routes directly on the root router while ACCOUNT_RECOVERY_WINDOW is enabled.
+// When the flag is off, the routes are omitted and answer 404.
+func registerRecoveryPortalStaticRoutes(router *gin.Engine, cfg *config.Config) {
+	if !cfg.AccountRecoveryWindow {
+		return
+	}
+	ui := NewRecoveryPortalUI(os.DirFS(defaultRecoveryPortalUIDir))
+	router.GET("/recovery", ui.RedirectRoot)
+	router.GET("/recovery/", ui.Index)
+	router.GET("/recovery/assets/*filepath", ui.Asset)
 }
 
 // wireRecoveryPortalRoutes mounts the 14 #937 recovery portal endpoints under
