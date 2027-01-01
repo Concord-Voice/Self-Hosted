@@ -20,7 +20,6 @@ const boostSlotQuery = `SELECT b.id::text, b.tier, b.assigned_server_id::text, b
 	FROM bundle_boost_slots b
 	JOIN subscriptions s ON s.id = b.subscription_id
 	WHERE b.owner_user_id = $1
-	  AND s.source = 'stripe'
 	  AND s.tier = 'premium'
 	  AND s.plan IN (
 		'hypersonic_mach1', 'hypersonic_mach2', 'hypersonic_mach3',
@@ -30,8 +29,14 @@ const boostSlotQuery = `SELECT b.id::text, b.tier, b.assigned_server_id::text, b
 		'squadron12_mach1', 'squadron12_mach2', 'squadron12_mach3'
 	  )
 	  AND s.status IN ('active', 'trialing', 'past_due')
-	  AND s.current_period_end > NOW() - INTERVAL '6 hours'
-	ORDER BY s.current_period_end DESC, s.created_at DESC, s.id
+	  AND (
+		(s.source = 'stripe' AND s.current_period_end > NOW() - INTERVAL '6 hours')
+		OR (s.source = 'code' AND s.current_period_end IS NOT NULL AND s.current_period_end > NOW())
+	  )
+	ORDER BY CASE WHEN s.source = 'stripe' THEN 0 ELSE 1 END,
+	         s.current_period_end DESC,
+	         s.created_at DESC,
+	         s.id
 	LIMIT 1`
 
 func (h *Handler) readBoostSlot(ctx context.Context, userID string) (*BoostSlotDTO, error) {

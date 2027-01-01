@@ -516,3 +516,57 @@ func TestBoostSlot_ReviewRegressions(t *testing.T) {
 	assert.True(t, meta.hasLiveSubscription)
 	assert.Equal(t, "mach2", meta.subTier)
 }
+
+func TestBoostSlot_CodeSourcedAssignMoveRevoke(t *testing.T) {
+	fake := newFakeStripe(t)
+	fake.seedCatalog()
+	env := newTestService(t, fake)
+	now := time.Unix(1800000000, 0).UTC()
+	env.Svc.now = func() time.Time { return now }
+
+	user := uuid.New()
+	_, err := env.DB.Exec(`
+		INSERT INTO users (id, email, username, password_hash, email_verified)
+		VALUES ($1, $2, $3, 'hash', TRUE)`, user, "code-slot@example.com", "codeslotuser")
+	require.NoError(t, err)
+	srvA := createServerAndMember(t, env, user, false)
+	srvB := createServerAndMember(t, env, user, false)
+
+	periodEnd := now.Add(60 * 24 * time.Hour)
+	var subID uuid.UUID
+	require.NoError(t, env.DB.QueryRow(`
+		INSERT INTO subscriptions (user_id, tier, plan, status, source, current_period_end)
+		VALUES ($1, 'premium', 'hypersonic_mach1', 'active', 'code', $2)
+		RETURNING id`, user, periodEnd).Scan(&subID))
+	_, err = env.DB.Exec(`
+		INSERT INTO bundle_boost_slots (subscription_id, owner_user_id, tier)
+		VALUES ($1, $2, 'mach1')`, subID, user)
+	require.NoError(t, err)
+
+	// Assign to srvA (exempt from cooldown).
+	w := putBoostSlot(env.Svc, user, srvA)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	var resp boostSlotResp
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	assert.Equal(t, entitlements.TierMach1, resp.Slot.Tier)
+	require.NotNil(t, resp.Slot.AssignedServerID)
+	assert.Equal(t, srvA.String(), *resp.Slot.AssignedServerID)
+
+	// Move A -> B (arms 72h cooldown).
+	w = putBoostSlot(env.Svc, user, srvB)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	require.NotNil(t, resp.Slot.CooldownUntil)
+
+	// Immediate move back B -> A is rejected by cooldown.
+	w = putBoostSlot(env.Svc, user, srvA)
+	require.Equal(t, http.StatusConflict, w.Code)
+	assert.Contains(t, w.Body.String(), boostSlotErrCooldown)
+
+	// Revoke returns 204 and drops srvB back to groundspeed.
+	w = deleteBoostSlot(env.Svc, user)
+	require.Equal(t, http.StatusNoContent, w.Code)
+	tierB, err := entitlements.ResolveServerTierCheckedTx(t.Context(), env.DB, srvB.String())
+	require.NoError(t, err)
+	assert.Equal(t, entitlements.TierGroundspeed, tierB)
+}

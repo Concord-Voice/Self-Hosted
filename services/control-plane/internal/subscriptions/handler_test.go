@@ -402,3 +402,36 @@ func TestGetMe_ReturnsBoostSlotAndWingMachSeat(t *testing.T) {
 	require.NoError(t, err)
 	assert.NotContains(t, getMeBody(t, h, downgraded), `"boost_slot"`)
 }
+
+func TestGetMe_CodeSourcedHypersonicMach1ReturnsPlanAndBoostSlot(t *testing.T) {
+	h, _, db := newTestHandler(t)
+	user := testhelpers.CreateUser(t, db)
+	expiry := time.Now().Add(60 * 24 * time.Hour).UTC().Truncate(time.Second)
+
+	var subID, slotID string
+	require.NoError(t, db.QueryRow(`
+		INSERT INTO subscriptions (user_id, tier, plan, status, source, current_period_end)
+		VALUES ($1, 'premium', 'hypersonic_mach1', 'active', 'code', $2)
+		RETURNING id::text
+	`, user, expiry).Scan(&subID))
+	require.NoError(t, db.QueryRow(`
+		INSERT INTO bundle_boost_slots (subscription_id, owner_user_id, tier)
+		VALUES ($1, $2, 'mach1')
+		RETURNING id::text
+	`, subID, user).Scan(&slotID))
+
+	body := getMeBody(t, h, user)
+	var resp subscriptions.StatusDTO
+	require.NoError(t, json.Unmarshal([]byte(body), &resp))
+	require.NotNil(t, resp.Code)
+	require.NotNil(t, resp.Code.Plan)
+	assert.Equal(t, "hypersonic_mach1", *resp.Code.Plan)
+	require.NotNil(t, resp.BoostSlot)
+	assert.Equal(t, slotID, resp.BoostSlot.SlotID)
+	assert.Equal(t, "mach1", resp.BoostSlot.Tier)
+
+	// Expired code-sourced row must hide boost_slot.
+	_, err := db.Exec(`UPDATE subscriptions SET current_period_end = NOW() - INTERVAL '1 hour' WHERE id = $1`, subID)
+	require.NoError(t, err)
+	assert.NotContains(t, getMeBody(t, h, user), `"boost_slot"`)
+}

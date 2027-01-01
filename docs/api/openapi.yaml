@@ -10460,8 +10460,9 @@ paths:
                 grant_params:
                   type: object
                   additionalProperties: true
-                  description: 'Effect parameters (e.g. `{"months": 12}` for `premium:subscription`).
-                    A `premium:subscription` code may add `"plan": "supersonic"` (the default) or `"wing"`;
+                  description: 'Effect parameters (e.g. `{"months": 12}` or `{"days": 60}` for `premium:subscription`;
+                    `days` accepts 1..36500 and is mutually exclusive with `months`).
+                    A `premium:subscription` code may add `"plan": "supersonic"` (the default), `"wing"`, or `"hypersonic_mach1"`;
                     any other plan is rejected with 400. Defaults to `{}`.'
                 count:
                   type: integer
@@ -29799,6 +29800,10 @@ components:
           nullable: true
           description: When the code grant lapses (RFC 3339, UTC). Null when it
             never lapses.
+        plan:
+          type: string
+          description: Optional plan identifier for bundled code-sourced grants
+            (for example, `hypersonic_mach1`).
     RegisterRequest:
       type: object
       required:
