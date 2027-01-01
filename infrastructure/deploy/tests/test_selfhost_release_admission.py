@@ -487,6 +487,7 @@ def main(argv):
 '''
         step = "voice-enforcement-rollout: waiting for media-plane liveness"
         refused = "voice-enforcement-rollout: media-plane has no exact association"
+        lost = "cause: media plane not connected to the control plane"
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             deploy = root / "infrastructure/deploy"
@@ -498,7 +499,10 @@ def main(argv):
                 "[ -e started ] || { touch started; exit 0; }\n"
                 f"echo '{step}'; echo 'voice-enforcement-rollout: PRIVATE'; echo PRIVATE\n"
                 f"echo '{refused}' >&2\n"
-                "echo 'container concordvoice-media-plane is unhealthy PRIVATE' >&2; exit 3\n")
+                "echo 'container concordvoice-media-plane is unhealthy PRIVATE' >&2\n"
+                "echo 'voice lifecycle: observation refused: slot admission unavailable' >&2\n"
+                "echo 'voice lifecycle: running media-plane cannot self-retire (no live protocol-4 transport) PRIVATE' >&2\n"
+                "exit 3\n")
             docker = root / "docker"
             docker.write_text("#!/bin/bash\ncase $1 in ps) echo c1 ;; inspect) echo 'running, exit 0' ;;\n"
                               "*) echo 'PRIVATE voice_command_owner_held' >&2 ;; esac\n")
@@ -510,10 +514,12 @@ def main(argv):
             self.assertEqual(result.returncode, 5, result.stderr)
             self.assertEqual(re.sub(r"after [0-9]+ s", "after N s", (root / "notes").read_text()).splitlines(), [
                 "up 2 ended after N s with exit status 3", f"step: {step}", f"error: {refused}",
-                "compose: media-plane unhealthy", "media: running, exit 0",
+                "cause: media-plane unhealthy", lost, "media: running, exit 0",
                 "media log: owner held yes, shutdown deadline no, shutdown failed no, teardown deadline no, "
                 "startup failed no", "check: upgrade startup_mp_liveness COMMAND_FAILED"])
 
+            containment = VERIFIER.parents[2] / "infrastructure/deploy/voice-boot-containment.py"
+            self.assertIn("cannot self-retire (no live protocol-4 transport)", containment.read_text())
             # The real harness must still have the two parts that the observer wraps.
             namespace = run_path(str(observer))
             harness = run_path(str(VERIFIER.parents[2] / "infrastructure/deploy/tests/selfhost-acceptance.py"))
@@ -528,7 +534,7 @@ def main(argv):
             runner.checks = []
             runner._record("upgrade", "rerun_unchanged", "FAIL", "COMMAND_FAILED")
             self.assertEqual(ended.returncode, 3)
-            self.assertEqual(notes[1:], ["compose: media-plane unhealthy", "media: unknown",
+            self.assertEqual(notes[1:], ["cause: media-plane unhealthy", lost, "media: unknown",
                                          "check: upgrade rerun_unchanged COMMAND_FAILED"])
             self.assertEqual(len(runner.checks), 1)
 
