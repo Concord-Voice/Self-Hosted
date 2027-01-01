@@ -449,6 +449,7 @@ else:
                 remote.chmod(0o700)
                 if where and where.startswith("candidate"):
                     (Path(scratch) / "stage/prior-concord-selfhost-0.0.1").mkdir(parents=True)
+                (Path(scratch) / "failure-notes").write_text("step: voice ready\nsecret=PRIVATE\n")
                 local = block.replace("/home/qa/release-run", scratch)
                 result = subprocess.run(
                     ["bash", "-c", "set -euo pipefail\n" + local + '\nprintf "failed=%s\\n" "$guest_failed"'],
@@ -458,8 +459,52 @@ else:
                          "acceptance_run_attempt": "1", "mode": "m"},
                     capture_output=True, text=True, timeout=30, check=True)
                 expected = ["failed=0"] if ended is None else [
-                    f"Guest acceptance ended: {ended}", f"Guest state at the failure: {where}", "failed=1"]
+                    f"Guest acceptance ended: {ended}", f"Guest state at the failure: {where}",
+                    "Guest failure: step: voice ready", "failed=1"]
                 self.assertEqual(result.stdout.splitlines(), expected)
+
+    def test_observer_notes_the_failed_start_without_private_output(self):
+        observer = VERIFIER.parent / "observe-selfhost-acceptance.py"
+        stub = '''
+import subprocess
+from pathlib import Path
+class SubprocessExecutor:
+    workspace = Path.cwd()
+    def run(self, argv, *, timeout):
+        return subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+class AcceptanceRunner:
+    checks = []
+    def _record(self, stage, assertion, status, code="OK"):
+        self.checks.append(assertion)
+def main(argv):
+    up = ["bash", str(Path.cwd() / "infrastructure/deploy/concord-selfhost"), "up"]
+    for _ in range(2):
+        result = SubprocessExecutor().run(up, timeout=5)
+    AcceptanceRunner()._record("upgrade", "previous_install", "PASS")
+    AcceptanceRunner()._record("upgrade", "startup_mp_liveness", "FAIL", "COMMAND_FAILED")
+    return result.returncode + len(AcceptanceRunner.checks)
+'''
+        step = "voice-enforcement-rollout: waiting for media-plane liveness"
+        refused = "voice-enforcement-rollout: media-plane has no exact association"
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            deploy = root / "infrastructure/deploy"
+            deploy.mkdir(parents=True)
+            (root / "harness.py").write_text(stub)
+            (deploy / "concord-ctl.sh").write_text(
+                f'echo "{step}"\necho "voice-enforcement-rollout: $slot has no exact association" >&2\n')
+            (deploy / "concord-selfhost").write_text(
+                "[ -e started ] || { touch started; exit 0; }\n"
+                f"echo '{step}'; echo 'voice-enforcement-rollout: PRIVATE'; echo PRIVATE\n"
+                f"echo '{refused}' >&2\n"
+                "echo 'container concordvoice-media-plane is unhealthy PRIVATE' >&2; exit 3\n")
+            result = subprocess.run(
+                [sys.executable, "-I", str(observer), "harness.py", "notes", "--upgrade-host"],
+                cwd=root, capture_output=True, text=True, timeout=30, check=False)
+            self.assertEqual(result.returncode, 5, result.stderr)
+            self.assertEqual(re.sub(r"after [0-9]+ s", "after N s", (root / "notes").read_text()).splitlines(), [
+                "up 2 failed after N s with exit status 3", f"step: {step}", f"error: {refused}",
+                "compose: media-plane unhealthy", "check: upgrade startup_mp_liveness COMMAND_FAILED"])
 
     def test_guest_harness_prologue_normalizes_inherited_umask(self):
         launcher = (VERIFIER.parent / "run-selfhost-acceptance-guest.sh").read_text()

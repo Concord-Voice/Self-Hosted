@@ -1,0 +1,82 @@
+#!/usr/bin/env python3
+"""Run the acceptance harness in the guest and note which step failed.
+
+The harness output stays private. This runner writes one line for each failed
+check and, for a failed `up`, its number, duration and exit status, the last
+messages that appear word for word in the release's own controller script, and
+what Compose reported, in fixed words. Nothing else from the output is kept.
+"""
+
+from pathlib import Path
+from runpy import run_path
+import re
+import sys
+import time
+
+_CONTROLLER = "infrastructure/deploy/concord-ctl.sh"
+_PREFIXES = ("voice-enforcement-rollout: ", "rebuild: ")
+_SERVICES = "control-plane|media-plane|ops-agent|coturn|postgres|redis|nats|minio"
+_COMPOSE = {
+    rf"container \S*?({_SERVICES})\S* is unhealthy": "unhealthy",
+    rf"container \S*?({_SERVICES})\S* exited \([0-9]+\)": "exited",
+    rf"container \S*?({_SERVICES})\S* has no healthcheck": "no health check",
+    r"context deadline exceeded|application not healthy after": "wait limit reached",
+    r"port is already allocated|address already in use": "port in use",
+    r"is already in use by container": "container name in use",
+}
+
+
+def describe(stdout: str, stderr: str, controller: str) -> list[str]:
+    """Keep controller messages that are source text, and Compose causes as fixed words."""
+    lines = []
+    for name, output in (("step", stdout), ("error", stderr)):
+        known = [line for line in output.splitlines() if line.startswith(_PREFIXES)
+                 and (line in controller or line.replace("media-plane", "$slot", 1) in controller)]
+        lines += [f"{name}: {line}" for line in known[-3:]]
+    for pattern, cause in _COMPOSE.items():
+        match = re.search(pattern, stdout + "\n" + stderr)
+        if match:
+            lines.append("compose: " + " ".join(filter(None, (*match.groups(), cause))))
+    return lines
+
+
+def observe(harness: dict, notes: list[str]) -> None:
+    """Wrap the harness's command runner and its check recorder."""
+    executor, runner = harness["SubprocessExecutor"], harness["AcceptanceRunner"]
+    run, record = executor.run, runner._record
+    starts = 0
+
+    def observed_run(self, argv, **kwargs):
+        nonlocal starts
+        if argv[-2:] != [str(self.workspace / "infrastructure/deploy/concord-selfhost"), "up"]:
+            return run(self, argv, **kwargs)
+        starts += 1
+        began = time.monotonic()
+        result = run(self, argv, **kwargs)
+        if result.returncode != 0:
+            notes.append(f"up {starts} failed after {time.monotonic() - began:.0f} s "
+                         f"with exit status {result.returncode}")
+            notes.extend(describe(result.stdout, result.stderr,
+                                  (self.workspace / _CONTROLLER).read_text(encoding="utf-8")))
+        return result
+
+    def observed_record(self, stage, assertion, status, code="OK"):
+        if status == "FAIL":
+            notes.append(f"check: {stage} {assertion} {code}")
+        return record(self, stage, assertion, status, code)
+
+    executor.run, runner._record = observed_run, observed_record
+
+
+def main(argv: list[str]) -> int:
+    harness, destination, *arguments = argv
+    trusted, notes = run_path(harness), []
+    observe(trusted, notes)
+    try:
+        return trusted["main"](arguments)
+    finally:
+        Path(destination).write_text("".join(note + "\n" for note in notes), encoding="utf-8")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
