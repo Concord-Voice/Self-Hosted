@@ -30,6 +30,12 @@ belongs in it, and write it if the section has none. Do not edit the
 
 ## [Prerelease]
 
+The API description is complete again.
+
+### Fixed
+
+- **API description:** `docs/api/openapi.yaml` now lists the three routes that take an invite or friend code in the request body, so that the code stays out of the URL: `POST /invites/preview`, `POST /friends/codes/preview` and `POST /friends/codes/claim`. (#114)
+
 ## [1.0.1] - 2027-01-01
 
 This is the first published release with the [1.0.0 changes](https://github.com/Concord-Voice/Self-Hosted/blob/v1.0.1/CHANGELOG.md#100---2027-01-01), because the update tests of 1.0.0 found the problem fixed here. Backups are now encrypted with a key that you keep off the server, and the server makes none after the update until you set that key up. Personal records are deleted sooner, so read the 1.0.0 changes, copy out what you still need and take a rollback point before you update.
