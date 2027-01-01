@@ -252,11 +252,17 @@ func (h *Handler) GetCapabilities(c *gin.Context) {
 
 	selfHosted := config.IsSelfHostedInstance(instanceType)
 	oauthProviders := []string{}
-	if h.cfg.GoogleSSO.Enabled && !selfHosted {
-		oauthProviders = append(oauthProviders, "google")
-	}
-	if h.cfg.AppleSSO.Enabled && !selfHosted {
-		oauthProviders = append(oauthProviders, "apple")
+	if selfHosted {
+		if h.cfg.CVNetSSO.Enabled {
+			oauthProviders = append(oauthProviders, "cvnet")
+		}
+	} else {
+		if h.cfg.GoogleSSO.Enabled {
+			oauthProviders = append(oauthProviders, "google")
+		}
+		if h.cfg.AppleSSO.Enabled {
+			oauthProviders = append(oauthProviders, "apple")
+		}
 	}
 
 	entitlementMode := config.InstanceTypeSaaS

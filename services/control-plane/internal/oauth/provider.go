@@ -22,6 +22,7 @@ type Provider interface {
 // UserInfo is the normalized identity returned by all providers.
 type UserInfo struct {
 	Provider       string // matches Provider.Name()
+	ProviderIssuer string // OIDC iss claim (non-empty for cvnet; "" for legacy google/apple)
 	ProviderUserID string // OIDC sub claim
 	Email          string
 	EmailVerified  bool

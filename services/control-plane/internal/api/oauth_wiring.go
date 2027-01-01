@@ -4,6 +4,7 @@ package api
 import (
 	"database/sql"
 	"net/http"
+	"strings"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/auth"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/cfkv"
@@ -14,16 +15,46 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-// requireSSODeployment rejects hosted-only SSO before any route handler runs.
+// requireSSODeployment enforces deployment-mode boundaries before any SSO
+// route handler runs:
+//   - Self-hosted: Google, Apple, and unknown providers are always rejected with
+//     403 sso_disabled_self_hosted. CVNet SSO is allowed ONLY when
+//     CVNET_SSO_ENABLED=true and ONLY on POST initiate/cancel/session/complete-registration.
+//   - SaaS: CVNet as a relying party is always rejected with
+//     403 cvnet_sso_forbidden_on_saas. Google and Apple continue normally.
 func requireSSODeployment(cfg *config.Config) gin.HandlerFunc {
 	selfHosted := config.IsSelfHostedInstance(cfg.InstanceType)
+	cvnetEnabled := cfg.CVNetSSO.Enabled
 	return func(c *gin.Context) {
-		if selfHosted {
+		provider := c.Param("provider")
+		if !selfHosted {
+			if provider == oauth.CVNetProviderName {
+				c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error_code": "cvnet_sso_forbidden_on_saas"})
+				return
+			}
+			c.Next()
+			return
+		}
+		if provider != oauth.CVNetProviderName || !cvnetEnabled {
 			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error_code": "sso_disabled_self_hosted"})
+			return
+		}
+		if !isAllowedSelfHostedCVNetRoute(c.Request.Method, c.FullPath()) {
+			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error_code": "sso_route_not_supported"})
 			return
 		}
 		c.Next()
 	}
+}
+
+func isAllowedSelfHostedCVNetRoute(method, fullPath string) bool {
+	if method != http.MethodPost {
+		return false
+	}
+	return strings.HasSuffix(fullPath, "/initiate") ||
+		strings.HasSuffix(fullPath, "/cancel") ||
+		strings.HasSuffix(fullPath, "/session") ||
+		strings.HasSuffix(fullPath, "/complete-registration")
 }
 
 // buildOAuthHandler constructs the SSO endpoints handler. Google and Apple
@@ -103,6 +134,22 @@ func buildOAuthHandler(
 		log.Info("Cloudflare KV bridge disabled (CLOUDFLARE_KV_BRIDGE_ENABLED=false)")
 	}
 
+	if selfHosted && cfg.CVNetSSO.Enabled {
+		provider, err := oauth.NewCVNetProvider(oauth.CVNetConfig{
+			Issuer:                 cfg.CVNetSSO.Issuer,
+			ClientID:               cfg.CVNetSSO.ClientID,
+			AllowInsecureHTTPInDev: cfg.CVNetSSO.AllowInsecureHTTPInDev,
+			AllowLoopbackInTest:    cfg.CVNetSSO.AllowInsecureHTTPInDev,
+		})
+		if err != nil {
+			log.Fatal("Failed to construct CVNet SSO provider", "error", err)
+		}
+		registry.Register(provider)
+		log.Info("CVNet SSO enabled", "issuer", cfg.CVNetSSO.Issuer, "client_id", cfg.CVNetSSO.ClientID)
+	} else {
+		log.Info("CVNet SSO disabled by configuration or deployment policy")
+	}
+
 	return oauth.NewHandler(oauth.HandlerDeps{
 		Registry:            registry,
 		Redis:               redisClient,
@@ -112,5 +159,8 @@ func buildOAuthHandler(
 		Log:                 log,
 		RequireMFAAtSignup:  cfg.RequireMFAAtSignup,
 		AuthorityConfigured: authorityConfigured,
+		SelfHosted:          selfHosted,
+		EmailPolicy:         config.EffectiveEmailPolicy(cfg.InstanceType, cfg.EmailPolicy),
+		AgePolicy:           config.EffectiveAgePolicy(cfg.InstanceType, cfg.AgePolicy),
 	})
 }

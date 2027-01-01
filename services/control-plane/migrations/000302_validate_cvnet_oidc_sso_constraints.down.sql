@@ -1,0 +1,10 @@
+-- 000302_validate_cvnet_oidc_sso_constraints.down.sql
+-- Restores the legacy UNIQUE (provider, provider_user_id) constraint and
+-- detaches the issuer-scoped constraint so 000301 down can drop the index.
+
+ALTER TABLE user_sso_identities
+    ADD CONSTRAINT user_sso_identities_provider_provider_user_id_key
+        UNIQUE (provider, provider_user_id);
+
+ALTER TABLE user_sso_identities
+    DROP CONSTRAINT IF EXISTS user_sso_identities_provider_issuer_user_id_key;

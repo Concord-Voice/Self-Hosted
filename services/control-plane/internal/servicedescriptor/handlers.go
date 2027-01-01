@@ -262,6 +262,9 @@ func resolveDisplayName(cfg *config.Config, selfHosted bool) string {
 func resolveOAuthProviders(cfg *config.Config, selfHosted bool) []string {
 	providers := []string{}
 	if selfHosted {
+		if cfg.CVNetSSO.Enabled {
+			providers = append(providers, "cvnet")
+		}
 		return providers
 	}
 	if cfg.GoogleSSO.Enabled {

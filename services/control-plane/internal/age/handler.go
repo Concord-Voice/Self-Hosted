@@ -519,6 +519,9 @@ func signalFromClaim(claim Claim, sigB64 string) (IncomingSignal, error) {
 }
 
 func verifySSOIdentityTx(ctx context.Context, tx *sql.Tx, userID, provider, gotSubHash string) error {
+	if provider == "cvnet" {
+		return errProviderNotLinked
+	}
 	var providerUserID string
 	err := tx.QueryRowContext(ctx,
 		`SELECT provider_user_id FROM user_sso_identities WHERE user_id = $1 AND provider = $2`,

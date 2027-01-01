@@ -1,0 +1,2 @@
+-- 000301_cvnet_oidc_sso_unique_index.down.sql
+DROP INDEX CONCURRENTLY IF EXISTS idx_user_sso_identities_provider_issuer_user_id;

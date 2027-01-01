@@ -1665,6 +1665,7 @@ func NewRouter(
 			erasure: accountService,
 		})
 	oauthHandler := buildOAuthHandler(db, redis, cfg, authHandler, dependencies.AuthorityConfigured, log)
+	cvnetOIDCHandler := buildCVNetOIDCHandler(db, redis, cfg, log)
 	oauthHandler.SetServiceInvites(serviceInvitesSvc)
 
 	// Client attestation (#677, ADR-0010). When REQUIRE_CLIENT_ATTESTATION=false
@@ -2004,6 +2005,47 @@ func NewRouter(
 					oauthHandler.ProviderSession,
 				)
 			}
+		}
+
+		// CVNet OIDC identity provider (Self-Hosted#117). Routes are mounted
+		// unconditionally so OpenAPI extraction stays in sync; the handler
+		// fails closed with 404 oidc_issuer_disabled on self-hosted or when
+		// CVNET_OIDC_ISSUER_ENABLED=false. Authorize endpoints sit outside
+		// RequireAttestation so browser-based consent pages work on SaaS prod.
+		oidcRoutes := v1.Group("/oidc")
+		{
+			oidcRoutes.GET("/.well-known/openid-configuration",
+				middleware.RateLimitByIP(redis, 60, time.Minute),
+				cvnetOIDCHandler.Discovery,
+			)
+			oidcRoutes.GET("/jwks",
+				middleware.RateLimitByIP(redis, 60, time.Minute),
+				cvnetOIDCHandler.JWKS,
+			)
+			oidcRoutes.POST("/authorize/preview",
+				middleware.LoginCSRF(cfg.AllowedOrigins),
+				middleware.AuthRequired(cfg.JWTSecret, redis, db, credFence),
+				middleware.RequireSessionHeaderMatchesToken(),
+				middleware.RequireVerifiedEmailForPolicy(emailPolicy),
+				middleware.RequireSetupCompleted(db),
+				middleware.RateLimitByUserFailClosed(redis, 20, time.Minute),
+				middleware.RateLimitByIPFailClosed(redis, 30, time.Minute),
+				cvnetOIDCHandler.AuthorizePreview,
+			)
+			oidcRoutes.POST("/authorize",
+				middleware.LoginCSRF(cfg.AllowedOrigins),
+				middleware.AuthRequired(cfg.JWTSecret, redis, db, credFence),
+				middleware.RequireSessionHeaderMatchesToken(),
+				middleware.RequireVerifiedEmailForPolicy(emailPolicy),
+				middleware.RequireSetupCompleted(db),
+				middleware.RateLimitByUserFailClosed(redis, 20, time.Minute),
+				middleware.RateLimitByIPFailClosed(redis, 30, time.Minute),
+				cvnetOIDCHandler.Authorize,
+			)
+			oidcRoutes.POST("/token",
+				middleware.RateLimitByIPFailClosed(redis, 20, time.Minute),
+				cvnetOIDCHandler.Token,
+			)
 		}
 
 		// Client config (public — pre-auth, clients need this before login)

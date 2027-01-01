@@ -12,8 +12,10 @@ import (
 	"time"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/auth"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/cvnetoidc"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/middleware"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/serviceinvites"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/config"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
@@ -105,16 +107,20 @@ func (h *Handler) InitiateWithBody(c *gin.Context) {
 		}
 	}
 
-	authURL, ok := h.persistSSOStateAndBuildURL(ctx, c, providerName, provider, bridgePort, req, &rec)
+	authURL, extraResp, ok := h.persistSSOStateAndBuildURL(ctx, c, providerName, provider, bridgePort, req, &rec)
 	if !ok {
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{
+	resp := gin.H{
 		"auth_url": authURL,
 		"state":    state,
 		"nonce":    nonce,
 		"intent":   intent,
-	})
+	}
+	for k, v := range extraResp {
+		resp[k] = v
+	}
+	c.JSON(http.StatusOK, resp)
 }
 
 func (h *Handler) parseInitiateBodyRequest(c *gin.Context, providerName string) (initiateBodyRequest, string, [32]byte, string, bool) {
@@ -137,7 +143,12 @@ func (h *Handler) parseInitiateBodyRequest(c *gin.Context, providerName string) 
 		c.JSON(http.StatusBadRequest, gin.H{ssoKeyErrorCode: "invalid_intent"})
 		return req, "", zero, "", false
 	}
-	if err := validateLoopbackRedirect(req.RedirectURI); err != nil {
+	if providerName == CVNetProviderName {
+		if err := cvnetoidc.ValidateLoopbackRedirectStrict(req.RedirectURI); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{ssoKeyErrorCode: errCodeInvalidRequest})
+			return req, "", zero, "", false
+		}
+	} else if err := validateLoopbackRedirect(req.RedirectURI); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{ssoKeyErrorCode: errCodeInvalidRequest})
 		return req, "", zero, "", false
 	}
@@ -187,26 +198,57 @@ func (h *Handler) persistSSOStateAndBuildURL(
 	bridgePort string,
 	req initiateBodyRequest,
 	rec *ssoStateRecord,
-) (string, bool) {
+) (string, map[string]any, bool) {
+	if cvnetProvider, ok := provider.(*CVNetProvider); ok {
+		endpoints, err := cvnetProvider.Endpoints(ctx)
+		if err != nil {
+			h.releaseStateReservation(ctx, rec)
+			c.JSON(http.StatusServiceUnavailable, gin.H{ssoKeyErrorCode: "cvnet_sso_unavailable"})
+			return "", nil, false
+		}
+		raw, err := json.Marshal(rec)
+		if err != nil {
+			h.releaseStateReservation(ctx, rec)
+			c.JSON(http.StatusInternalServerError, gin.H{ssoKeyErrorCode: errCodeInternalError})
+			return "", nil, false
+		}
+		if err := h.deps.Redis.Set(ctx, stateKeyPrefix+rec.State, raw, stateTTL).Err(); err != nil {
+			h.releaseStateReservation(ctx, rec)
+			c.JSON(http.StatusInternalServerError, gin.H{ssoKeyErrorCode: errCodeInternalError})
+			return "", nil, false
+		}
+		scope := "openid email"
+		if h.effectiveEmailPolicy() == config.EmailPolicyDisabled {
+			scope = "openid"
+		}
+		authURL := BuildCVNetAuthURL(endpoints.AuthorizationEndpoint, cvnetProvider.ClientID(), req.RedirectURI, scope, rec.State, rec.Nonce, req.CodeChallenge)
+		extra := map[string]any{
+			"issuer":         endpoints.Issuer,
+			"token_endpoint": endpoints.TokenEndpoint,
+			"client_id":      cvnetProvider.ClientID(),
+			"scope":          scope,
+		}
+		return authURL, extra, true
+	}
 	raw, err := json.Marshal(rec)
 	if err != nil {
 		h.releaseStateReservation(ctx, rec)
 		c.JSON(http.StatusInternalServerError, gin.H{ssoKeyErrorCode: errCodeInternalError})
-		return "", false
+		return "", nil, false
 	}
 	if err := h.deps.Redis.Set(ctx, stateKeyPrefix+rec.State, raw, stateTTL).Err(); err != nil {
 		h.releaseStateReservation(ctx, rec)
 		c.JSON(http.StatusInternalServerError, gin.H{ssoKeyErrorCode: errCodeInternalError})
-		return "", false
+		return "", nil, false
 	}
 	if providerName == "apple" {
 		if !h.publishAppleBridgeMapping(c, rec.State, bridgePort) {
 			h.releaseStateReservation(ctx, rec)
-			return "", false
+			return "", nil, false
 		}
-		return provider.AuthorizationURL(rec.State, rec.Nonce, req.CodeChallenge), true
+		return provider.AuthorizationURL(rec.State, rec.Nonce, req.CodeChallenge), nil, true
 	}
-	return buildAuthURLWithRedirect(provider, rec.State, rec.Nonce, req.CodeChallenge, req.RedirectURI), true
+	return buildAuthURLWithRedirect(provider, rec.State, rec.Nonce, req.CodeChallenge, req.RedirectURI), nil, true
 }
 
 // Cancel handles POST /api/v1/auth/sso/:provider/cancel, verifying the caller's
@@ -313,23 +355,28 @@ func (h *Handler) respondExistingSSOWithInvite(c *gin.Context, info *UserInfo, r
 		return
 	}
 	var userID string
-	var trustSSO bool
+	var trustSSO, disabled bool
 	var mfaSeen sql.NullTime
 	err := h.deps.DB.QueryRowContext(ctx,
-		`SELECT u.id::text, u.trust_sso_security, u.mfa_enabled_at
+		`SELECT u.id::text, u.trust_sso_security, u.mfa_enabled_at, u.disabled
 		   FROM users u
 		   JOIN user_sso_identities s ON s.user_id = u.id
-		  WHERE s.provider = $1 AND s.provider_user_id = $2`,
-		info.Provider, info.ProviderUserID,
-	).Scan(&userID, &trustSSO, &mfaSeen)
+		  WHERE s.provider = $1 AND s.provider_issuer = $2 AND s.provider_user_id = $3`,
+		info.Provider, info.ProviderIssuer, info.ProviderUserID,
+	).Scan(&userID, &trustSSO, &mfaSeen, &disabled)
 	if err != nil {
 		h.releaseStateReservation(ctx, rec)
 		c.JSON(http.StatusInternalServerError, gin.H{ssoKeyErrorCode: "user_lookup_failed"})
 		return
 	}
+	if disabled {
+		h.releaseStateReservation(ctx, rec)
+		c.JSON(http.StatusForbidden, gin.H{ssoKeyErrorCode: "account_disabled"})
+		return
+	}
 	_, _ = h.deps.DB.ExecContext(ctx,
-		`UPDATE user_sso_identities SET last_used_at = NOW() WHERE provider = $1 AND provider_user_id = $2`,
-		info.Provider, info.ProviderUserID)
+		`UPDATE user_sso_identities SET last_used_at = NOW() WHERE provider = $1 AND provider_issuer = $2 AND provider_user_id = $3`,
+		info.Provider, info.ProviderIssuer, info.ProviderUserID)
 
 	uid, err := uuid.Parse(userID)
 	if err != nil {
@@ -420,6 +467,7 @@ func (h *Handler) respondNewUserWithInvite(c *gin.Context, info *UserInfo, rec *
 
 	payload := ssoTokenPayload{
 		Provider:               info.Provider,
+		ProviderIssuer:         info.ProviderIssuer,
 		ProviderUserID:         info.ProviderUserID,
 		ProviderEmail:          info.Email,
 		IsRelayEmail:           info.IsRelayEmail,

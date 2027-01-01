@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/config"
 	"github.com/gin-gonic/gin"
 )
 
@@ -51,7 +52,7 @@ type appleSessionRequest struct {
 //     the renderer's register/link/MFA paths are untouched.
 func (h *Handler) ProviderSession(c *gin.Context) {
 	providerName := c.Param("provider")
-	if providerName != "apple" && providerName != "google" {
+	if providerName != "apple" && providerName != "google" && providerName != CVNetProviderName {
 		c.JSON(http.StatusNotFound, gin.H{"error_code": "unknown_provider"})
 		return
 	}
@@ -91,6 +92,8 @@ func (h *Handler) ProviderSession(c *gin.Context) {
 		info, ok = h.appleSessionUserInfo(ctx, c, p, &req, rec.Nonce)
 	case *GoogleProvider:
 		info, ok = h.googleSessionUserInfo(ctx, c, p, rec.Nonce, req.IDToken)
+	case *CVNetProvider:
+		info, ok = h.cvnetSessionUserInfo(ctx, c, p, rec.Nonce, req.IDToken)
 	default:
 		c.JSON(http.StatusNotFound, gin.H{"error_code": "unknown_provider"})
 		return
@@ -191,4 +194,55 @@ func (h *Handler) googleSessionUserInfo(ctx context.Context, c *gin.Context, p *
 		AvatarURL:      claims.Picture,
 		IsRelayEmail:   false,
 	}, true
+}
+
+func (h *Handler) cvnetSessionUserInfo(ctx context.Context, c *gin.Context, p *CVNetProvider, nonce, idToken string) (*UserInfo, bool) {
+	claims, vErr := p.ValidateIDToken(ctx, idToken, nonce)
+	if vErr != nil {
+		if errors.Is(vErr, ErrCVNetSSOUnavailable) {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error_code": "cvnet_sso_unavailable"})
+			return nil, false
+		}
+		c.JSON(http.StatusUnauthorized, gin.H{"error_code": "invalid_id_token"})
+		return nil, false
+	}
+	claimed, err := h.deps.Redis.SetNX(ctx, cvnetReplayKey(claims.Issuer, claims.JTI), "1", cvnetReplayTTL(claims.ExpiresAt)).Result()
+	if err != nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error_code": "redis_unavailable"})
+		return nil, false
+	}
+	if !claimed {
+		c.JSON(http.StatusUnauthorized, gin.H{"error_code": "invalid_id_token"})
+		return nil, false
+	}
+	email, emailVerified := applyCVNetEmailPolicy(h.effectiveEmailPolicy(), claims)
+	if h.effectiveEmailPolicy() == config.EmailPolicyRequired && !emailVerified {
+		c.JSON(http.StatusForbidden, gin.H{"error_code": "oauth_email_unverified"})
+		return nil, false
+	}
+	return &UserInfo{
+		Provider:       CVNetProviderName,
+		ProviderIssuer: claims.Issuer,
+		ProviderUserID: claims.Subject,
+		Email:          email,
+		EmailVerified:  emailVerified,
+		IsRelayEmail:   false,
+	}, true
+}
+
+func applyCVNetEmailPolicy(policy string, claims *CVNetIDClaims) (string, bool) {
+	switch policy {
+	case config.EmailPolicyDisabled:
+		return "", false
+	case config.EmailPolicyOptional:
+		if claims.Email != "" && claims.EmailVerified {
+			return claims.Email, true
+		}
+		return "", false
+	default:
+		if claims.Email != "" && claims.EmailVerified {
+			return claims.Email, true
+		}
+		return "", false
+	}
 }

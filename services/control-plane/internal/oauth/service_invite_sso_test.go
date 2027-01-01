@@ -102,9 +102,10 @@ type stubRows struct {
 }
 
 var (
-	stubDBOnce sync.Once
-	stubUserID string
-	stubTrust  bool
+	stubDBOnce   sync.Once
+	stubUserID   string
+	stubTrust    bool
+	stubDisabled bool
 )
 
 func (stubDriver) Open(_ string) (driver.Conn, error)  { return stubConn{}, nil }
@@ -113,8 +114,8 @@ func (stubConn) Close() error                          { return nil }
 func (stubConn) Begin() (driver.Tx, error)             { return nil, io.EOF }
 func (stubConn) QueryContext(_ context.Context, _ string, _ []driver.NamedValue) (driver.Rows, error) {
 	return &stubRows{
-		cols: []string{"id", "trust_sso_security", "mfa_enabled_at"},
-		vals: []driver.Value{stubUserID, stubTrust, time.Now().UTC()},
+		cols: []string{"id", "trust_sso_security", "mfa_enabled_at", "disabled"},
+		vals: []driver.Value{stubUserID, stubTrust, time.Now().UTC(), stubDisabled},
 	}, nil
 }
 func (stubConn) ExecContext(_ context.Context, _ string, _ []driver.NamedValue) (driver.Result, error) {
@@ -136,6 +137,7 @@ func openStubDB(t *testing.T, userID string, trustSSO bool) *sql.DB {
 	stubDBOnce.Do(func() { sql.Register("oauth_invite_stub", stubDriver{}) })
 	stubUserID = userID
 	stubTrust = trustSSO
+	stubDisabled = false
 	db, err := sql.Open("oauth_invite_stub", "")
 	if err != nil {
 		t.Fatalf("open stub db: %v", err)
@@ -378,6 +380,39 @@ func TestRespondExistingSSOWithInvite_EnforcesMFA(t *testing.T) {
 	}
 	if resp["existing_account_fallback"] != true {
 		t.Fatalf("expected existing_account_fallback=true, got %v", resp)
+	}
+}
+
+func TestRespondExistingSSOWithInvite_RefusesDisabledBeforeMFA(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	userID := uuid.New().String()
+	db := openStubDB(t, userID, false)
+	stubDisabled = true
+	t.Cleanup(func() { stubDisabled = false })
+	adapter := &fakeInviteAuthAdapter{
+		mfaEnabled: true,
+		challenge:  "mfa-jwt-challenge",
+		mfaMethods: []string{"totp"},
+	}
+	h := NewHandler(HandlerDeps{DB: db, AuthHandler: adapter})
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/sso/cvnet/session", nil)
+	h.respondExistingSSOWithInvite(c, &UserInfo{
+		Provider:       CVNetProviderName,
+		ProviderIssuer: "https://api.concordvoice.chat/api/v1/oidc",
+		ProviderUserID: "cvp1_sub-disabled",
+	}, &ssoStateRecord{
+		Intent:                 ssoIntentCreate,
+		ReservationOwnerDigest: []byte("owner"),
+	})
+
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 account_disabled, got %d: %s", w.Code, w.Body.String())
+	}
+	if adapter.lastUserID != "" || adapter.minted {
+		t.Fatalf("MUST NOT issue MFA challenge or mint tokens for disabled account")
 	}
 }
 

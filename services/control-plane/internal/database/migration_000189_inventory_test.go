@@ -163,6 +163,7 @@ var agInventory = map[string]map[string]agColumn{
 		"id":               {Class: agMaterial, Change: `gen_random_uuid()`},
 		"user_id":          {Class: agMaterial, Change: `$2`},
 		"provider":         {Class: agMaterial, Change: `'github'`},
+		"provider_issuer":  {Class: agMaterial, Change: `'https://issuer-' || gen_random_uuid()::text`},
 		"provider_user_id": {Class: agMaterial, Change: `'sub-new-' || gen_random_uuid()::text`},
 		"provider_email":   {Class: agNonMaterial, Change: `'c@example.test'`},
 		"is_relay_email":   {Class: agNonMaterial, Change: `TRUE`},
