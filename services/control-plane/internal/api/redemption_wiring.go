@@ -42,12 +42,15 @@ func (n *redemptionTierNotifier) OnTierChangeVersioned(ctx context.Context, user
 type redemptionServerTierNotifier struct {
 	cache    *entitlements.ServerCache
 	notifier entitlements.ServerTierNotifier
+	log      *logger.Logger
 }
 
 var _ redemption.ServerNotifier = (*redemptionServerTierNotifier)(nil)
 
-func (n *redemptionServerTierNotifier) OnServerTierChange(ctx context.Context, serverID uuid.UUID, oldTier, newTier string) error {
-	return entitlements.OnServerTierChange(ctx, n.cache, n.notifier, serverID, oldTier, newTier)
+func (n *redemptionServerTierNotifier) OnServerTierChange(ctx context.Context, serverID uuid.UUID, oldTier, newTier string) {
+	if err := entitlements.OnServerTierChange(ctx, n.cache, n.notifier, serverID, oldTier, newTier); err != nil && n.log != nil {
+		n.log.Warn("redemption: post-commit server tier change notify failed", "error", err)
+	}
 }
 
 // buildRedemptionHandler constructs the #1303 redemption HTTP handler: the
@@ -67,7 +70,7 @@ func buildRedemptionHandler(db *sql.DB, entCache *entitlements.Cache, serverCach
 	engine := redemption.NewEngine(db, catalog, tierNotifier)
 	if serverCache != nil && !config.IsSelfHostedInstance(cfg.InstanceType) {
 		if sn, ok := entNotifier.(entitlements.ServerTierNotifier); ok {
-			engine.SetServerNotifier(&redemptionServerTierNotifier{cache: serverCache, notifier: sn})
+			engine.SetServerNotifier(&redemptionServerTierNotifier{cache: serverCache, notifier: sn, log: log})
 		}
 	}
 	if billingSvc != nil { // a nil *Service in the interface would not read as nil

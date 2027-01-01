@@ -462,6 +462,10 @@ func runCampaign(ctx context.Context, db *sql.DB, issuer campaignIssuer, sender 
 			}
 		}
 
+		if err := lockConn.PingContext(ctx); err != nil {
+			return fmt.Errorf("campaign lock connection lost: %w", err)
+		}
+
 		codeID, plaintext, skip, err := prepareDeliveryTx(ctx, db, issuer, opts, batchID, expiresAt, r.id)
 		if err != nil {
 			summary.Failed++
@@ -490,8 +494,7 @@ func runCampaign(ctx context.Context, db *sql.DB, issuer campaignIssuer, sender 
 		lastSend = time.Now()
 		if err := recordDeliveryOutcome(ctx, db, opts.CampaignID, r.id, codeID, sendErr); err != nil {
 			_, _ = fmt.Fprintf(out, "warning: recording delivery outcome failed for user_id=%s email_sent=%t: %v\n", r.id.String(), sendErr == nil, err)
-			summary.Failed++
-			continue
+			return fmt.Errorf("record delivery outcome for user_id=%s (email_sent=%t): %w", r.id.String(), sendErr == nil, err)
 		}
 		if sendErr != nil {
 			summary.Failed++

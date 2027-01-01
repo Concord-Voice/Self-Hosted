@@ -419,13 +419,7 @@ func syncCodeBoostSlotTx(ctx context.Context, tx *sql.Tx, subID, userID uuid.UUI
 		return uuid.NullUUID{}, "", "", nil
 	}
 	if !preAssigned.Valid || preAssigned.UUID != assignedServer.UUID {
-		if _, err := tx.ExecContext(ctx, `SELECT 1 FROM servers WHERE id = $1 FOR SHARE`, assignedServer.UUID); err != nil {
-			return uuid.NullUUID{}, "", "", fmt.Errorf("redemption: lock assigned server: %w", err)
-		}
-		oldServerTier, err = entitlements.ResolveServerTierCheckedTx(ctx, tx, assignedServer.UUID.String())
-		if err != nil {
-			return uuid.NullUUID{}, "", "", fmt.Errorf("redemption: resolve boosted server tier before grant: %w", err)
-		}
+		return uuid.NullUUID{}, "", "", errors.New("redemption: bundle boost slot assignment changed concurrently")
 	}
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE server_subscriptions

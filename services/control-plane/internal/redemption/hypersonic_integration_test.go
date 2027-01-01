@@ -141,9 +141,8 @@ type recordingServerNotifier struct {
 	calls [][3]string
 }
 
-func (r *recordingServerNotifier) OnServerTierChange(_ context.Context, serverID uuid.UUID, oldTier, newTier string) error {
+func (r *recordingServerNotifier) OnServerTierChange(_ context.Context, serverID uuid.UUID, oldTier, newTier string) {
 	r.calls = append(r.calls, [3]string{serverID.String(), oldTier, newTier})
-	return nil
 }
 
 func TestGrantHypersonicMach1_NotifiesServerTierChangeOnLapsedExtend(t *testing.T) {

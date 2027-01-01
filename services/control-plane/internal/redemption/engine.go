@@ -49,10 +49,12 @@ type VersionedNotifier interface {
 	OnTierChangeVersioned(ctx context.Context, userID uuid.UUID, oldTier, newTier string, changeVersion int64) error
 }
 
-// ServerNotifier runs post-commit server cache invalidation and live broadcast
-// when extending a code-sourced boost slot changes an assigned server's tier.
+// ServerNotifier runs best-effort post-commit server cache invalidation and
+// live broadcast when extending a code-sourced boost slot changes an assigned
+// server's tier. Adapters log failures at the boundary so a post-commit cache
+// or broadcast blip never turns a committed redemption into an error.
 type ServerNotifier interface {
-	OnServerTierChange(ctx context.Context, serverID uuid.UUID, oldTier, newTier string) error
+	OnServerTierChange(ctx context.Context, serverID uuid.UUID, oldTier, newTier string)
 }
 
 // Engine owns the atomic redeem flow. It holds the DB handle, the grant-effect
@@ -330,9 +332,7 @@ func (e *Engine) notifyAfterCommit(ctx context.Context, userID uuid.UUID, result
 		}
 	}
 	if e.serverNotifier != nil && result.ServerID.Valid && result.OldServerTier != result.NewServerTier {
-		if err := e.serverNotifier.OnServerTierChange(ctx, result.ServerID.UUID, result.OldServerTier, result.NewServerTier); err != nil {
-			notifyErr = errors.Join(notifyErr, fmt.Errorf("redemption: post-commit server notify: %w", err))
-		}
+		e.serverNotifier.OnServerTierChange(ctx, result.ServerID.UUID, result.OldServerTier, result.NewServerTier)
 	}
 	return RedeemOutcome{Description: result.Description}, notifyErr
 }
