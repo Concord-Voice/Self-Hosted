@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/opsmetrics"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/presence"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac/channelperm"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/reservationquota"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/securityevent"
@@ -1103,6 +1104,7 @@ func TestSecurity171_HandleUnregisterInvisibleUserWritesPrivateLastSeen(t *testi
 	require.NoError(t, err)
 	assert.GreaterOrEqual(t, lastSeen, before, "invisible activity must advance the private inactivity clock")
 	assert.LessOrEqual(t, lastSeen, time.Now().Unix())
+	assert.InDelta(t, presence.LastSeenTTL, redisClient.TTL(context.Background(), "last_seen:"+userID.String()).Val(), float64(time.Minute))
 }
 
 func TestSecurity171_HandleUnregisterWithoutRedis(t *testing.T) {

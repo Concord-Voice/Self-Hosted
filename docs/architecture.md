@@ -29,7 +29,7 @@ flowchart LR
 | [Control plane](../services/control-plane/cmd/server) | Gin serves the HTTP API and WebSocket hub. The control plane checks membership and permissions. It stores messages, distributes wrapped keys and authorizes voice joins. |
 | [Media plane](../services/media-plane/src) | Socket.IO handles signaling. A mediasoup router forwards packets from a producer to authorized consumers. The room manager owns transports, producers and consumers. |
 | [PostgreSQL](../services/control-plane/migrations) | Stores accounts, refresh sessions, membership, messages, wrapped keys and media records. Migrations define the schema. |
-| [Redis](../docker-compose.yml) | Holds short-lived state such as WebSocket tickets, presence, login limits and admin sessions. Both application services connect to Redis. |
+| [Redis](../docker-compose.yml) | Holds short-lived state such as WebSocket tickets, presence, login limits and admin sessions. An [hourly check](../services/control-plane/cmd/server/redis_lifetimes.go) gives a limit to a key that lost its own and removes the keys of erased accounts. The [retention policy](policies/data-retention.md#worked-decision-for-redis-keys-and-broker-messages) lists the few keys without a limit. Both application services connect to Redis. |
 | [NATS](../infrastructure/docker/nats) | Carries events between services. JetStream persists durable voice commands until the media plane has applied and acknowledged them. The control plane then removes them from the stream and from [PostgreSQL](../services/control-plane/internal/voicecommand/retention.go), except the last one. The control plane, media plane and ops agent have separate NKey identities and subject permissions. Each uses mutual TLS with an internal CA. The broker has its own data volume. |
 | [Object storage](../services/control-plane/internal/media) | Holds attachment ciphertext and server-readable profile images. The control plane checks access and proxies object delivery. |
 | [coturn](../infrastructure/docker/coturn) | Supplies STUN and TURN. TURN relays media when the client's network prevents a direct connection to the media plane. |
@@ -74,8 +74,8 @@ The client can read `GET /api/v1/client/config`, `GET /api/v1/server/capabilitie
 
 An authenticated owner can enroll optional phone MFA only after recording consent for the current disclosure version. A verified phone on an account with hardened recovery requires email and phone proofs from the same recovery ceremony. A partial proof does not authorize recovery. [Phone MFA runbook](runbooks/phone-mfa.md) · [Authentication API](api/openapi.yaml)
 
-1. The client sends the password to the control plane over TLS.
-2. The control plane checks the password hash and any required MFA challenge.
+1. The client derives a proof from the password and sends the proof to the control plane over TLS. Current apps never send the password. Apps from before this sign-in still send it, and only for an account that has not moved ([ADR-0051](adr/0051-nonmedia-e2ee-context-and-credential-domains.md)).
+2. The control plane checks the proof against the stored hash, and any required MFA challenge.
 3. The control plane issues a short-lived access JWT and a separate opaque refresh token. It stores a hash of the refresh token.
 4. The client requests a single-use ticket at `POST /api/v1/auth/ws-ticket`.
 5. The client presents the ticket to open the messaging connection at `/api/v1/ws`.
@@ -196,7 +196,7 @@ startup dependency when disabled.
 
 A revoked session loses its machine ID and full address after an hour and everything its owner sees after 30 days. Its token hash and lineage stay for 90 days to detect reuse ([cleanup](../services/control-plane/internal/sessions/retention.go)).
 
-A rename keeps only the time of the change. The same hourly cleanup removes ended address reservations, backup addresses that nobody confirmed and age declarations that a provider has replaced ([cleanup](../services/control-plane/internal/users/retention.go)).
+A rename keeps only the time of the change. The same hourly cleanup removes ended address reservations, backup addresses that nobody confirmed and age declarations that a provider has replaced ([cleanup](../services/control-plane/internal/users/retention.go)). It deletes recovery requests, their encrypted shares and operator recovery tokens after their deadline ([cleanup](../services/control-plane/internal/auth/retention.go)). It deletes [ended invites, friend codes, ownership transfers and vanity reservations](../services/control-plane/internal/invites/retention.go) and [passed member timeouts](../services/control-plane/internal/members/kept_timeout_sweep.go). It deletes [answered requests to the account authority](../services/control-plane/internal/authorityclient/startup/retention.go) after 30 days and [key requests of departed members](../services/control-plane/internal/channels/pending_keys_retention.go). It ends the offline marker of a user who disconnected over an hour ago ([cleanup](../services/control-plane/internal/presence/retention.go)). It also deletes raw operations metrics after 24 hours and hourly ones after eight days, with metrics on or off ([cleanup](../services/control-plane/internal/opsmetrics/retention.go)). No read replica or rebuilt view exists that could return a deleted record ([replicas](policies/data-retention.md#worked-decision-for-operations-metrics)).
 
 See [Data retention and minimal logging](policies/data-retention.md) for the retention policy, current cleanup behavior and gaps operators need to verify.
 

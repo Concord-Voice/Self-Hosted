@@ -1100,27 +1100,30 @@ func (h *Handler) releaseSessionSlot(ctx context.Context, rdb *redis.Client, use
 
 func (h *Handler) persistSession(ctx context.Context, rdb *redis.Client, sess *uploadSession) error {
 	key := attachSessionKey(sess.id)
-	if err := rdb.HSet(ctx, key,
-		"user_id", sess.userID,
-		"file_id", sess.fileID,
-		"storage_key", sess.storageKey,
-		"upload_id", sess.uploadID,
-		"channel_id", sess.channelID,
-		"conversation_id", sess.conversationID,
-		"file_type", string(sess.fileType),
-		"mime_type", sess.mimeType,
-		"key_version", sess.keyVersion,
-		"envelope_version", int(sess.envelopeVersion),
-		"total_chunks", sess.totalChunks,
-		"plaintext_bytes", sess.plaintextBytes,
-		"ciphertext_bytes", sess.ciphertextBytes,
-		"created_at", sess.createdAt.Unix(),
-		"backend", sess.backend,
-	).Err(); err != nil {
+	// One transaction, so that a lost second command cannot leave the record
+	// without an expiry.
+	if _, err := rdb.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
+		pipe.HSet(ctx, key,
+			"user_id", sess.userID,
+			"file_id", sess.fileID,
+			"storage_key", sess.storageKey,
+			"upload_id", sess.uploadID,
+			"channel_id", sess.channelID,
+			"conversation_id", sess.conversationID,
+			"file_type", string(sess.fileType),
+			"mime_type", sess.mimeType,
+			"key_version", sess.keyVersion,
+			"envelope_version", int(sess.envelopeVersion),
+			"total_chunks", sess.totalChunks,
+			"plaintext_bytes", sess.plaintextBytes,
+			"ciphertext_bytes", sess.ciphertextBytes,
+			"created_at", sess.createdAt.Unix(),
+			"backend", sess.backend,
+		)
+		pipe.Expire(ctx, key, uploadSessionSlidingTTL)
+		return nil
+	}); err != nil {
 		return fmt.Errorf("write session record: %w", err)
-	}
-	if err := rdb.Expire(ctx, key, uploadSessionSlidingTTL).Err(); err != nil {
-		return fmt.Errorf("set session ttl: %w", err)
 	}
 	return nil
 }

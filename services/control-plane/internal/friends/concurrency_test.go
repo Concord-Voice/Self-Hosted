@@ -163,7 +163,7 @@ func TestClaimFriendCode_RacingSendRequest(t *testing.T) {
 	owner := ts.CreateTestUser(t, "raceown")
 	claimer := ts.CreateTestUser(t, "raceclm")
 	joinSameServer(t, ts, owner.ID, claimer.ID)
-	code := "RC123456"
+	code := "RC923456"
 	createFriendCode(t, ts, owner.ID, code, nil, nil, false)
 
 	start := make(chan struct{})

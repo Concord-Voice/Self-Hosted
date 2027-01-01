@@ -23,7 +23,7 @@
 ### Task 1A — Migrations `000302` & `000303` (`database-migration`)
 - Create `services/control-plane/migrations/000302_account_recovery_containment_crucible.{up,down}.sql`:
   - `account_recovery_states` extensions + `NOT VALID` CHECKs + partial index `idx_account_recovery_states_in_recovery`.
-  - Tables: `recovery_portal_sessions`, `account_recovery_crucible_challenges`, `account_recovery_attempt_budgets` (PK `(identifier_hmac, device_credential, scope)`), `account_recovery_session_anomalies`, `account_recovery_iocs` (`evidence_ref` UUID, `ON DELETE CASCADE`, 90d TTL), `account_recovery_remediations`.
+  - Tables: `recovery_portal_sessions`, `account_recovery_crucible_challenges`, `account_recovery_attempt_budgets` (PK `(identifier_hmac, device_credential, scope)`), `account_recovery_session_anomalies`, `account_recovery_iocs` (`evidence_ref` UUID, `ON DELETE CASCADE`, 90d TTL, 45d since 000309), `account_recovery_remediations`.
   - Runtime-role grants matching `000229`/`000230`/`000296`; `REVOKE UPDATE, DELETE` on `account_recovery_iocs` and `account_recovery_remediations`.
   - Fail-closed `down.sql` checking `in_recovery`, `crucible_stage <> 'none'`, active portal sessions, IOCs, remediations.
 - Create `services/control-plane/migrations/000303_validate_account_recovery_containment_checks.{up,down}.sql` (validates `NOT VALID` constraints; no-op down).

@@ -26,7 +26,7 @@ control-plane configuration.
 | PHONE_MFA_TERMS_URL | Absolute public HTTPS Terms URL. |
 | PHONE_MFA_PRIVACY_URL | Absolute public HTTPS Privacy URL. |
 | PHONE_MFA_MOBILE_POLICY_URL | Absolute public HTTPS Mobile Verification Policy URL (defaults to `https://concordvoice.com/mobile-terms`). |
-| PHONE_MFA_CONSENT_RETENTION_DAYS | How long a consent record, including its phone number, is kept after the consent ends. Defaults to 30 and accepts 1 through 3650. |
+| PHONE_MFA_CONSENT_RETENTION_DAYS | How long a consent record, including its phone number, is kept after the consent ends. Defaults to 30 and accepts 1 through 3650. Above 30, record why. Above 45, first complete the [longer-retention review](../policies/data-retention.md#review-longer-retention). |
 
 Text asks Twilio Verify for SMS. Twilio can upgrade delivery to RCS or fall back
 to SMS, so describe it as Text message and disclose that SMS can arrive.
@@ -253,6 +253,11 @@ consent, the owner removes the phone in Settings.
 A hash-only destination fence can remain until the provider-safety window
 expires, so a late provider response cannot authorize a new account. It contains
 no routable number, account ID, consent record, or provider verification ID.
+
+An hourly pass deletes every record at its own deadline, also while phone MFA is
+turned off. If one is still stored a minute or more after its deadline, the
+control-plane log has a `data is past its limit or unchecked` line for
+`ended phone records`, with a count and an age only.
 
 An enabled verified number takes priority over another account's enrollment.
 If a sign-in or recovery challenge expires while the verification is still

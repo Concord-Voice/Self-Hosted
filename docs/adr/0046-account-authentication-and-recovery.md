@@ -115,7 +115,7 @@ before containment revocation. Remediation supports E2EE key re-wrap or
 destructive reset through `ResetKeyMaterialForRecoveryTx`, keeping the
 four-writer invariant on `public_keys`. `"This wasn't me"` reports append to
 `account_recovery_iocs` (opaque `evidence_ref` UUID, HMAC/SHA-256 digests only,
-90-day TTL, `ON DELETE CASCADE` on `users` for GDPR Article 17 erasure, runtime
+45-day TTL, `ON DELETE CASCADE` on `users` for GDPR Article 17 erasure, runtime
 `REVOKE UPDATE, DELETE`). Step 6 explicit affirmation transitions `in_recovery`
 to the 72-hour `post_recovery` cooldown, revokes all portal sessions, clears
 the Redis marker, and requires a fresh sign-in.

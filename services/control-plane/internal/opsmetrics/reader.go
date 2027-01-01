@@ -73,7 +73,8 @@ const metricSeriesSQL = `
 		FROM ops_metric_samples
 		WHERE node_id = $1
 		  AND metric_key = $2
-		  AND ts >= $3
+		  -- An overdue sample is no longer served, even if its removal failed.
+		  AND ts >= GREATEST($3::TIMESTAMPTZ, $4::TIMESTAMPTZ - INTERVAL '24 hours')
 		  AND ts < $4
 		GROUP BY node_id, metric_key, date_trunc('hour', ts, 'UTC')
 	), candidates AS (

@@ -121,13 +121,13 @@ func truncatePortalUserAgent(raw string) any {
 
 func scanPortalSession(row interface{ Scan(dest ...any) error }) (PortalSession, error) {
 	var (
-		s              PortalSession
-		purpose        string
-		crucibleAt     sql.NullTime
-		passwordAt     sql.NullTime
-		revokedAt      sql.NullTime
-		originIP       sql.NullString
-		userAgent      sql.NullString
+		s          PortalSession
+		purpose    string
+		crucibleAt sql.NullTime
+		passwordAt sql.NullTime
+		revokedAt  sql.NullTime
+		originIP   sql.NullString
+		userAgent  sql.NullString
 	)
 	err := row.Scan(
 		&s.ID,

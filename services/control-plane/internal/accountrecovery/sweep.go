@@ -102,8 +102,7 @@ var expiredSweeps = []struct{ name, query string }{
 
 // SweepExpired cleans up expired snapshots, challenges, SSO re-auth proofs,
 // factor removals, and attempt budgets, and resets expired recovery_eligible
-// and post_recovery states. Expired IOCs are append-only for the runtime role
-// and must be pruned via PruneExpiredIOCs using an elevated role. It works in
+// and post_recovery states. SweepExpiredIOCs ends the reports. It works in
 // batches that each commit, until nothing is left or ctx ends. One failed table
 // does not stop the others.
 func SweepExpired(ctx context.Context, db *sql.DB) error {

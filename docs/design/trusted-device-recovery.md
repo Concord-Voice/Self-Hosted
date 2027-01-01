@@ -216,6 +216,9 @@ Stage the v2 schema and control plane before the desktop rollout. This order
 temporarily interrupts trusted recovery for old clients: update and restart both
 devices, then start a fresh request. Other recovery methods remain available.
 
+An hourly pass deletes a request one hour after its deadline, whatever its state.
+Until then a poll reads the final state. After that it gets 404.
+
 Migration `000163` locks `recovery_requests` and drains only the historical
 15-minute ephemeral ceremonies before installing hash-only v2 fields. It does
 not delete accounts, trusted devices, Recovery Circle records or account keys.

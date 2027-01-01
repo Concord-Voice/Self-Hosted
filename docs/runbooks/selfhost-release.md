@@ -204,6 +204,52 @@ decision remains HOLD under [#74](https://github.com/Concord-Voice/Self-Hosted/i
 The beta evidence is retained in the private release-evidence directory under
 `selfhost74-beta-readiness/v0.4.1-beta.1`.
 
+## v1.0.1 acceptance
+
+**2027-01-01: PASS; published.** Protected acceptance
+[run `53121390393`](https://github.com/Concord-Voice/Self-Hosted/actions/runs/53121390393)
+tested the attested v1.0.1 archive from build `53121130277` (commit
+`3c5bc31d5662facb27721fafb192609d0847a238`) on KVM. The fresh-host
+receipt holds 32 rows and the upgrade receipt from v0.7.2 holds 26, all `PASS`. The
+upgrade lane makes a v0.7.2 backup, updates, and checks the record counts, the
+database roles and a second `up`. It does not set up the backup key, make a v1.0.1
+backup, restore a backup or go back to v0.7.2.
+All ten acceptance runs on this archive passed in both lanes. Release-Ops Publish
+Self-Hosted published it from verify run `53121266861`. The published archive has
+SHA-256 `f33f6e17a207da4ffb49b5a7a4f2ae6ae1211ff05780ac7faec52ee883b9af72`.
+
+The same archive was also tested on a small public test server. The update
+and the repeated `up` runs were made as a user in the `docker` group, without
+`sudo`. Setting up the backup key and the restore need root.
+
+- The update from v0.7.2 with its data kept: the first `up` took about 8 minutes.
+- Three repeated `up` runs with nothing changed: about 11 minutes each.
+- The backup key set up and confirmed, and an encrypted backup made and read back.
+- A restore of that backup on the same server (about 6 minutes), then `up`. An account
+  added after the backup was gone, and the older account could still sign in.
+- `stop`, then `up` (about 8 minutes).
+
+Builds from just before the release also passed there: calls with two Linux desktop
+apps, directly over UDP and through the TURN relay over TCP 3478 and TLS 5349, and a
+restore that was interrupted and then repeated.
+With v0.7.2 or earlier builds, these passed: certificates issued for a public name, a
+dry run of their renewal, public HTTPS, and a call through the TURN relay over UDP 3478.
+None of these checks was repeated on the v1.0.1 archive.
+
+Not tested: a restore on a different server, going back to v0.7.2, email sign-up and
+email change, and the first deletion of a large number of records older than 45 days.
+Calls across the internet between two homes, and packaged Windows and macOS apps in a
+call, were not tested either.
+
+v1.0.0 is tagged and was never published. Its fresh-host lane passed in all 20 runs,
+but its upgrade lane failed in 4 of them. One of the four recorded the failing step: a
+second, unchanged `up` without root rights, which stopped while voice kept running. The
+run did not print the cause. It is likely the fault that was then measured on the test
+server: in 1 of 20 control plane restarts on v1.0.0, the check before the voice stop
+refused for 5 seconds, because the voice server had not reconnected to the control plane
+yet. v1.0.1 waits up to 30 seconds for that connection (#998), and its check passed in
+that same round. None of the three repeated `up` runs on v1.0.1 needed the wait.
+
 ## v0.7.2 acceptance
 
 **2026-12-31: PASS; published.** Protected acceptance
@@ -230,6 +276,9 @@ failed because the installing user could not read the broker files (fixed in
 #972). The v0.7.1 fresh-host lane failed in four of four runs, three times at the
 voice server's start and once at `stop`, because Docker needed more time for the
 2,000 voice ports than the wrapper and the test allowed (fixed in #975).
+
+The v0.7.2 tag points to `af39d02a551ff2a19f2053f56ba4b0add19fa4cd`. Its archive has
+SHA-256 `066d976858ed290fea8f554a64262e44a89a7f2d5b647abcbc6973b395394ab5`.
 
 ## v0.6.0 acceptance
 

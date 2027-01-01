@@ -128,18 +128,18 @@ func (h *Handler) Discovery(c *gin.Context) {
 	}
 	c.Header(headerCacheControl, "public, max-age=300")
 	c.JSON(http.StatusOK, gin.H{
-		"issuer":                                     h.deps.Issuer,
-		"authorization_endpoint":                     h.deps.AuthorizationEndpoint,
-		"token_endpoint":                             h.deps.Issuer + "/token",
-		"jwks_uri":                                   h.deps.Issuer + "/jwks",
-		"response_types_supported":                   []string{"code"},
-		"grant_types_supported":                      []string{"authorization_code"},
-		"subject_types_supported":                    []string{"pairwise"},
-		"id_token_signing_alg_values_supported":      []string{SigningAlgES384},
-		"token_endpoint_auth_methods_supported":      []string{"none"},
-		"code_challenge_methods_supported":           []string{"S256"},
-		"scopes_supported":                           []string{"openid", "email"},
-		"claims_supported":                           []string{"iss", "sub", "aud", "exp", "iat", "auth_time", "nonce", "jti", "email", "email_verified"},
+		"issuer":                                         h.deps.Issuer,
+		"authorization_endpoint":                         h.deps.AuthorizationEndpoint,
+		"token_endpoint":                                 h.deps.Issuer + "/token",
+		"jwks_uri":                                       h.deps.Issuer + "/jwks",
+		"response_types_supported":                       []string{"code"},
+		"grant_types_supported":                          []string{"authorization_code"},
+		"subject_types_supported":                        []string{"pairwise"},
+		"id_token_signing_alg_values_supported":          []string{SigningAlgES384},
+		"token_endpoint_auth_methods_supported":          []string{"none"},
+		"code_challenge_methods_supported":               []string{"S256"},
+		"scopes_supported":                               []string{"openid", "email"},
+		"claims_supported":                               []string{"iss", "sub", "aud", "exp", "iat", "auth_time", "nonce", "jti", "email", "email_verified"},
 		"authorization_response_iss_parameter_supported": true,
 	})
 }
@@ -236,10 +236,10 @@ func (h *Handler) AuthorizePreview(c *gin.Context) {
 			"email":            sharedEmail,
 		},
 		"disclosure": gin.H{
-			"cvnet_participates_in_auth":    true,
-			"service_identified_to_cvnet":   true,
-			"unlinkability_not_guaranteed":  true,
-			"cvnet_credentials_not_shared":  true,
+			"cvnet_participates_in_auth":   true,
+			"service_identified_to_cvnet":  true,
+			"unlinkability_not_guaranteed": true,
+			"cvnet_credentials_not_shared": true,
 		},
 	})
 }

@@ -553,6 +553,7 @@ func addAuthorizerRecord(doc *authorizerFile, candidate authorizerRecord, reinst
 				return false, ErrAuthorizerRevokedImport
 			}
 			existing.Revoked = false
+			existing.Label = candidate.Label
 			return true, nil
 		}
 		return false, nil
@@ -570,13 +571,21 @@ func (s *AuthorizerStore) Revoke(adminID string) (int, error) {
 	}
 	removed := 0
 	err = s.mutate(func(doc *authorizerFile) (bool, error) {
+		changed := false
 		for i := range doc.Authorizers {
-			if doc.Authorizers[i].AdminID == adminID && !doc.Authorizers[i].Revoked {
-				doc.Authorizers[i].Revoked = true
+			entry := &doc.Authorizers[i]
+			if entry.AdminID == adminID && !entry.Revoked {
+				entry.Revoked = true
 				removed++
 			}
+			// Only the key and its counter still protect anything (#887). This
+			// also clears the names on records that an older agent revoked.
+			if entry.Revoked && entry.Label != "" {
+				entry.Label = ""
+				changed = true
+			}
 		}
-		return removed > 0, nil
+		return changed || removed > 0, nil
 	})
 	if err != nil {
 		return 0, err

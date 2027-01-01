@@ -22,8 +22,8 @@ import (
 )
 
 const (
-	testKEK1 = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
-	testKEK2 = "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f"
+	testKEK1 = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f" // pragma: allowlist secret
+	testKEK2 = "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f" // pragma: allowlist secret
 )
 
 func TestKeyring_SealOpenAndAADBinding(t *testing.T) {
@@ -141,7 +141,7 @@ func TestRedirectAndPKCEValidation(t *testing.T) {
 	assert.NoError(t, ValidateServiceOriginMetadata("https://192.168.1.25:8443"))
 	assert.NoError(t, ValidateServiceOriginMetadata("http://nas.local:8080"))
 	assert.Error(t, ValidateServiceOriginMetadata("relative/origin"))
-	assert.Error(t, ValidateServiceOriginMetadata("https://user:pass@nas.local"))
+	assert.Error(t, ValidateServiceOriginMetadata("https://user:pass@nas.local")) // pragma: allowlist secret; trufflehog:ignore -- synthetic URL fixture
 	assert.Error(t, ValidateServiceOriginMetadata("ftp://nas.local"))
 	assert.Error(t, ValidateDisplayName("bad\u202ename"))
 

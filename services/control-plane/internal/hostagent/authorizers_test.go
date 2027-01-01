@@ -281,6 +281,33 @@ func TestAuthorizerStoreCreateImportRevoke(t *testing.T) {
 	require.Zero(t, removed)
 }
 
+func TestAuthorizerStoreRevokeRemovesTheName(t *testing.T) {
+	root := t.TempDir()
+	store, err := loadOrCreateAuthorizersAt(filepath.Join(root, "authorizers.json"), testOwnerUID(), root, "admin.example.test", []string{"https://admin.example.test"})
+	require.NoError(t, err)
+	doc := testAuthorizerImport(t)
+	doc.Credentials[0].Label = "office key"
+	_, err = store.ImportMany(doc, false)
+	require.NoError(t, err)
+	id, err := base64.RawURLEncoding.DecodeString(doc.Credentials[0].CredentialID)
+	require.NoError(t, err)
+	require.NoError(t, store.AdvanceCounter(id, 9))
+	list := func() []AuthorizerListing {
+		entries, err := store.List()
+		require.NoError(t, err)
+		return entries
+	}
+	digest := list()[0].CredentialSHA256
+
+	_, err = store.Revoke(doc.AdminID)
+	require.NoError(t, err)
+	require.Equal(t, []AuthorizerListing{{AdminID: doc.AdminID, CredentialSHA256: digest, SignCount: 9, Revoked: true}}, list(), "a revoked key keeps its counter and loses its name")
+
+	_, err = store.ImportMany(doc, true)
+	require.NoError(t, err)
+	require.Equal(t, []AuthorizerListing{{AdminID: doc.AdminID, Label: "office key", CredentialSHA256: digest, SignCount: 9}}, list())
+}
+
 func TestNormalizeAuthorizerLabel(t *testing.T) {
 	boundary := strings.Repeat("a", maxAuthorizerLabel)
 	cases := []struct {
