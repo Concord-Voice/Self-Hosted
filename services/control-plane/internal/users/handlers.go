@@ -1892,15 +1892,28 @@ func (d *changePasswordSyncDomains) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+func validateConnectionVaultDomainRotation(rotation *changePasswordDomainRotation) error {
+	if rotation.ExpectedVersion < 0 || rotation.ExpectedVersion > connectionVaultMaxVersion {
+		return errors.New("invalid connection vault rotation")
+	}
+	if rotation.ExpectedVersion == 0 && rotation.EncryptedData != "" {
+		return errors.New("sync_domains.connection_vault cannot assert absence with encrypted_data")
+	}
+	if rotation.EncryptedData != "" {
+		return validateConnectionVaultCiphertext(rotation.EncryptedData)
+	}
+	return nil
+}
+
 func validateChangePasswordDomainRotation(name string, rotation *changePasswordDomainRotation) error {
 	if rotation == nil {
 		return fmt.Errorf("sync_domains.%s is required when sync_domains is present", name)
 	}
+	if name == "connection_vault" {
+		return validateConnectionVaultDomainRotation(rotation)
+	}
 	if name == "link_preview_policy" && (rotation.ExpectedVersion > linkPreviewPolicyMaxVersion || strings.ContainsAny(rotation.EncryptedData, "\r\n")) {
 		return errors.New("invalid link preview policy rotation")
-	}
-	if name == "connection_vault" && rotation.ExpectedVersion > connectionVaultMaxVersion {
-		return errors.New("invalid connection vault rotation")
 	}
 	if rotation.ExpectedVersion < 0 {
 		return fmt.Errorf("sync_domains.%s.expected_version must be nonnegative", name)
@@ -1909,9 +1922,6 @@ func validateChangePasswordDomainRotation(name string, rotation *changePasswordD
 		return fmt.Errorf("sync_domains.%s cannot assert absence with encrypted_data", name)
 	}
 	if rotation.EncryptedData != "" {
-		if name == "connection_vault" {
-			return validateConnectionVaultCiphertext(rotation.EncryptedData)
-		}
 		limit := presenceOverrideMaxEncryptedDataBytes
 		if name == "link_preview_policy" {
 			limit = linkPreviewPolicyMaxEncryptedDataBytes
