@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/accountrecovery"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/admin"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/auth"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authorityclient/startup"
@@ -52,6 +53,7 @@ var retentionPasses = []*retentionPass{
 	{name: "retired voice commands", sweep: voicecommand.SweepRetired, overdue: voicecommand.OverdueCommands},
 	{name: "spent recovery proofs", sweep: auth.SweepSpentProofs, overdue: auth.OverdueProofs},
 	{name: "key requests of departed members", sweep: channels.SweepDepartedKeyRequests, overdue: channels.OverdueDepartedKeyRequests},
+	{name: "account recovery reports", sweep: accountrecovery.SweepExpiredIOCs, overdue: accountrecovery.OverdueIOCs},
 	{name: "answered authority requests", sweep: startup.SweepAnswered, overdue: startup.OverdueRequests},
 	{name: "ended invites and transfers", sweep: invites.SweepEnded, overdue: invites.OverdueEnded},
 	{name: "passed member timeouts", sweep: members.SweepLapsedTimeouts, overdue: members.OverdueTimeouts},

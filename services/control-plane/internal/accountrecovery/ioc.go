@@ -12,8 +12,9 @@ import (
 )
 
 const (
-	// IOCRetention is the retention period for append-only IOC evidence rows.
-	IOCRetention = 90 * 24 * time.Hour
+	// IOCRetention is the retention period for append-only IOC evidence rows:
+	// the 45-day horizon of docs/policies/data-retention.md.
+	IOCRetention = 45 * 24 * time.Hour
 
 	maxIOCMetadataStringLen = 256
 )
@@ -120,7 +121,7 @@ func SanitizeIOCMetadata(in map[string]any) (map[string]any, error) {
 }
 
 // RecordIOCTx appends a PII-free IOC evidence row with a generated evidence_ref UUID
-// and 90-day retention deadline.
+// and an IOCRetention deadline.
 func RecordIOCTx(ctx context.Context, tx *sql.Tx, in RecordIOCInput) (IOCRecord, error) {
 	if tx == nil ||
 		strings.TrimSpace(in.UserID) == "" ||
@@ -180,34 +181,4 @@ func RecordIOCTx(ctx context.Context, tx *sql.Tx, in RecordIOCInput) (IOCRecord,
 	rec.ReportedAt = rec.ReportedAt.UTC()
 	rec.ExpiresAt = rec.ExpiresAt.UTC()
 	return rec, nil
-}
-
-// PruneExpiredIOCs deletes up to limit expired IOC rows. Note that the runtime
-// database role has DELETE revoked on account_recovery_iocs; retention pruning
-// runs under a privileged maintenance connection.
-func PruneExpiredIOCs(ctx context.Context, db *sql.DB, limit int) (int64, error) {
-	if db == nil || limit <= 0 {
-		return 0, ErrInvalidInput
-	}
-
-	res, err := db.ExecContext(ctx, `
-		DELETE FROM account_recovery_iocs
-		WHERE id IN (
-			SELECT id
-			FROM account_recovery_iocs
-			WHERE expires_at <= clock_timestamp()
-			ORDER BY expires_at
-			LIMIT $1
-			FOR UPDATE SKIP LOCKED
-		)`,
-		limit,
-	)
-	if err != nil {
-		return 0, fmt.Errorf("accountrecovery: prune expired iocs: %w", err)
-	}
-	affected, err := res.RowsAffected()
-	if err != nil {
-		return 0, fmt.Errorf("accountrecovery: prune expired iocs rows: %w", err)
-	}
-	return affected, nil
 }
