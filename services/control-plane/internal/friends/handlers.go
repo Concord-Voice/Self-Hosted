@@ -19,6 +19,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/presencecapture"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/presencehook"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/servertag"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/servicecodes"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/websocket"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 	"github.com/gin-gonic/gin"
@@ -56,6 +57,35 @@ type Handler struct {
 	seatPair SeatPairNotifier
 	// serverTiers resolves server-axis tiers for filtering friends' worn server tags (#2477).
 	serverTiers entitlements.ServerTierResolver
+	// serviceID binds structured cvfc1 friend codes to this service (Self-Hosted#114).
+	serviceID uuid.UUID
+}
+
+// SetServiceID binds the immutable public service UUID used to mint and verify
+// structured cvfc1 friend codes (Self-Hosted#114).
+func (h *Handler) SetServiceID(id uuid.UUID) {
+	h.serviceID = id
+}
+
+func (h *Handler) enrichFriendCode(fc *friendCodeResponse) {
+	if h.serviceID == uuid.Nil {
+		return
+	}
+	fc.ServiceID = h.serviceID.String()
+	if formatted, err := servicecodes.FormatFriendCode(h.serviceID, fc.Code); err == nil {
+		fc.StructuredCode = formatted
+	}
+}
+
+func (h *Handler) parseFriendCode(raw string) (code string, status int, msg string) {
+	secret, _, err := servicecodes.ParseFriendCode(raw, h.serviceID)
+	if err == nil {
+		return secret, 0, ""
+	}
+	if errors.Is(err, servicecodes.ErrIssuerMismatch) {
+		return "", http.StatusNotFound, errMsgInvalidFriendCode
+	}
+	return "", http.StatusBadRequest, "Invalid friend code format"
 }
 
 // SetServerTierResolver wires the server-axis tier resolver for friend tag filtering (#2477).
@@ -1228,15 +1258,21 @@ func (h *Handler) blockUserTx(
 
 // friendCodeResponse represents a friend code in API responses.
 type friendCodeResponse struct {
-	ID         string     `json:"id"`
-	UserID     string     `json:"user_id"`
-	Code       string     `json:"code"`
-	MaxUses    *int       `json:"max_uses"`
-	UseCount   int        `json:"use_count"`
-	ExpiresAt  *time.Time `json:"expires_at,omitempty"`
-	IsRevoked  bool       `json:"is_revoked"`
-	AutoAccept bool       `json:"auto_accept"`
-	CreatedAt  string     `json:"created_at"`
+	ID             string     `json:"id"`
+	UserID         string     `json:"user_id"`
+	Code           string     `json:"code"`
+	StructuredCode string     `json:"structured_code,omitempty"`
+	ServiceID      string     `json:"service_id,omitempty"`
+	MaxUses        *int       `json:"max_uses"`
+	UseCount       int        `json:"use_count"`
+	ExpiresAt      *time.Time `json:"expires_at,omitempty"`
+	IsRevoked      bool       `json:"is_revoked"`
+	AutoAccept     bool       `json:"auto_accept"`
+	CreatedAt      string     `json:"created_at"`
+}
+
+type friendCodeActionRequest struct {
+	Code string `json:"code" binding:"required"`
 }
 
 type createFriendCodeRequest struct {
@@ -1311,6 +1347,7 @@ func (h *Handler) CreateFriendCode(c *gin.Context) {
 			continue
 		}
 
+		h.enrichFriendCode(&fc)
 		// The code value is omitted deliberately: anyone holding it can claim a
 		// friendship with the owner, so it is bearer material, and logs are a
 		// weaker trust boundary than the table it lives in (#2738 review).
@@ -1351,6 +1388,7 @@ func (h *Handler) ListFriendCodes(c *gin.Context) {
 			h.log.Error("Failed to scan friend code", "error", err)
 			continue
 		}
+		h.enrichFriendCode(&fc)
 		codes = append(codes, fc)
 	}
 	if err := rows.Err(); err != nil {
@@ -1397,10 +1435,25 @@ func (h *Handler) RevokeFriendCode(c *gin.Context) {
 // Does NOT consume a use.
 // GET /friends/codes/:code
 func (h *Handler) PreviewFriendCode(c *gin.Context) {
-	code := c.Param("code")
+	h.serveFriendCodePreview(c, c.Param("code"))
+}
 
-	if !invites.IsValidCode(code) {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid friend code format"})
+// PreviewFriendCodeBody validates a friend code supplied in the JSON request body
+// so bearer-like secrets stay out of URL paths and logs.
+// POST /friends/codes/preview
+func (h *Handler) PreviewFriendCodeBody(c *gin.Context) {
+	var req friendCodeActionRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Friend code is required"})
+		return
+	}
+	h.serveFriendCodePreview(c, req.Code)
+}
+
+func (h *Handler) serveFriendCodePreview(c *gin.Context, rawCode string) {
+	code, errStatus, errMsg := h.parseFriendCode(rawCode)
+	if errStatus != 0 {
+		c.JSON(errStatus, gin.H{"error": errMsg})
 		return
 	}
 
@@ -1455,13 +1508,17 @@ func (h *Handler) PreviewFriendCode(c *gin.Context) {
 		return
 	}
 
-	c.JSON(http.StatusOK, gin.H{
+	body := gin.H{
 		"user_id":      ownerID,
 		"username":     username,
 		"display_name": displayName,
 		"avatar_url":   avatarURL,
 		"valid":        valid,
-	})
+	}
+	if h.serviceID != uuid.Nil {
+		body["service_id"] = h.serviceID.String()
+	}
+	c.JSON(http.StatusOK, body)
 }
 
 // GetPublicFriendCodePreview serves an anonymous, privacy-trimmed preview of a
@@ -1946,11 +2003,26 @@ func (h *Handler) claimFriendCodeInTx(
 // Otherwise, a pending friend request is created from the claimer to the code owner.
 // POST /friends/codes/:code/claim
 func (h *Handler) ClaimFriendCode(c *gin.Context) {
-	userID := c.GetString("user_id")
-	code := c.Param("code")
+	h.serveClaimFriendCode(c, c.Param("code"))
+}
 
-	if len(code) != 8 {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid friend code format"})
+// ClaimFriendCodeBody claims a friend code supplied in the JSON request body
+// so bearer-like secrets stay out of URL paths and logs.
+// POST /friends/codes/claim
+func (h *Handler) ClaimFriendCodeBody(c *gin.Context) {
+	var req friendCodeActionRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Friend code is required"})
+		return
+	}
+	h.serveClaimFriendCode(c, req.Code)
+}
+
+func (h *Handler) serveClaimFriendCode(c *gin.Context, rawCode string) {
+	userID := c.GetString("user_id")
+	code, errStatus, errMsg := h.parseFriendCode(rawCode)
+	if errStatus != 0 {
+		c.JSON(errStatus, gin.H{"error": errMsg})
 		return
 	}
 

@@ -1674,6 +1674,10 @@ func NewRouter(
 		},
 		log,
 	)
+	if sid := serviceDescriptorHandler.ServiceID(); sid != uuid.Nil {
+		invitesHandler.SetServiceID(sid)
+		friendsHandler.SetServiceID(sid)
+	}
 	// #3454: the same predicate the boot guard above enforced, so the
 	// capability can never advertise a gate the guard would not have admitted.
 	serverCapabilitiesHandler.SetMFAEnforcedDangerousActions(
@@ -3796,6 +3800,12 @@ func NewRouter(
 					invitesHandler.JoinServer,
 				)
 
+				// Preview invite via JSON body so secrets stay out of URL paths (30 requests per minute)
+				inviteRoutes.POST("/preview",
+					middleware.RateLimitByUser(redis, 30, 1*time.Minute),
+					invitesHandler.PreviewInvite,
+				)
+
 				// Get invite info / preview (30 requests per minute)
 				inviteRoutes.GET("/:code",
 					middleware.RateLimitByUser(redis, 30, 1*time.Minute),
@@ -4055,6 +4065,18 @@ func NewRouter(
 					codeRoutes.DELETE("/:id",
 						middleware.RateLimitByUser(redis, 10, 1*time.Minute),
 						friendsHandler.RevokeFriendCode,
+					)
+
+					// Preview friend code via JSON body (30 requests per minute)
+					codeRoutes.POST("/preview",
+						middleware.RateLimitByUser(redis, 30, 1*time.Minute),
+						friendsHandler.PreviewFriendCodeBody,
+					)
+
+					// Claim friend code via JSON body (10 requests per minute)
+					codeRoutes.POST("/claim",
+						middleware.RateLimitByUser(redis, 10, 1*time.Minute),
+						friendsHandler.ClaimFriendCodeBody,
 					)
 
 					// Preview friend code (30 requests per minute)

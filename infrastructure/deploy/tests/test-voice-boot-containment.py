@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Descriptor lifetimes of the real voice-boot-containment.py AssociationStore."""
+"""Descriptor lifetimes and the retirement preflight of the real voice-boot-containment.py."""
 import importlib.util
 import os
 from pathlib import Path
 import shutil
 import tempfile
+import types
 import unittest
 import unittest.mock
 
@@ -62,6 +63,48 @@ class AssociationStoreDescriptors(unittest.TestCase):
                 store.recheck()
         self.assertEqual(open_count(), pinned)
         store.recheck()  # the pinned descriptors are still valid
+
+
+class RetirementPreflight(unittest.TestCase):
+    """A media plane that lost one health check must get the time for the next one."""
+
+    def preflight(self, transport):
+        """Return the route and the number of observations; `transport` has one answer per observation."""
+        self.closed, clock = 0, iter(range(0, 1000, 10))
+        answers = iter(transport)
+
+        def observe(_identity, slot, _project):
+            self.opened += 1
+            body = {"voiceEnforcementProtocol": 4, "voiceEnforcementTransportOK": next(answers), "nodeBootId": "boot"}
+            return types.SimpleNamespace(ready_body=body, boot="boot", slot=slot, physical_error=OSError(),
+                                         close=self.count_close)
+
+        self.opened = 0
+        args = types.SimpleNamespace(container_id="c", slot="media-plane", compose_project="p")
+        with unittest.mock.patch.object(containment, "ContainerObservation", observe), \
+                unittest.mock.patch.object(containment.time, "monotonic", lambda: next(clock)), \
+                unittest.mock.patch.object(containment.time, "sleep"):
+            return containment.retirement_preflight(args)
+
+    def count_close(self):
+        self.closed += 1
+
+    def test_waits_for_the_next_health_check(self):
+        self.assertEqual(self.preflight([False, False, True]), "graceful")
+        self.assertEqual((self.opened, self.closed), (3, 3))
+
+    def test_still_refuses_when_the_transport_stays_away(self):
+        with self.assertRaisesRegex(containment.OperatorRefusal, "no live protocol-4 transport"):
+            self.preflight([False] * 10)
+        self.assertEqual((self.opened, self.closed), (3, 3))
+
+    def test_other_refusals_end_at_once(self):
+        refused = unittest.mock.Mock(side_effect=containment.OperatorRefusal("no boot identity"))
+        args = types.SimpleNamespace(container_id="c", slot="media-plane", compose_project="p")
+        with unittest.mock.patch.object(containment, "ContainerObservation", refused):
+            with self.assertRaisesRegex(containment.OperatorRefusal, "no boot identity"):
+                containment.retirement_preflight(args)
+        refused.assert_called_once()
 
 
 if __name__ == "__main__":
