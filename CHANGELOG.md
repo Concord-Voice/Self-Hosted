@@ -30,6 +30,10 @@ belongs in it, and write it if the section has none. Do not edit the
 
 ## [Prerelease]
 
+### Fixed
+
+- **Updates:** Running `up` again with nothing changed could end with an error that voice "cannot self-retire", while voice kept running. `up` now gives the media plane time to reach the new control plane before it stops it.
+
 ## [1.0.0] - 2027-01-01
 
 This is the 1.0 release of the server behind Concord Voice, for people who want to run it on their own machine. Backups are now encrypted with a key that you keep off the server, and the server makes none after the update until you set that key up. Personal records are deleted sooner, so copy out what you still need and take a rollback point before you update.
