@@ -657,7 +657,7 @@ func TestSendAccountChangeRecoveryNoticeValidation(t *testing.T) {
 		"with query":    "https://concordvoice.chat/recovery?token=secret",
 		"force query":   "https://concordvoice.chat/recovery?",
 		"with fragment": "https://concordvoice.chat/recovery#x",
-		"with userinfo": "https://user:pass@concordvoice.chat/recovery",
+		"with userinfo": "https://user:pass@concordvoice.chat/recovery", // pragma: allowlist secret; trufflehog:ignore -- synthetic URL fixture
 		"crlf":          "https://concordvoice.chat/recovery\r\n",
 	} {
 		require.ErrorContains(t, svc.SendAccountChangeRecoveryNotice(testUserEmail, "email", portal), "invalid recovery portal URL", name)
