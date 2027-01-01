@@ -189,4 +189,20 @@ func TestConnectionVaultChangePasswordSyncDomainsUnmarshalAndValidate(t *testing
 			assert.Error(t, json.Unmarshal([]byte(base(extra)), &d))
 		}
 	})
+
+	t.Run("connection vault domain rotation edge cases", func(t *testing.T) {
+		assert.Error(t, validateConnectionVaultDomainRotation(&changePasswordDomainRotation{ExpectedVersion: -1}))
+		assert.Error(t, validateConnectionVaultDomainRotation(&changePasswordDomainRotation{ExpectedVersion: connectionVaultMaxVersion + 1}))
+		assert.Error(t, validateConnectionVaultDomainRotation(&changePasswordDomainRotation{ExpectedVersion: 0, EncryptedData: valid}))
+	})
+}
+
+func TestConnectionVaultErrorHelpers(t *testing.T) {
+	cause := assert.AnError
+	opErr := connectionVaultOperation("update", cause)
+	assert.Equal(t, "connection vault update failed", opErr.Error())
+	assert.ErrorIs(t, opErr, cause)
+
+	conflictErr := &connectionVaultVersionConflictError{CurrentVersion: 3}
+	assert.Equal(t, "connection vault version conflict", conflictErr.Error())
 }

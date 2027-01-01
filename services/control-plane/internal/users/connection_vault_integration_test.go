@@ -16,7 +16,7 @@ const connectionVaultURL = "/api/v1/users/me/connection-vault"
 func testVaultCiphertext(seed byte, n int) string {
 	raw := make([]byte, n)
 	for i := range raw {
-		raw[i] = byte(int(seed)+i) % 251
+		raw[i] = byte((int(seed) + i) % 251)
 	}
 	return "b1:" + base64.StdEncoding.EncodeToString(raw)
 }
