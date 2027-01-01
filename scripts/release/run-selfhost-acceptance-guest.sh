@@ -479,6 +479,8 @@ if (( upgrade )); then
 fi
 timeout 30s "${transfer[@]}" "$harness" "$guest:/home/qa/release-run/selfhost-acceptance.py" >> "$scratch/copy.log" 2>&1 \
     || fail 'trusted harness transfer failed'
+timeout 30s "${transfer[@]}" "$repo/scripts/release/observe-selfhost-acceptance.py" "$guest:/home/qa/release-run/observe.py" \
+    >> "$scratch/copy.log" 2>&1 || fail 'harness observer transfer failed'
 
 # Arguments: bundle root, receipt file, transferred asset directory, extraction directory.
 unpack_bundle() {
@@ -652,7 +654,8 @@ exec env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     GITHUB_REF=refs/heads/main GITHUB_REF_NAME=main GITHUB_REF_PROTECTED=true \
     GITHUB_SHA="$sha" GITHUB_RUN_ID="$run_id" GITHUB_RUN_ATTEMPT="$attempt" \
     RUNNER_ENVIRONMENT=github-hosted RUNNER_OS=Linux RUNNER_TEMP=/home/qa/release-run/run-temp \
-    python3 -I /home/qa/release-run/selfhost-acceptance.py "$@" \
+    python3 -I /home/qa/release-run/observe.py /home/qa/release-run/selfhost-acceptance.py \
+    /home/qa/release-run/failure-notes "$@" \
     --bundle-identity /home/qa/release-run/identity.json \
     --evidence-dir /home/qa/release-run/run-temp/evidence
 GUEST
@@ -677,6 +680,11 @@ then
             || where=unknown
         printf 'Guest state at the failure: %s\n' "$where"
     fi
+    # The failed step, from observe-selfhost-acceptance.py. It writes fixed
+    # words, numbers and lines of the public controller script only; a line in any
+    # other form is dropped.
+    timeout 20s "${remote[@]}" 'head -c 8192 /home/qa/release-run/failure-notes' </dev/null 2>/dev/null \
+        | LC_ALL=C sed -nE "s#^((up [0-9]+ ended|check: |compose: |media: |media log: |(step|error): (voice-enforcement-rollout|rebuild): )[A-Za-z0-9 ,;:().'\$/_-]{1,280})\$#Guest failure: \1#p" | head -n 20 || true
 fi
 
 # Keep remote logs private. Only bounded, schema-checked evidence may reach upload.
