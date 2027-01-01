@@ -2332,6 +2332,11 @@ func (h *Handler) finishLogin(ctx context.Context, c *gin.Context, req *LoginReq
 		c.JSON(http.StatusForbidden, gin.H{"error_code": "account_disabled"})
 		return
 	}
+	// Checked AFTER password verification so unauthenticated probing cannot
+	// distinguish in_recovery accounts from invalid credentials.
+	if h.rejectInRecovery(c, user.ID) {
+		return
+	}
 
 	if err := h.clearLoginAttempts(ctx, CanonicalUserLockoutKey(user.ID)); err != nil {
 		h.emitHTTPEvent(c, securityevent.Event{EventType: securityevent.EventDependency, Outcome: securityevent.OutcomeDegraded, Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonDependencyUnavailable, RouteTemplate: securityevent.RouteAuthLogin})
@@ -2445,6 +2450,9 @@ func (h *Handler) completeLogin(c *gin.Context, userID string, rememberMe bool, 
 	if user.Disabled {
 		h.emitHTTPEvent(c, accountDisabledEvent())
 		c.JSON(http.StatusForbidden, gin.H{"error_code": "account_disabled"})
+		return false
+	}
+	if rejectInRecoveryTx(c, tx, userID) {
 		return false
 	}
 
@@ -3336,6 +3344,9 @@ func (h *Handler) rotateAndRespond(c *gin.Context, token models.RefreshToken, re
 		c.JSON(http.StatusForbidden, gin.H{"error_code": "account_disabled"})
 		return
 	}
+	if rejectInRecoveryTx(c, tx, token.UserID) {
+		return
+	}
 	if h.rejudgeAfterMFAEnabled(c, tx, token, requestMachineID, mfaSeen, mfaEnabledAt) {
 		return
 	}
@@ -3462,6 +3473,9 @@ func (h *Handler) handleGracePeriodRefresh(c *gin.Context, userID, revokedTokenI
 	}
 	if disabled {
 		c.JSON(http.StatusForbidden, gin.H{"error_code": "account_disabled"})
+		return
+	}
+	if rejectInRecoveryTx(c, tx, userID) {
 		return
 	}
 	if h.rejectPendingTheftInRefreshTx(c, tx, userID) {

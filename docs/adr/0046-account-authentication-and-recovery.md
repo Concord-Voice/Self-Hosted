@@ -82,6 +82,44 @@ is gone counts as another device. The check errs on the strict side, but it need
 record of known devices. An email change begun while the switch was off cannot be confirmed
 after it is turned on: the user starts again.
 
+**Implementation note (2026-12-31, hardened containment gate, Authentication Crucible, remediation, 72-hour post-recovery, and IOCs — #937):**
+migrations `000302` (`account_recovery_containment_crucible`) and `000303`
+(`validate_account_recovery_containment_checks`) extend `internal/accountrecovery`
+with the self-service recovery portal. Step 1 containment is tokenless
+(notices link only to `RECOVERY_PORTAL_URL`) and requires up-front pre-change
+MFA in a `POST` JSON body (`trust_sso_security=TRUE` never bypasses it),
+anchoring on the earliest unconsumed, unexpired snapshot in the active
+24-hour `recovery_eligible` window. Every Step 1 failure class (missing,
+ineligible, already `in_recovery`, bad credential/MFA/SSO, or locked budget)
+returns an identical `401` (`recovery_containment_failed`) with
+`Cache-Control: no-store` and executes a dummy Argon2id check plus constant-time
+MFA check to satisfy Principle 7. Route registration for the new `#937` portal
+endpoints is asymmetrically gated on `ACCOUNT_RECOVERY_WINDOW=true`, while
+`middleware.RequireInRecoveryLockdown` (HTTP, post-credential login/refresh,
+WebSocket ticket issuance and upgrade, and account erasure, leaving only T2b
+backup-email removal exempt) and the expiry sweeper stay always active and fail
+closed (`503` on database error) so no `in_recovery` account can be stranded
+across a flag rollback. During the Authentication Crucible, switching devices
+forces re-verification of Step 1 credentials and pre-change MFA; channel
+verification requires 2-of-3 pre-change channels (`primary_email`,
+`backup_email`, `phone`), failing open to `primary_email` alone when it is the
+only enrolled channel and failing closed (`409 recovery_unavailable_no_channel`)
+when `users.email` is `NULL` with no backup email or phone; non-email/phone MFA
+verification checks 1 vs 2+ distinct pre-change factor families (`backup_code`
+maps to `totp`, never bypassed by `trust_sso_security`). To survive the
+1-hour `refresh_tokens.machine_id` cleanup without changing
+`sessions.SweepRevokedSignals`, `account_recovery_session_anomalies` snapshots
+the preceding 48 hours of sessions (capped at 50, storing `/24` or `/48` IP
+prefixes and per-snapshot salted `machine_id` HMACs) at window open and again
+before containment revocation. Remediation supports E2EE key re-wrap or
+destructive reset through `ResetKeyMaterialForRecoveryTx`, keeping the
+four-writer invariant on `public_keys`. `"This wasn't me"` reports append to
+`account_recovery_iocs` (opaque `evidence_ref` UUID, HMAC/SHA-256 digests only,
+90-day TTL, `ON DELETE CASCADE` on `users` for GDPR Article 17 erasure, runtime
+`REVOKE UPDATE, DELETE`). Step 6 explicit affirmation transitions `in_recovery`
+to the 72-hour `post_recovery` cooldown, revokes all portal sessions, clears
+the Redis marker, and requires a fresh sign-in.
+
 **Recovery attempt policy (revised 2026-11-18, #344):** email recovery now
 sends a single-use recovery key with 256 random bits. Guessing one is
 infeasible, so the key path has no attempt limit and wrong keys never count

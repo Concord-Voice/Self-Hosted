@@ -135,6 +135,14 @@ type Handler struct {
 // NewHandler constructs a Handler from its dependencies.
 func NewHandler(deps HandlerDeps) *Handler { return &Handler{deps: deps} }
 
+// Registry returns the provider registry configured for this handler.
+func (h *Handler) Registry() *Registry {
+	if h == nil {
+		return nil
+	}
+	return h.deps.Registry
+}
+
 const (
 	// stateKeyPrefix namespaces the per-attempt OAuth state record in Redis.
 	stateKeyPrefix = "sso_state:"

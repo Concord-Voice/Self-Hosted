@@ -157,6 +157,7 @@ type OpenWindowInput struct {
 	TriggerKind         TriggerKind
 	NewPrimaryEmail     string
 	NewPrimaryEmailNorm string
+	PreChangeEpoch      string
 }
 
 // OpenWindowResult returns the committed snapshot ID, the active window
@@ -170,6 +171,9 @@ type OpenWindowResult struct {
 // maxSnapshotAge caps how long repeated changes can keep one snapshot of the
 // user's old credentials and phone number.
 const maxSnapshotAge = 7 * 24 * time.Hour
+
+// PostRecoveryCooldownDuration is the 72-hour cooldown after completing recovery.
+const PostRecoveryCooldownDuration = 72 * time.Hour
 
 // OpenRecoveryWindowTx captures a pre-change credential/factor snapshot,
 // appends it to account_recovery_snapshots (24-hour TTL), upserts
@@ -202,6 +206,10 @@ func OpenRecoveryWindowTx(ctx context.Context, tx *sql.Tx, in OpenWindowInput) (
 
 	snapID, err := insertSnapshotTx(ctx, tx, snap, newEmail, newEmailNorm)
 	if err != nil {
+		return OpenWindowResult{}, err
+	}
+
+	if _, err := CaptureSessionAnomaliesTx(ctx, tx, in.UserID, snapID, in.PreChangeEpoch, time.Now().UTC(), nil); err != nil {
 		return OpenWindowResult{}, err
 	}
 
