@@ -681,10 +681,10 @@ then
         printf 'Guest state at the failure: %s\n' "$where"
     fi
     # The failed step, from observe-selfhost-acceptance.py. It writes fixed
-    # words, numbers and lines of the public controller script only; a line with
-    # any other character is dropped.
+    # words, numbers and lines of the public controller script only; a line in any
+    # other form is dropped.
     timeout 20s "${remote[@]}" 'head -c 8192 /home/qa/release-run/failure-notes' </dev/null 2>/dev/null \
-        | LC_ALL=C sed -nE "s#^([A-Za-z0-9 ,;:().'\$/_-]{1,300})\$#Guest failure: \1#p" | head -n 20 || true
+        | LC_ALL=C sed -nE "s#^((up [0-9]+ ended|check: |compose: |(step|error): (voice-enforcement-rollout|rebuild): )[A-Za-z0-9 ,;:().'\$/_-]{1,280})\$#Guest failure: \1#p" | head -n 20 || true
 fi
 
 # Keep remote logs private. Only bounded, schema-checked evidence may reach upload.

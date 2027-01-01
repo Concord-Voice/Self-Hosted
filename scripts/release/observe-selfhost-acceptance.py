@@ -2,11 +2,14 @@
 """Run the acceptance harness in the guest and note which step failed.
 
 The harness output stays private. This runner writes one line for each failed
-check and, for a failed `up`, its number, duration and exit status, the last
+check and, for an `up` that ended with an error, its number, duration and exit
+status (one `up` must be refused when the previous release lacks the database
+roles), the last
 messages that appear word for word in the release's own controller script, and
 what Compose reported, in fixed words. Nothing else from the output is kept.
 """
 
+from contextlib import suppress
 from pathlib import Path
 from runpy import run_path
 import re
@@ -54,10 +57,13 @@ def observe(harness: dict, notes: list[str]) -> None:
         began = time.monotonic()
         result = run(self, argv, **kwargs)
         if result.returncode != 0:
-            notes.append(f"up {starts} failed after {time.monotonic() - began:.0f} s "
+            notes.append(f"up {starts} ended after {time.monotonic() - began:.0f} s "
                          f"with exit status {result.returncode}")
-            notes.extend(describe(result.stdout, result.stderr,
-                                  (self.workspace / _CONTROLLER).read_text(encoding="utf-8")))
+            try:
+                controller = (self.workspace / _CONTROLLER).read_text(encoding="utf-8")
+            except (OSError, ValueError):
+                controller = ""
+            notes.extend(describe(result.stdout, result.stderr, controller))
         return result
 
     def observed_record(self, stage, assertion, status, code="OK"):
@@ -75,7 +81,9 @@ def main(argv: list[str]) -> int:
     try:
         return trusted["main"](arguments)
     finally:
-        Path(destination).write_text("".join(note + "\n" for note in notes), encoding="utf-8")
+        # A note that can't be saved must not change the harness's own result.
+        with suppress(OSError):
+            Path(destination).write_text("".join(note + "\n" for note in notes), encoding="utf-8")
 
 
 if __name__ == "__main__":

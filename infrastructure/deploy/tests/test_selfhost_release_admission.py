@@ -9,6 +9,7 @@ import json
 import os
 import re
 from pathlib import Path
+from runpy import run_path
 import shutil
 import subprocess
 import sys
@@ -449,7 +450,7 @@ else:
                 remote.chmod(0o700)
                 if where and where.startswith("candidate"):
                     (Path(scratch) / "stage/prior-concord-selfhost-0.0.1").mkdir(parents=True)
-                (Path(scratch) / "failure-notes").write_text("step: voice ready\nsecret=PRIVATE\n")
+                (Path(scratch) / "failure-notes").write_text("check: upgrade rerun\nstep: PRIVATE\nsecret=PRIVATE\n")
                 local = block.replace("/home/qa/release-run", scratch)
                 result = subprocess.run(
                     ["bash", "-c", "set -euo pipefail\n" + local + '\nprintf "failed=%s\\n" "$guest_failed"'],
@@ -460,7 +461,7 @@ else:
                     capture_output=True, text=True, timeout=30, check=True)
                 expected = ["failed=0"] if ended is None else [
                     f"Guest acceptance ended: {ended}", f"Guest state at the failure: {where}",
-                    "Guest failure: step: voice ready", "failed=1"]
+                    "Guest failure: check: upgrade rerun", "failed=1"]
                 self.assertEqual(result.stdout.splitlines(), expected)
 
     def test_observer_notes_the_failed_start_without_private_output(self):
@@ -503,8 +504,24 @@ def main(argv):
                 cwd=root, capture_output=True, text=True, timeout=30, check=False)
             self.assertEqual(result.returncode, 5, result.stderr)
             self.assertEqual(re.sub(r"after [0-9]+ s", "after N s", (root / "notes").read_text()).splitlines(), [
-                "up 2 failed after N s with exit status 3", f"step: {step}", f"error: {refused}",
+                "up 2 ended after N s with exit status 3", f"step: {step}", f"error: {refused}",
                 "compose: media-plane unhealthy", "check: upgrade startup_mp_liveness COMMAND_FAILED"])
+
+            # The real harness must still have the two parts that the observer wraps.
+            namespace = run_path(str(observer))
+            harness = run_path(str(VERIFIER.parents[2] / "infrastructure/deploy/tests/selfhost-acceptance.py"))
+            notes = []
+            namespace["observe"](harness, notes)
+            (deploy / "concord-ctl.sh").unlink()
+            ended = harness["SubprocessExecutor"](root).run(
+                ["bash", str(deploy / "concord-selfhost"), "up"], timeout=5)
+            runner = harness["UpgradeRunner"].__new__(harness["UpgradeRunner"])
+            runner.checks = []
+            runner._record("upgrade", "rerun_unchanged", "FAIL", "COMMAND_FAILED")
+            self.assertEqual(ended.returncode, 3)
+            self.assertEqual(notes[1:], ["compose: media-plane unhealthy",
+                                         "check: upgrade rerun_unchanged COMMAND_FAILED"])
+            self.assertEqual(len(runner.checks), 1)
 
     def test_guest_harness_prologue_normalizes_inherited_umask(self):
         launcher = (VERIFIER.parent / "run-selfhost-acceptance-guest.sh").read_text()
