@@ -443,10 +443,12 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 (( launch_status == 0 )) || exit "$launch_status"
 
+# The guest can stop answering while Docker opens or closes 2,000 UDP ports.
+# Two minutes of silence end the connection, not 15 seconds.
 options=(-F /dev/null -i "$scratch/client-key" -o IdentitiesOnly=yes -o IdentityAgent=none
     -o BatchMode=yes -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$scratch/known_hosts"
     -o GlobalKnownHostsFile=/dev/null -o HostKeyAlgorithms=ssh-ed25519 -o ConnectTimeout=3
-    -o ServerAliveInterval=5 -o ServerAliveCountMax=3
+    -o ServerAliveInterval=5 -o ServerAliveCountMax=24
     -o ForwardAgent=no -o ForwardX11=no -o LogLevel=ERROR)
 guest=qa@127.0.0.1
 remote=(ssh "${options[@]}" -p "$port" "$guest")
@@ -655,7 +657,26 @@ exec env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     --evidence-dir /home/qa/release-run/run-temp/evidence
 GUEST
 then
+    guest_status=${PIPESTATUS[0]}
     guest_failed=1
+    # The log stays private, so name only how the command ended.
+    case $guest_status in
+        124) echo 'Guest acceptance ended: time limit reached' ;;
+        255) echo 'Guest acceptance ended: connection to the guest lost' ;;
+        *) printf 'Guest acceptance ended: harness exit status %d\n' "$guest_status" ;;
+    esac
+    if (( upgrade )); then
+        # Which release was installed, and what its media plane was doing. Only
+        # words from this fixed list are printed.
+        # shellcheck disable=SC2016 # Expand on the guest only.
+        where=$(timeout 200s "${remote[@]}" 'if test -d "/home/qa/release-run/stage/prior-'"$previous_bundle"'"; then r=candidate; else r=previous; fi
+            m=$(docker ps -a --filter label=com.docker.compose.service=media-plane --format "{{.State}}") || m=unknown
+            m=$(printf "%s\n" "$m" | head -n 1)
+            printf "%s release, media plane %s" "$r" "${m:-absent}"' </dev/null 2>/dev/null) || where=
+        [[ $where =~ ^(previous|candidate)\ release,\ media\ plane\ (absent|unknown|created|running|restarting|exited|paused|dead|removing)$ ]] \
+            || where=unknown
+        printf 'Guest state at the failure: %s\n' "$where"
+    fi
 fi
 
 # Keep remote logs private. Only bounded, schema-checked evidence may reach upload.
