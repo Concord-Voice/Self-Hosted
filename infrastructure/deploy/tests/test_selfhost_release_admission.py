@@ -437,12 +437,15 @@ else:
                 (124, "exited", "time limit reached", previous),
                 (255, "exited", "connection to the guest lost", previous),
                 (1, "PRIVATE text", "harness exit status 1", unknown),
+                (1, "", "harness exit status 1", "previous release, media plane absent"),
+                (1, "FAIL", "harness exit status 1", "previous release, media plane unknown"),
                 (0, "exited", None, None)):
             with self.subTest(status=status, state=state), tempfile.TemporaryDirectory() as scratch:
                 # The first remote call is the harness; the second asks for the guest state.
                 remote = Path(scratch) / "remote"
                 remote.write_text('#!/bin/bash\n[[ $1 != "bash -se"* ]] || exit ' + str(status) + "\n"
-                                  'docker() { printf "%s\\n" "' + state + '"; }; eval "$1"\n')
+                                  'docker() { [[ "' + state + '" != FAIL ]] || return 1; printf "%s\\n" "'
+                                  + state + '"; }; eval "$1"\n')
                 remote.chmod(0o700)
                 if where and where.startswith("candidate"):
                     (Path(scratch) / "stage/prior-concord-selfhost-0.0.1").mkdir(parents=True)

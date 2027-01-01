@@ -670,9 +670,10 @@ then
         # words from this fixed list are printed.
         # shellcheck disable=SC2016 # Expand on the guest only.
         where=$(timeout 200s "${remote[@]}" 'if test -d "/home/qa/release-run/stage/prior-'"$previous_bundle"'"; then r=candidate; else r=previous; fi
-            m=$(docker ps -a --filter label=com.docker.compose.service=media-plane --format "{{.State}}" | head -n 1)
+            m=$(docker ps -a --filter label=com.docker.compose.service=media-plane --format "{{.State}}") || m=unknown
+            m=$(printf "%s\n" "$m" | head -n 1)
             printf "%s release, media plane %s" "$r" "${m:-absent}"' </dev/null 2>/dev/null) || where=
-        [[ $where =~ ^(previous|candidate)\ release,\ media\ plane\ (absent|created|running|restarting|exited|paused|dead|removing)$ ]] \
+        [[ $where =~ ^(previous|candidate)\ release,\ media\ plane\ (absent|unknown|created|running|restarting|exited|paused|dead|removing)$ ]] \
             || where=unknown
         printf 'Guest state at the failure: %s\n' "$where"
     fi
