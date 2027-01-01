@@ -208,7 +208,8 @@ The beta evidence is retained in the private release-evidence directory under
 
 **2027-01-01: PASS; published.** Protected acceptance
 [run `53121390393`](https://github.com/Concord-Voice/Self-Hosted/actions/runs/53121390393)
-tested the attested v1.0.1 archive from build `53121130277` on KVM. The fresh-host
+tested the attested v1.0.1 archive from build `53121130277` (commit
+`3c5bc31d5662facb27721fafb192609d0847a238`) on KVM. The fresh-host
 receipt holds 32 rows and the upgrade receipt from v0.7.2 holds 26, all `PASS`. The
 upgrade lane makes a v0.7.2 backup, updates, and checks the record counts, the
 database roles and a second `up`. It does not set up the backup key, make a v1.0.1
@@ -223,11 +224,12 @@ root rights:
 - The update from v0.7.2 with its data kept: the first `up` took about 8 minutes.
 - Three repeated `up` runs with nothing changed: about 11 minutes each.
 
-Builds from just before the release also passed there: calls over UDP, TCP and TLS
-with two Linux desktop apps, and a restore that was interrupted and then repeated.
+Builds from just before the release also passed there: calls with two Linux desktop
+apps, directly over UDP and through the TURN relay over TCP 3478 and TLS 5349, and a
+restore that was interrupted and then repeated.
 With v0.7.2 or earlier builds, these passed: certificates issued for a public name, a
-dry run of their renewal, public HTTPS, and the TURN ports 3478 and 5349. None of these
-checks was repeated on the v1.0.1 archive.
+dry run of their renewal, public HTTPS, and a call through the TURN relay over UDP 3478.
+None of these checks was repeated on the v1.0.1 archive.
 
 Not tested: a restore on a different server, going back to v0.7.2, email sign-up and
 email change, and the first deletion of a large number of records older than 45 days.
@@ -269,6 +271,9 @@ failed because the installing user could not read the broker files (fixed in
 #972). The v0.7.1 fresh-host lane failed in four of four runs, three times at the
 voice server's start and once at `stop`, because Docker needed more time for the
 2,000 voice ports than the wrapper and the test allowed (fixed in #975).
+
+The v0.7.2 tag points to `af39d02a551ff2a19f2053f56ba4b0add19fa4cd`. Its archive has
+SHA-256 `066d976858ed290fea8f554a64262e44a89a7f2d5b647abcbc6973b395394ab5`.
 
 ## v0.6.0 acceptance
 

@@ -75,7 +75,7 @@ The [protected KVM run](https://github.com/Concord-Voice/Self-Hosted/actions/run
 
 These checks are unverified on the v1.0.1 archive:
 
-- ACME issuance and renewal, and the TURN relay. Both passed on a public test server with earlier builds.
+- Public HTTPS, ACME issuance and calls through the TURN relay. These passed on a public test server with earlier builds. Renewal passed there only as a dry run.
 - A two-client call. It passed on a test server with a build from just before the release, over UDP, TCP and TLS. Both apps ran on that server, so provider firewalls and NAT between two homes are untested.
 - Public SMTP registration and packaged Desktop system-CA trust.
 - A restore on a different server, and going back to v0.7.2.
