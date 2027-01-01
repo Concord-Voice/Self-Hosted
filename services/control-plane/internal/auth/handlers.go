@@ -3391,7 +3391,12 @@ func (h *Handler) rotateAndRespond(c *gin.Context, token models.RefreshToken, re
 		return
 	}
 
-	if !h.revokeAndInsertRotatedTokenTx(ctx, tx, c, token, newTokenID, newTokenHash, newExpiry, propagatedMachineID) {
+	if !h.revokeAndInsertRotatedTokenTx(ctx, tx, c, token, rotatedRefreshToken{
+		id:        newTokenID,
+		hash:      newTokenHash,
+		expiry:    newExpiry,
+		machineID: propagatedMachineID,
+	}) {
 		return
 	}
 
@@ -3417,14 +3422,19 @@ func (h *Handler) rotateAndRespond(c *gin.Context, token models.RefreshToken, re
 	})
 }
 
+type rotatedRefreshToken struct {
+	id        string
+	hash      string
+	expiry    time.Time
+	machineID string
+}
+
 func (h *Handler) revokeAndInsertRotatedTokenTx(
 	ctx context.Context,
 	tx *sql.Tx,
 	c *gin.Context,
 	token models.RefreshToken,
-	newTokenID, newTokenHash string,
-	newExpiry time.Time,
-	propagatedMachineID string,
+	next rotatedRefreshToken,
 ) bool {
 	var revokedID string
 	// Lock before checking the current clock: an UPDATE predicate can be
@@ -3454,9 +3464,9 @@ func (h *Handler) revokeAndInsertRotatedTokenTx(
 	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO refresh_tokens (id, user_id, token_hash, device_name, ip_address, user_agent, expires_at, remember_me, machine_id, predecessor_id)
 		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
-		newTokenID, token.UserID, newTokenHash, token.DeviceName,
+		next.id, token.UserID, next.hash, token.DeviceName,
 		c.ClientIP(), truncateUserAgent(c.GetHeader(headerUserAgent)),
-		newExpiry, token.RememberMe, nilIfEmpty(propagatedMachineID), token.ID,
+		next.expiry, token.RememberMe, nilIfEmpty(next.machineID), token.ID,
 	); err != nil {
 		h.log.Error("Refresh token storage failed")
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgRefreshFailed})
