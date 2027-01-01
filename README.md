@@ -58,7 +58,7 @@ Neither package is published yet.
 
 ### Self-host release status
 
-The immutable [v0.7.2 release](https://github.com/Concord-Voice/Self-Hosted/releases/tag/v0.7.2) passed a fresh installation and an update from v0.6.0 on Ubuntu 24.04. See the [release guidance](docs/runbooks/selfhost-quickstart.md) to verify and install the archive and review the limits of the acceptance.
+The immutable [v1.0.1 release](https://github.com/Concord-Voice/Self-Hosted/releases/tag/v1.0.1) passed a fresh installation and an update from v0.7.2 on Ubuntu 24.04. See the [release guidance](docs/runbooks/selfhost-quickstart.md) to verify and install the archive and review the limits of the acceptance.
 
 For the service layout, network ports and data flows, read the [Self-Hosted architecture](docs/architecture.md).
 

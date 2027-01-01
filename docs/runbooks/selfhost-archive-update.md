@@ -9,6 +9,8 @@ The [v0.6.0 acceptance](selfhost-release.md#v060-acceptance) covers the update f
 and the rollback to v0.5.0 with its backup.
 The [v0.7.2 acceptance](selfhost-release.md#v072-acceptance) covers the update from v0.6.0.
 It does not cover going back to v0.6.0.
+The [v1.0.1 acceptance](selfhost-release.md#v101-acceptance) covers the update from v0.7.2.
+It does not cover going back to v0.7.2.
 The migration-bearing v0.3.0 upgrade and its paired backup and restore remain unverified.
 
 `concord-selfhost update --to TAG` is the separate
