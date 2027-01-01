@@ -244,7 +244,7 @@ func agIsStateColumn(col string) bool {
 }
 
 func TestMigration000189_MaterialClassificationMatchesTrigger(t *testing.T) {
-	f := migration000189Seeded(t)
+	f := migration000189SeededLive(t)
 	now, stamp := agNow(t, f.Tx), agStamp(t, f.Tx)
 
 	for _, table := range agSortedKeys(agInventory) {

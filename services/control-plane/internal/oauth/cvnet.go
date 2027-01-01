@@ -103,7 +103,7 @@ func NewCVNetProvider(cfg CVNetConfig) (*CVNetProvider, error) {
 	if err != nil || u.Host == "" {
 		return nil, fmt.Errorf("oauth/cvnet: issuer must be a valid absolute URL")
 	}
-	if u.Scheme != "https" && !(u.Scheme == "http" && cfg.AllowInsecureHTTPInDev) {
+	if u.Scheme != "https" && (u.Scheme != "http" || !cfg.AllowInsecureHTTPInDev) {
 		return nil, fmt.Errorf("oauth/cvnet: issuer must use https")
 	}
 	if u.User != nil || u.RawQuery != "" || u.Fragment != "" {

@@ -190,7 +190,7 @@ func TestSignIDToken_ES384HeaderAndMinimalClaims(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	parsed, err := jose.ParseSigned(tok, []jose.SignatureAlgorithm{jose.ES384})
+	parsed, err := jose.ParseSignedCompact(tok, []jose.SignatureAlgorithm{jose.ES384})
 	require.NoError(t, err)
 	require.Len(t, parsed.Signatures, 1)
 	assert.Equal(t, "cvk_unit_1", parsed.Signatures[0].Header.KeyID)

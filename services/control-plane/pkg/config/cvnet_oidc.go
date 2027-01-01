@@ -146,7 +146,7 @@ func validateOIDCIssuerURL(raw, env string, requirePathSuffix bool) error {
 	if u.User != nil || u.RawQuery != "" || u.Fragment != "" {
 		return fmt.Errorf("must not include userinfo, query, or fragment")
 	}
-	if u.Scheme != "https" && !(u.Scheme == "http" && isNonProductionEnv(env)) {
+	if u.Scheme != "https" && (u.Scheme != "http" || !isNonProductionEnv(env)) {
 		return fmt.Errorf("must use https scheme")
 	}
 	if requirePathSuffix && !strings.HasSuffix(u.Path, CVNetOIDCIssuerPath) {
@@ -166,7 +166,7 @@ func validateEndpointURL(raw, env string) error {
 	if u.User != nil || u.Fragment != "" {
 		return fmt.Errorf("must not include userinfo or fragment")
 	}
-	if u.Scheme != "https" && !(u.Scheme == "http" && isNonProductionEnv(env)) {
+	if u.Scheme != "https" && (u.Scheme != "http" || !isNonProductionEnv(env)) {
 		return fmt.Errorf("must use https scheme")
 	}
 	return nil

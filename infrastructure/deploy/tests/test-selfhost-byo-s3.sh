@@ -89,14 +89,15 @@ except ImportError:
 # the control-plane 8080 loopback-only publication (#275), the ten
 # optional control-plane phone MFA environment mappings (#616), the
 # UPLOAD_MAX_SIZE mapping without a default (#797), the signup MFA gate and
-# legal/mobile policy URL environment mappings (#110), and the service
-# descriptor / client compatibility floor environment mappings (#112). The base
+# legal/mobile policy URL environment mappings (#110), the service
+# descriptor / client compatibility floor environment mappings (#112), and the
+# CVNet SSO environment pass-throughs (#117). The base
 # file sets no default for the email and age policies, so a SaaS-type stack starts.
 # The base includes broker credentials. Both files pass through the collection limit flag.
 # Keep explicit digests so source
 # changes require baseline review. Snapshot all inputs to detect test-side mutations.
 SOURCE_HASHES = {
-    "docker-compose.yml": "".join(('017a2269', 'aabf5039', '22ace819', 'c8473dce', 'afbe5668', '5eec014b', '0098d134', 'ba587264')),
+    "docker-compose.yml": "".join(('58e1e842', 'e938feaa', 'b8ffa86e', '6a004c89', '46d5ce46', '39cbf1a9', '7f8e5cc3', '01be2e64')),
     "docker-compose.production.yml": "".join(('113d0925', '91aff0aa', '353c36ba', '719beb63', '3eb7bbac', 'df926796', 'e0fd1040', '37ddc01b')),
 }
 SOURCE_FILES = tuple(SOURCE_HASHES) + ("docker-compose.selfhost.yml",)
