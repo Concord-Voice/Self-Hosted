@@ -67,6 +67,8 @@ export function RecoveryApp() {
     [],
   );
   const [passwordRemediated, setPasswordRemediated] = useState(false);
+  const [crucibleReverifyRequired, setCrucibleReverifyRequired] =
+    useState(false);
   const [actionsSummary, setActionsSummary] = useState<string[]>([]);
   const [iocCount, setIocCount] = useState(0);
   const [postRecoveryUntil, setPostRecoveryUntil] = useState<
@@ -78,6 +80,7 @@ export function RecoveryApp() {
       setRequiredChannels([]);
       setVerifiedChannels([]);
       setPasswordRemediated(false);
+      setCrucibleReverifyRequired(false);
       setActionsSummary([]);
       setIocCount(0);
       setHasPortalSession(false);
@@ -374,8 +377,12 @@ export function RecoveryApp() {
             <CrucibleStep
               requiredChannels={requiredChannels}
               verifiedChannels={verifiedChannels}
+              initialReverifyRequired={crucibleReverifyRequired}
               onChannelVerified={handleChannelVerified}
-              onPassed={handleCruciblePassed}
+              onPassed={() => {
+                setCrucibleReverifyRequired(false);
+                handleCruciblePassed();
+              }}
             />
           ) : null}
 
@@ -383,7 +390,10 @@ export function RecoveryApp() {
             <RemediationStep
               passwordRemediated={passwordRemediated}
               onPasswordRemediated={handlePasswordRemediated}
-              onDeviceReverifyRequired={() => setStep("crucible")}
+              onDeviceReverifyRequired={() => {
+                setCrucibleReverifyRequired(true);
+                setStep("crucible");
+              }}
               onContinue={() => setStep("affirm")}
               onActionRecorded={handleActionRecorded}
               onIocReported={handleIocReported}

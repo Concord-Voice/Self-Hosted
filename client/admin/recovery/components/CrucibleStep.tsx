@@ -21,6 +21,7 @@ import type { CrucibleChannel, DeliverableCrucibleChannel } from "../contracts";
 export interface CrucibleStepProps {
   requiredChannels: CrucibleChannel[];
   verifiedChannels: CrucibleChannel[];
+  initialReverifyRequired?: boolean;
   onChannelVerified: (
     channel: CrucibleChannel,
     cruciblePassed: boolean,
@@ -98,6 +99,7 @@ function mapCrucibleError(err: unknown): {
 export function CrucibleStep({
   requiredChannels,
   verifiedChannels,
+  initialReverifyRequired = false,
   onChannelVerified,
   onPassed,
 }: CrucibleStepProps) {
@@ -108,7 +110,9 @@ export function CrucibleStep({
 
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
-  const [reverifyRequired, setReverifyRequired] = useState(false);
+  const [reverifyRequired, setReverifyRequired] = useState(
+    initialReverifyRequired,
+  );
   const [phoneUnavailable, setPhoneUnavailable] = useState(false);
 
   const [reverifyPassword, setReverifyPassword] = useState("");
