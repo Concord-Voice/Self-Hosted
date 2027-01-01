@@ -15,6 +15,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -36,16 +37,39 @@ import (
 )
 
 type fakeE2EAuthAdapter struct {
-	db *sql.DB
+	db               *sql.DB
+	mu               sync.Mutex
+	lastIssuedUserID string
 }
 
-func (f *fakeE2EAuthAdapter) IssueAccessAndRefresh(_ context.Context, _ string) (string, string, string, error) {
+func (f *fakeE2EAuthAdapter) recordIssuedUser(userID string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.lastIssuedUserID = userID
+}
+
+func (f *fakeE2EAuthAdapter) LastIssuedUserID() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.lastIssuedUserID
+}
+
+func (f *fakeE2EAuthAdapter) ResetLastIssuedUserID() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.lastIssuedUserID = ""
+}
+
+func (f *fakeE2EAuthAdapter) IssueAccessAndRefresh(_ context.Context, userID string) (string, string, string, error) {
+	f.recordIssuedUser(userID)
 	return "acc", "ref", uuid.NewString(), nil
 }
-func (f *fakeE2EAuthAdapter) IssueAccessAndRefreshWithoutMFA(_ context.Context, _ string, _ sql.NullTime) (string, string, string, error) {
+func (f *fakeE2EAuthAdapter) IssueAccessAndRefreshWithoutMFA(_ context.Context, userID string, _ sql.NullTime) (string, string, string, error) {
+	f.recordIssuedUser(userID)
 	return "acc", "ref", uuid.NewString(), nil
 }
-func (f *fakeE2EAuthAdapter) IssueAccessAndRefreshBound(_ context.Context, _, _ string, _ auth.SSOIdentityLink) (string, string, string, error) {
+func (f *fakeE2EAuthAdapter) IssueAccessAndRefreshBound(_ context.Context, userID, _ string, _ auth.SSOIdentityLink) (string, string, string, error) {
+	f.recordIssuedUser(userID)
 	return "acc", "ref", uuid.NewString(), nil
 }
 func (f *fakeE2EAuthAdapter) PrepareSSOLink(_ context.Context, _, _ string, _ auth.SSOIdentityLink) (*auth.SSOLinkChallenge, error) {
@@ -69,10 +93,12 @@ func (f *fakeE2EAuthAdapter) ValidatePasswordStrength(_ string) error { return n
 func (f *fakeE2EAuthAdapter) ResolveTier(_ context.Context, _ string) string {
 	return "self-hosted-unlocked"
 }
-func (f *fakeE2EAuthAdapter) IssueAccessAndRefreshTx(_ context.Context, _ *sql.Tx, _, _ string) (string, string, string, error) {
+func (f *fakeE2EAuthAdapter) IssueAccessAndRefreshTx(_ context.Context, _ *sql.Tx, userID, _ string) (string, string, string, error) {
+	f.recordIssuedUser(userID)
 	return "acc", "ref", uuid.NewString(), nil
 }
-func (f *fakeE2EAuthAdapter) IssueAccessAndRefreshWithHook(ctx context.Context, _ string, hook func(context.Context, *sql.Tx) error) (string, string, string, error) {
+func (f *fakeE2EAuthAdapter) IssueAccessAndRefreshWithHook(ctx context.Context, userID string, hook func(context.Context, *sql.Tx) error) (string, string, string, error) {
+	f.recordIssuedUser(userID)
 	tx, err := f.db.BeginTx(ctx, nil)
 	if err != nil {
 		return "", "", "", err
@@ -566,7 +592,7 @@ func TestCVNetSSO_DefaultClientAllowEmailFalse_OptionalAndRequiredPolicy(t *test
 	wrappedB64 := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{1}, 64))
 	saltB64 := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{2}, 32))
 
-	newRPRouter := func(emailPolicy string) *gin.Engine {
+	newRPRouter := func(emailPolicy string) (*gin.Engine, *fakeE2EAuthAdapter) {
 		prov, pErr := oauth.NewCVNetProvider(oauth.CVNetConfig{
 			Issuer:                 issuer,
 			ClientID:               client.ClientID,
@@ -577,11 +603,12 @@ func TestCVNetSSO_DefaultClientAllowEmailFalse_OptionalAndRequiredPolicy(t *test
 		require.NoError(t, pErr)
 		reg := oauth.NewRegistry()
 		reg.Register(prov)
+		adapter := &fakeE2EAuthAdapter{db: db}
 		h := oauth.NewHandler(oauth.HandlerDeps{
 			Registry:       reg,
 			Redis:          rdb,
 			DB:             db,
-			AuthHandler:    &fakeE2EAuthAdapter{db: db},
+			AuthHandler:    adapter,
 			ServiceInvites: inviteSvc,
 			SelfHosted:     true,
 			EmailPolicy:    emailPolicy,
@@ -591,7 +618,7 @@ func TestCVNetSSO_DefaultClientAllowEmailFalse_OptionalAndRequiredPolicy(t *test
 		r.POST("/sso/:provider/initiate", h.InitiateWithBody)
 		r.POST("/sso/:provider/session", h.ProviderSession)
 		r.POST("/sso/:provider/complete-registration", h.CompleteRegistration)
-		return r
+		return r, adapter
 	}
 
 	jwksResp, err := opSrv.Client().Get(opSrv.URL + "/api/v1/oidc/jwks")
@@ -677,7 +704,7 @@ func TestCVNetSSO_DefaultClientAllowEmailFalse_OptionalAndRequiredPolicy(t *test
 	}
 
 	// Flow 1: EMAIL_POLICY=optional (self-hosted default).
-	rpOptional := newRPRouter(config.EmailPolicyOptional)
+	rpOptional, optionalAdapter := newRPRouter(config.EmailPolicyOptional)
 	inv, err := inviteSvc.Issue(ctx, serviceinvites.IssueRequest{
 		Kind: serviceinvites.KindMember, TTL: time.Hour, Actor: serviceinvites.Actor{Via: serviceinvites.ViaCLI},
 	})
@@ -739,18 +766,21 @@ func TestCVNetSSO_DefaultClientAllowEmailFalse_OptionalAndRequiredPolicy(t *test
 	rpOptional.ServeHTTP(w, req)
 	require.Equal(t, http.StatusCreated, w.Code, "RP complete-registration under EMAIL_POLICY=optional must succeed without email: %s", w.Body.String())
 
+	var registeredUserID string
 	var storedEmail sql.NullString
 	var providerEmail string
 	require.NoError(t, db.QueryRowContext(ctx, `
-		SELECT u.email, s.provider_email
+		SELECT u.id::text, u.email, s.provider_email
 		  FROM users u
 		  JOIN user_sso_identities s ON s.user_id = u.id
 		 WHERE u.username = 'alice_default_client'`,
-	).Scan(&storedEmail, &providerEmail))
+	).Scan(&registeredUserID, &storedEmail, &providerEmail))
+	require.NotEmpty(t, registeredUserID, "registered user ID must be non-empty")
 	assert.False(t, storedEmail.Valid, "users.email must be NULL when AllowEmailClaim=false and EMAIL_POLICY=optional")
 	assert.Equal(t, "", providerEmail, "user_sso_identities.provider_email must be empty string when AllowEmailClaim=false")
 
 	// Follow-on sign_in flow on the same RP resolves the existing user.
+	optionalAdapter.ResetLastIssuedUserID()
 	verSignIn, chalSignIn := makePKCEPair()
 	bindSignIn := makeBindingHeader()
 	redirectSignIn := "http://127.0.0.1:43211/oauth/callback"
@@ -786,9 +816,10 @@ func TestCVNetSSO_DefaultClientAllowEmailFalse_OptionalAndRequiredPolicy(t *test
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &signInResp))
 	accTok, hasAccTok := signInResp["access_token"].(string)
 	assert.True(t, hasAccTok && accTok != "", "RP sign_in session must return non-empty access_token for existing user")
+	assert.Equal(t, registeredUserID, optionalAdapter.LastIssuedUserID(), "sign-in must issue tokens for the newly registered alice_default_client user")
 
 	// Flow 2: EMAIL_POLICY=required with the same AllowEmailClaim=false client fails closed at RP session.
-	rpRequired := newRPRouter(config.EmailPolicyRequired)
+	rpRequired, _ := newRPRouter(config.EmailPolicyRequired)
 	invReq, err := inviteSvc.Issue(ctx, serviceinvites.IssueRequest{
 		Kind: serviceinvites.KindMember, TTL: time.Hour, Actor: serviceinvites.Actor{Via: serviceinvites.ViaCLI},
 	})

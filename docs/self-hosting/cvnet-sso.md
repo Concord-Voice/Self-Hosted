@@ -57,8 +57,9 @@ Tailscale, and WireGuard topologies work with default `loopback_only` redirects
   verified and present. Default client registrations omit `--allow-email-claim`,
   so the OP narrows `openid email` to `openid` and omits the `email` claim.
 - **`EMAIL_POLICY=required`:** Rejects assertions without a verified email
-  (`403 oauth_email_unverified`). Requires the CVNet operator to register or
-  update the client with `--allow-email-claim`.
+  (`403 oauth_email_unverified`). Requires the CVNet operator to register the
+  client with `--allow-email-claim` or update an existing client with
+  `--allow-email-claim=true`.
 - **`AGE_POLICY=enabled`:** `POST /api/v1/auth/sso/cvnet/complete-registration`
   requires `"age_acknowledged": true` and stamps `users.age_acknowledged_at`.
 
