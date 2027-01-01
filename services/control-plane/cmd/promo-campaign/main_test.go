@@ -5,6 +5,8 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"flag"
+	"strings"
 	"testing"
 
 	"github.com/google/uuid"
@@ -177,4 +179,86 @@ func TestRunCampaign_OnlyUserID(t *testing.T) {
 	assert.Contains(t, out.String(), "eligible=1 sent=1")
 	require.Len(t, sender.sent, 1)
 	assert.Equal(t, "one@example.com", sender.sent[0].to)
+}
+
+func TestParseFlags_DefaultsAndOverrides(t *testing.T) {
+	fs := flag.NewFlagSet("promo-campaign", flag.ContinueOnError)
+	opts := parseFlags(fs, []string{"-campaign-id=v1-2027"})
+	assert.Equal(t, "v1-2027", opts.CampaignID)
+	assert.Equal(t, redemption.PlanHypersonicMach1, opts.Plan)
+	assert.Equal(t, 60, opts.Days)
+	assert.Equal(t, "V1", opts.Prefix)
+	assert.Equal(t, "2027-04-01T00:00:00Z", opts.Expires)
+	assert.Equal(t, float64(5), opts.RatePerSec)
+	assert.False(t, opts.Execute)
+
+	fs2 := flag.NewFlagSet("promo-campaign", flag.ContinueOnError)
+	uid := uuid.NewString()
+	opts2 := parseFlags(fs2, []string{
+		"-campaign-id=v1-smoke",
+		"-batch-id=custom-batch",
+		"-plan=wing",
+		"-days=30",
+		"-prefix=NY",
+		"-expires=2027-05-01T00:00:00Z",
+		"-rate-per-sec=2.5",
+		"-limit=10",
+		"-only-user-id=" + uid,
+		"-execute=true",
+	})
+	assert.Equal(t, "custom-batch", opts2.BatchID)
+	assert.Equal(t, "wing", opts2.Plan)
+	assert.Equal(t, 30, opts2.Days)
+	assert.Equal(t, "NY", opts2.Prefix)
+	assert.Equal(t, float64(2.5), opts2.RatePerSec)
+	assert.Equal(t, 10, opts2.Limit)
+	assert.Equal(t, uid, opts2.OnlyUserID)
+	assert.True(t, opts2.Execute)
+}
+
+func TestValidateOptions(t *testing.T) {
+	valid := defaultOpts("camp-ok", false)
+	batchID, expiresAt, onlyUser, err := validateOptions(valid)
+	require.NoError(t, err)
+	assert.Equal(t, "camp-ok", batchID)
+	assert.Equal(t, "2027-04-01T00:00:00Z", expiresAt.UTC().Format("2006-01-02T15:04:05Z"))
+	assert.False(t, onlyUser.Valid)
+
+	cases := []struct {
+		name   string
+		mutate func(*campaignOptions)
+		want   string
+	}{
+		{"missing campaign id", func(o *campaignOptions) { o.CampaignID = "" }, "--campaign-id"},
+		{"overlong campaign id", func(o *campaignOptions) { o.CampaignID = strings.Repeat("a", 65) }, "--campaign-id"},
+		{"overlong batch id", func(o *campaignOptions) { o.BatchID = strings.Repeat("b", 65) }, "--batch-id"},
+		{"days zero", func(o *campaignOptions) { o.Days = 0 }, "--days"},
+		{"days too large", func(o *campaignOptions) { o.Days = 36501 }, "--days"},
+		{"overlong prefix", func(o *campaignOptions) { o.Prefix = strings.Repeat("P", 17) }, "--prefix"},
+		{"rate zero", func(o *campaignOptions) { o.RatePerSec = 0 }, "--rate-per-sec"},
+		{"bad expires", func(o *campaignOptions) { o.Expires = "not-rfc3339" }, "--expires"},
+		{"bad only-user-id", func(o *campaignOptions) { o.OnlyUserID = "not-a-uuid" }, "--only-user-id"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			o := defaultOpts("camp-ok", false)
+			tc.mutate(&o)
+			_, _, _, err := validateOptions(o)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.want)
+		})
+	}
+}
+
+func TestClassifySendErrorAndLabels(t *testing.T) {
+	assert.Equal(t, "delivery_not_configured", classifySendError(email.ErrDeliveryNotConfigured))
+	assert.Equal(t, "smtp_send_failed", classifySendError(errors.New("550 rejected")))
+
+	assert.Equal(t, "Hypersonic (Mach 1)", planDisplayLabel(redemption.PlanHypersonicMach1))
+	assert.Equal(t, "Wing", planDisplayLabel(redemption.PlanWing))
+	assert.Equal(t, "Supersonic", planDisplayLabel(redemption.PlanSupersonic))
+	assert.Equal(t, "custom_plan", planDisplayLabel("custom_plan"))
+
+	assert.Equal(t, "1 day", durationLabel(1))
+	assert.Equal(t, "60 days", durationLabel(60))
 }
