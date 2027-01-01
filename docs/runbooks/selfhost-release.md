@@ -223,6 +223,10 @@ root rights:
 
 - The update from v0.7.2 with its data kept: the first `up` took about 8 minutes.
 - Three repeated `up` runs with nothing changed: about 11 minutes each.
+- The backup key set up and confirmed, and an encrypted backup made and read back.
+- A restore of that backup on the same server (about 6 minutes), then `up`. An account
+  added after the backup was gone, and the older account could still sign in.
+- `stop`, then `up` (about 8 minutes).
 
 Builds from just before the release also passed there: calls with two Linux desktop
 apps, directly over UDP and through the TURN relay over TCP 3478 and TLS 5349, and a
