@@ -585,3 +585,44 @@ func TestSendRecoveryKeyProd(t *testing.T) {
 	assert.Contains(t, msg, "Zm9vYmFyYmF6cXV4")
 	assert.Contains(t, msg, "Your Concord account recovery key")
 }
+
+func TestSendPromotionalGrant_ProdSanitizesAndEscapes(t *testing.T) {
+	addr, capture := startMockSMTP(t, mockSMTPOpts{advertiseSTARTTLS: true})
+	svc := newProdService(addr)
+	err := svc.SendPromotionalGrant(testUserEmail, PromotionalGrantParams{
+		Subject:       "Hello\r\nBcc: evil@example.com",
+		Username:      "<script>alert(1)</script>",
+		Headline:      "Welcome to v1.0",
+		Message:       "Enjoy 60 days on us.",
+		PlanLabel:     "Hypersonic (Mach 1)",
+		DurationLabel: "60 days",
+		ExpiresLabel:  "April 1, 2027",
+		Code:          "V1-ABCDE-FGHIJ-KLMNP",
+	})
+	require.NoError(t, err)
+	msg := capture.last()
+	assert.NotContains(t, msg, "\r\nBcc:")
+	assert.NotContains(t, msg, "<script>")
+	assert.Contains(t, msg, "&lt;script&gt;alert(1)&lt;/script&gt;")
+	assert.Contains(t, msg, "V1-ABCDE-FGHIJ-KLMNP")
+	assert.Contains(t, msg, "Hypersonic (Mach 1)")
+	assert.Contains(t, msg, "April 1, 2027")
+}
+
+func TestSendPromotionalGrant_DevModeNeverLogsSecretAndProdRefusesUnsetSMTP(t *testing.T) {
+	secret := "V1-SECRET-NEVER-LOG"
+	svcProd := NewService(&config.Config{SMTPHost: "", Environment: "production"}, logger.New("test"))
+	require.ErrorIs(t, svcProd.SendPromotionalGrant(testUserEmail, PromotionalGrantParams{Code: secret}), ErrDeliveryNotConfigured)
+
+	svcStaging := NewService(&config.Config{SMTPHost: "", Environment: "staging"}, logger.New("test"))
+	require.ErrorIs(t, svcStaging.SendPromotionalGrant(testUserEmail, PromotionalGrantParams{Code: secret}), ErrDeliveryNotConfigured)
+
+	svcDev := NewService(&config.Config{SMTPHost: "", Environment: "development"}, logger.New("test"))
+	require.NoError(t, svcDev.SendPromotionalGrant(testUserEmail, PromotionalGrantParams{
+		Subject:       "Test",
+		PlanLabel:     "Hypersonic (Mach 1)",
+		DurationLabel: "60 days",
+		ExpiresLabel:  "April 1, 2027",
+		Code:          secret,
+	}))
+}

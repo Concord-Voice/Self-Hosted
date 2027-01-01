@@ -28,6 +28,20 @@ var recoveryTmpl = template.Must(template.ParseFS(templateFS, "templates/recover
 var recoveryKeyTmpl = template.Must(template.ParseFS(templateFS, "templates/recovery_key.html"))
 var ownershipTransferTmpl = template.Must(template.ParseFS(templateFS, "templates/ownership_transfer.html"))
 var accountErasureConfirmationTmpl = template.Must(template.ParseFS(templateFS, "templates/account_erasure_confirmation.html"))
+var promotionalGrantTmpl = template.Must(template.ParseFS(templateFS, "templates/promotional_grant.html"))
+
+// PromotionalGrantParams holds the rendered content for a promotional
+// redemption-code email. Code is secret-bearing and is never logged.
+type PromotionalGrantParams struct {
+	Subject       string
+	Username      string
+	Headline      string
+	Message       string
+	PlanLabel     string
+	DurationLabel string
+	ExpiresLabel  string
+	Code          string
+}
 
 const (
 	errInvalidFromAddr = "invalid from address: %w"
@@ -319,6 +333,36 @@ func (s *Service) SendOwnershipTransferNotification(to, serverName, newOwnerUser
 		"NewOwnerUsername": safeNewOwner,
 		"ReversalToken":    reversalToken,
 	})
+}
+
+// SendPromotionalGrant sends a single-use promotional redemption code email.
+// The code is secret-bearing, so unlike verification codes it is never logged
+// even in development or test mode.
+func (s *Service) SendPromotionalGrant(to string, p PromotionalGrantParams) error {
+	safeSubject := stripControlChars(p.Subject)
+	safe := PromotionalGrantParams{
+		Subject:       safeSubject,
+		Username:      stripControlChars(p.Username),
+		Headline:      stripControlChars(p.Headline),
+		Message:       p.Message,
+		PlanLabel:     stripControlChars(p.PlanLabel),
+		DurationLabel: stripControlChars(p.DurationLabel),
+		ExpiresLabel:  stripControlChars(p.ExpiresLabel),
+		Code:          stripControlChars(p.Code),
+	}
+	if s.devMode {
+		if !s.logCodes {
+			return ErrDeliveryNotConfigured
+		}
+		s.log.Info("DEV MODE — promotional grant email",
+			"to", to,
+			"plan", safe.PlanLabel,
+			"duration", safe.DurationLabel,
+			"expires", safe.ExpiresLabel,
+		)
+		return nil
+	}
+	return s.sendTemplatedEmail(to, safeSubject, promotionalGrantTmpl, safe)
 }
 
 // IsDevMode returns true when the service is operating without a real SMTP server.
