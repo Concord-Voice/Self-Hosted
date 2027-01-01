@@ -151,8 +151,8 @@ func validateConnectionVaultRequest(req connectionVaultRequest) (normalizedConne
 		return normalizedConnectionVaultRequest{}, err
 	}
 	if req.ExpectedVersion == nil || *req.ExpectedVersion < 0 ||
-		*req.ExpectedVersion > connectionVaultMaxVersion {
-		return normalizedConnectionVaultRequest{}, errors.New("expected_version must be nonnegative")
+		*req.ExpectedVersion >= connectionVaultMaxVersion {
+		return normalizedConnectionVaultRequest{}, errors.New("expected_version must be nonnegative and below max version")
 	}
 	return normalizedConnectionVaultRequest{
 		EncryptedData:   *req.EncryptedData,
@@ -248,7 +248,12 @@ func (h *Handler) DeleteConnectionVault(c *gin.Context) {
 		return
 	}
 
-	expectedVersion, err := parseDeleteExpectedVersion(c.Query("expected_version"))
+	expectedVersionValues := c.Request.URL.Query()["expected_version"]
+	if len(expectedVersionValues) != 1 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid connection vault delete request"})
+		return
+	}
+	expectedVersion, err := parseDeleteExpectedVersion(expectedVersionValues[0])
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid connection vault delete request"})
 		return
@@ -309,7 +314,10 @@ func (h *Handler) writeConnectionVault(
 	}()
 
 	if err := guardLinkPreviewPolicyWriter(ctx, tx, userID, tokenEpoch); err != nil {
-		return 0, err
+		if errors.Is(err, credepoch.ErrEpochMismatch) {
+			return 0, err
+		}
+		return 0, connectionVaultOperation("guard_writer", err)
 	}
 
 	currentVersion, err := readConnectionVaultVersion(ctx, tx, userID)
@@ -360,7 +368,10 @@ func (h *Handler) deleteConnectionVault(
 	}()
 
 	if err := guardLinkPreviewPolicyWriter(ctx, tx, userID, tokenEpoch); err != nil {
-		return err
+		if errors.Is(err, credepoch.ErrEpochMismatch) {
+			return err
+		}
+		return connectionVaultOperation("guard_writer", err)
 	}
 
 	currentVersion, err := readConnectionVaultVersion(ctx, tx, userID)

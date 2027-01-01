@@ -27745,6 +27745,8 @@ paths:
                       updated_at:
                         type: string
                         format: date-time
+        '401':
+          $ref: '#/components/responses/Unauthorized'
         '403':
           description: Unavailable on self-hosted instances
           content:
@@ -27779,6 +27781,7 @@ paths:
                 expected_version:
                   type: integer
                   minimum: 0
+                  maximum: 2147483646
       responses:
         '200':
           description: Connection vault stored
@@ -27838,6 +27841,7 @@ paths:
         schema:
           type: integer
           minimum: 1
+          maximum: 2147483647
       responses:
         '200':
           description: Connection vault deleted
@@ -33052,10 +33056,11 @@ components:
         sync_domains:
           description: 'Atomic compare-and-swap rotation of the password-derived
             sync domains. The original three sub-fields are required when this
-            object is present. link_preview_policy is optional only while its row
-            is absent; once present, an older client that omits it receives 409
-            client_update_required rather than changing the password and leaving
-            policy ciphertext under the old key. Every submitted domain is
+            object is present. link_preview_policy and connection_vault are
+            optional only while their respective rows are absent; once present,
+            an older client that omits either receives 409 client_update_required
+            rather than changing the password and leaving ciphertext under the
+            old key. Every submitted domain is
             verified and rotated in the same transaction as the password, key
             material, presence-exception ciphertext, and refresh-token revocation.'
           allOf:
@@ -33069,6 +33074,8 @@ components:
       properties:
         link_preview_policy:
           $ref: '#/components/schemas/LinkPreviewPolicyDomainRotation'
+        connection_vault:
+          $ref: '#/components/schemas/ChangePasswordDomainRotation'
         preferences:
           $ref: '#/components/schemas/ChangePasswordDomainRotation'
         saved_gifs:
@@ -33238,6 +33245,9 @@ components:
           - friend_organization
           properties:
             link_preview_policy:
+              type: integer
+              minimum: 0
+            connection_vault:
               type: integer
               minimum: 0
             preferences:

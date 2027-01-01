@@ -37,6 +37,14 @@ func TestConnectionVaultCiphertextValidation(t *testing.T) {
 		{"wrong prefix", "m1:" + base64.StdEncoding.EncodeToString(make([]byte, 32))},
 		{"newline inside payload", valid + "\n"},
 		{"invalid base64", "b1:!!!not-base64!!!"},
+		{"non-canonical base64", func() string {
+			raw := make([]byte, 29)
+			enc := []byte(base64.StdEncoding.EncodeToString(raw))
+			// Flip an unused trailing bit before '=' padding so DecodeString accepts it
+			// while canonical EncodeToString differs.
+			enc[len(enc)-2] = 'B'
+			return connectionVaultEnvelopePrefix + string(enc)
+		}()},
 		{"too short ciphertext", "b1:" + base64.StdEncoding.EncodeToString(make([]byte, 27))},
 		{"oversize", "b1:" + strings.Repeat("A", connectionVaultMaxEncryptedDataBytes)},
 	}
@@ -89,6 +97,15 @@ func TestConnectionVaultRequestDecodeAndValidate(t *testing.T) {
 
 	t.Run("negative expected_version rejected", func(t *testing.T) {
 		v := -1
+		_, err := validateConnectionVaultRequest(connectionVaultRequest{
+			EncryptedData:   &valid,
+			ExpectedVersion: &v,
+		})
+		assert.Error(t, err)
+	})
+
+	t.Run("max expected_version rejected on PUT to avoid overflow", func(t *testing.T) {
+		v := connectionVaultMaxVersion
 		_, err := validateConnectionVaultRequest(connectionVaultRequest{
 			EncryptedData:   &valid,
 			ExpectedVersion: &v,

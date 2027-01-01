@@ -20,13 +20,13 @@ overwrites or accidental upload to third-party servers.
    - One opaque encrypted row per CVNet user: `(user_id, encrypted_data, version, updated_at)`.
    - `user_id` cascades on account deletion.
    - No plaintext connection indexes, hostnames, labels, or connection counts are stored.
-   - Advertised via `capabilities.connectionVaultSync` (`true` on `saas`, `false` on `self_hosted`).
+   - Advertised via `capabilities.connectionVaultSync` and `features.connectionVaultSync` (`true` on `saas`, `false` on `self-hosted`).
    - All three endpoints (`GET`, `PUT`, `DELETE /api/v1/users/me/connection-vault`) return `403 connection_vault_unavailable` on self-hosted instances.
 
 2. **Authenticated envelope and fixed-bucket padding:**
-   - Ciphertext uses the ADR-0051 `b1:` envelope format (`AES-256-GCM`, 12-byte random IV, 16-byte authentication tag, canonical single-line base64, max `196,608` bytes).
-   - Client binds `(serviceUuid, userId, "connection_vault", 1)` in AES-256-GCM AAD so ciphertext cannot be replayed across accounts, services, or schema versions.
-   - Clients pad serialized descriptor snapshots into fixed size buckets (`4 / 16 / 64 / 128 KiB`) before encryption to reduce connection-count leakage.
+   - Ciphertext uses the ADR-0051 `b1:` envelope format (`AES-256-GCM`, 12-byte random IV, 16-byte authentication tag, canonical single-line base64, max `196,608` bytes). The server validates the `b1:` prefix, canonical single-line base64, minimum 28 decoded bytes, and max `196,608` bytes.
+   - Client-enforced: binds `(serviceUuid, userId, "connection_vault", 1)` in AES-256-GCM AAD so ciphertext cannot be replayed across accounts, services, or schema versions.
+   - Client-enforced: pads serialized descriptor snapshots into fixed size buckets (`4 / 16 / 64 / 128 KiB`) before encryption to reduce connection-count leakage.
 
 3. **Optimistic CAS and conflict-safe removal:**
    - `PUT /api/v1/users/me/connection-vault` requires `expected_version` (`0` for create, `>0` for update) under `loginfamily` writer barrier and credential-epoch checks. Mismatches return `409 version_conflict` with `current_version`.
