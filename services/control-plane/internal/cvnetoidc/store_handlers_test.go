@@ -558,3 +558,190 @@ func TestHandlers_RedisUnavailablePaths(t *testing.T) {
 		"consent_ticket": "any-ticket", "approved": true,
 	}).Code)
 }
+
+func TestHandlers_AllowEmailClaimFalse_NarrowsScopeAndOmitsEmail(t *testing.T) {
+	db, _, _, store, h := newTestOIDCEnv(t)
+	ctx := context.Background()
+
+	_, err := store.RotateKey(ctx)
+	require.NoError(t, err)
+
+	client, err := store.RegisterClient(ctx, RegisterClientInput{
+		PublicServiceID: uuid.New(),
+		DisplayName:     "Default No-Email RP",
+		ServiceOrigin:   "https://rp-noemail.example",
+		RedirectPolicy:  RedirectPolicyLoopbackOnly,
+		AllowEmailClaim: false,
+		CreatedBy:       "test",
+	})
+	require.NoError(t, err)
+
+	// Seed a user with a verified non-empty email to prove omission is driven by AllowEmailClaim=false.
+	userID := seedTestUser(t, db, "alice-handler@cvnet.example", "alice_handler", true, false)
+	sessionID := uuid.NewString()
+	redirectURI := "http://127.0.0.1:43210/oauth/callback"
+	r := newAuthedOIDCRouter(h, userID, sessionID)
+
+	jwksW := httptest.NewRecorder()
+	r.ServeHTTP(jwksW, httptest.NewRequest(http.MethodGet, "/jwks", nil))
+	require.Equal(t, http.StatusOK, jwksW.Code)
+	var jwks jose.JSONWebKeySet
+	require.NoError(t, json.Unmarshal(jwksW.Body.Bytes(), &jwks))
+	require.Len(t, jwks.Keys, 1)
+
+	makePreviewReq := func(scope, challenge string) map[string]any {
+		return map[string]any{
+			"client_id":             client.ClientID,
+			"redirect_uri":          redirectURI,
+			"response_type":         "code",
+			"scope":                 scope,
+			"state":                 "state-1",
+			"nonce":                 strings.Repeat("n", 43),
+			"code_challenge":        challenge,
+			"code_challenge_method": "S256",
+		}
+	}
+
+	exchangeCodeForToken := func(code, verifier string) map[string]any {
+		form := url.Values{
+			"grant_type":    {"authorization_code"},
+			"code":          {code},
+			"client_id":     {client.ClientID},
+			"redirect_uri":  {redirectURI},
+			"code_verifier": {verifier},
+		}
+		tw := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/token", strings.NewReader(form.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		r.ServeHTTP(tw, req)
+		require.Equal(t, http.StatusOK, tw.Code, "POST /token must succeed: %s", tw.Body.String())
+		var tokResp map[string]any
+		require.NoError(t, json.Unmarshal(tw.Body.Bytes(), &tokResp))
+		return tokResp
+	}
+
+	verifyAndDecodeIDToken := func(idToken string) map[string]any {
+		parsed, pErr := jose.ParseSignedCompact(idToken, []jose.SignatureAlgorithm{jose.ES384})
+		require.NoError(t, pErr, "id_token must parse as ES384 compact JWS")
+		payload, vErr := parsed.Verify(&jwks.Keys[0])
+		require.NoError(t, vErr, "id_token ES384 signature must verify against OP JWKS")
+		var claims map[string]any
+		require.NoError(t, json.Unmarshal(payload, &claims))
+		return claims
+	}
+
+	// 1. AllowEmailClaim=false with scope="openid email" narrows granted_scopes to ["openid"] and omits email.
+	verifier1, challenge1 := makeTestPKCEPair()
+	w := doJSONRequest(r, http.MethodPost, "/authorize/preview", makePreviewReq("openid email", challenge1))
+	var prev1 map[string]any
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &prev1))
+	require.Equal(t, http.StatusOK, w.Code,
+		"AuthorizePreview must accept scope=\"openid email\" and narrow granted_scopes when AllowEmailClaim=false; got %d (%v)", w.Code, prev1)
+	assert.Equal(t, []any{"openid"}, prev1["granted_scopes"],
+		"AuthorizePreview granted_scopes must be narrowed to [\"openid\"] when AllowEmailClaim=false")
+	sharedClaims1, ok := prev1["shared_claims"].(map[string]any)
+	require.True(t, ok, "AuthorizePreview response must contain shared_claims object")
+	emailVal1, hasEmailKey1 := sharedClaims1["email"]
+	assert.True(t, hasEmailKey1, "AuthorizePreview shared_claims must contain key \"email\" when AllowEmailClaim=false")
+	assert.Nil(t, emailVal1, "AuthorizePreview shared_claims.email must be JSON null when AllowEmailClaim=false")
+
+	w = doJSONRequest(r, http.MethodPost, "/authorize", map[string]any{
+		"consent_ticket": mustStringField(t, prev1, "consent_ticket"), "approved": true,
+	})
+	require.Equal(t, http.StatusOK, w.Code, "Authorize must approve narrowed consent_ticket: %s", w.Body.String())
+	var auth1 map[string]any
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &auth1))
+
+	tok1 := exchangeCodeForToken(mustStringField(t, auth1, "code"), verifier1)
+	assert.Equal(t, "openid", mustStringField(t, tok1, "scope"),
+		"Token response scope must be \"openid\" when AllowEmailClaim=false")
+	claims1 := verifyAndDecodeIDToken(mustStringField(t, tok1, "id_token"))
+	_, hasEmail1 := claims1["email"]
+	_, hasVerified1 := claims1["email_verified"]
+	assert.False(t, hasEmail1, "ID token must omit \"email\" claim when AllowEmailClaim=false")
+	assert.False(t, hasVerified1, "ID token must omit \"email_verified\" claim when AllowEmailClaim=false")
+
+	// 2. Unknown/invalid scopes still return 400 {"error":"invalid_scope"} when AllowEmailClaim=false.
+	for _, badScope := range []string{"openid email profile", "openid profile", "email"} {
+		t.Run("invalid_scope_"+strings.ReplaceAll(badScope, " ", "_"), func(t *testing.T) {
+			_, ch := makeTestPKCEPair()
+			bw := doJSONRequest(r, http.MethodPost, "/authorize/preview", makePreviewReq(badScope, ch))
+			assert.Equal(t, http.StatusBadRequest, bw.Code,
+				"unknown or invalid scope %q must return 400 when AllowEmailClaim=false", badScope)
+			var errResp map[string]any
+			require.NoError(t, json.Unmarshal(bw.Body.Bytes(), &errResp))
+			assert.Equal(t, "invalid_scope", errResp["error"],
+				"unknown or invalid scope %q must return error=invalid_scope when AllowEmailClaim=false", badScope)
+		})
+	}
+
+	// 3. Mid-flight TOCTOU false -> true between AuthorizePreview and Token:
+	// email scope was not granted at preview, so ID token must still omit email/email_verified.
+	verifier2, challenge2 := makeTestPKCEPair()
+	w = doJSONRequest(r, http.MethodPost, "/authorize/preview", makePreviewReq("openid email", challenge2))
+	require.Equal(t, http.StatusOK, w.Code,
+		"TOCTOU false->true: AuthorizePreview must narrow scope=\"openid email\" when AllowEmailClaim=false: %s", w.Body.String())
+	var prev2 map[string]any
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &prev2))
+	assert.Equal(t, []any{"openid"}, prev2["granted_scopes"],
+		"TOCTOU false->true: AuthorizePreview must grant only [\"openid\"]")
+
+	allowTrue := true
+	_, err = store.UpdateClient(ctx, UpdateClientInput{
+		ClientID:        client.ClientID,
+		AllowEmailClaim: &allowTrue,
+	})
+	require.NoError(t, err)
+
+	w = doJSONRequest(r, http.MethodPost, "/authorize", map[string]any{
+		"consent_ticket": mustStringField(t, prev2, "consent_ticket"), "approved": true,
+	})
+	require.Equal(t, http.StatusOK, w.Code)
+	var auth2 map[string]any
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &auth2))
+
+	tok2 := exchangeCodeForToken(mustStringField(t, auth2, "code"), verifier2)
+	assert.Equal(t, "openid", mustStringField(t, tok2, "scope"),
+		"TOCTOU false->true: Token scope must remain \"openid\" as granted at AuthorizePreview")
+	claims2 := verifyAndDecodeIDToken(mustStringField(t, tok2, "id_token"))
+	_, hasEmail2 := claims2["email"]
+	_, hasVerified2 := claims2["email_verified"]
+	assert.False(t, hasEmail2,
+		"TOCTOU false->true: ID token must omit \"email\" when email scope was not granted at AuthorizePreview")
+	assert.False(t, hasVerified2,
+		"TOCTOU false->true: ID token must omit \"email_verified\" when email scope was not granted at AuthorizePreview")
+
+	// 4. Mid-flight TOCTOU true -> false between AuthorizePreview and Token:
+	// mintTokenResponseIDToken re-checks client.AllowEmailClaim, so ID token omits email/email_verified.
+	verifier3, challenge3 := makeTestPKCEPair()
+	w = doJSONRequest(r, http.MethodPost, "/authorize/preview", makePreviewReq("openid email", challenge3))
+	require.Equal(t, http.StatusOK, w.Code,
+		"TOCTOU true->false: AuthorizePreview with AllowEmailClaim=true must succeed: %s", w.Body.String())
+	var prev3 map[string]any
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &prev3))
+	assert.Equal(t, []any{"openid", "email"}, prev3["granted_scopes"],
+		"TOCTOU true->false: AuthorizePreview with AllowEmailClaim=true must grant [\"openid\", \"email\"]")
+
+	w = doJSONRequest(r, http.MethodPost, "/authorize", map[string]any{
+		"consent_ticket": mustStringField(t, prev3, "consent_ticket"), "approved": true,
+	})
+	require.Equal(t, http.StatusOK, w.Code)
+	var auth3 map[string]any
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &auth3))
+
+	allowFalse := false
+	_, err = store.UpdateClient(ctx, UpdateClientInput{
+		ClientID:        client.ClientID,
+		AllowEmailClaim: &allowFalse,
+	})
+	require.NoError(t, err)
+
+	tok3 := exchangeCodeForToken(mustStringField(t, auth3, "code"), verifier3)
+	claims3 := verifyAndDecodeIDToken(mustStringField(t, tok3, "id_token"))
+	_, hasEmail3 := claims3["email"]
+	_, hasVerified3 := claims3["email_verified"]
+	assert.False(t, hasEmail3,
+		"TOCTOU true->false: ID token must omit \"email\" because mintTokenResponseIDToken re-checks client.AllowEmailClaim")
+	assert.False(t, hasVerified3,
+		"TOCTOU true->false: ID token must omit \"email_verified\" because mintTokenResponseIDToken re-checks client.AllowEmailClaim")
+}

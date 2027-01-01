@@ -20,6 +20,7 @@ import (
 
 	"github.com/alicebob/miniredis/v2"
 	"github.com/gin-gonic/gin"
+	jose "github.com/go-jose/go-jose/v4"
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
@@ -490,4 +491,343 @@ func TestCVNetSSO_EndToEndTwoServicesRotationReplayAndPolicies(t *testing.T) {
 	rpA.ServeHTTP(w, req)
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	assert.Contains(t, w.Body.String(), `"access_token"`)
+}
+
+func TestCVNetSSO_DefaultClientAllowEmailFalse_OptionalAndRequiredPolicy(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	db, cleanup := testdb.SetupTestDB(t)
+	t.Cleanup(cleanup)
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = rdb.Close() })
+
+	ctx := context.Background()
+	const kekHex = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f" // pragma: allowlist secret
+	masterSecret, err := hex.DecodeString("202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f")
+	require.NoError(t, err)
+	ring, err := cvnetoidc.ParseKeyring(kekHex, 1, "")
+	require.NoError(t, err)
+	store := cvnetoidc.NewStore(db, ring)
+	_, err = store.RotateKey(ctx)
+	require.NoError(t, err)
+
+	// Seed an OP user with a verified, non-empty email so email omission is proven
+	// to come from client policy rather than missing user email.
+	var cvnetUserID string
+	err = db.QueryRowContext(ctx, `
+		INSERT INTO users (email, username, password_hash, email_verified, setup_completed_at)
+		VALUES ('alice-default@cvnet.example', 'alice_default_op', 'hash', TRUE, NOW())
+		RETURNING id::text`,
+	).Scan(&cvnetUserID)
+	require.NoError(t, err)
+
+	// Default client registration leaves AllowEmailClaim=false.
+	client, err := store.RegisterClient(ctx, cvnetoidc.RegisterClientInput{
+		PublicServiceID: uuid.New(),
+		DisplayName:     "Default RP Service",
+		ServiceOrigin:   "https://default-rp.example",
+		RedirectPolicy:  cvnetoidc.RedirectPolicyLoopbackOnly,
+		AllowEmailClaim: false,
+		CreatedBy:       "test",
+	})
+	require.NoError(t, err)
+	require.False(t, client.AllowEmailClaim, "default registered client must have AllowEmailClaim=false")
+
+	opRouter := gin.New()
+	opSrv := httptest.NewServer(opRouter)
+	defer opSrv.Close()
+
+	issuer := opSrv.URL + "/api/v1/oidc"
+	opHandler := cvnetoidc.NewHandler(cvnetoidc.HandlerDeps{
+		Enabled:               true,
+		Issuer:                issuer,
+		AuthorizationEndpoint: opSrv.URL + "/oidc/authorize",
+		PairwiseSecret:        masterSecret,
+		Store:                 store,
+		DB:                    db,
+		Redis:                 rdb,
+	})
+	cvnetSessionID := uuid.NewString()
+	authInject := func(c *gin.Context) {
+		c.Set("user_id", cvnetUserID)
+		c.Set("session_id", cvnetSessionID)
+		c.Next()
+	}
+	opRouter.GET("/api/v1/oidc/.well-known/openid-configuration", opHandler.Discovery)
+	opRouter.GET("/api/v1/oidc/jwks", opHandler.JWKS)
+	opRouter.POST("/api/v1/oidc/token", opHandler.Token)
+	opRouter.POST("/api/v1/oidc/authorize/preview", authInject, opHandler.AuthorizePreview)
+	opRouter.POST("/api/v1/oidc/authorize", authInject, opHandler.Authorize)
+
+	srvID, err := database.EnsureServerIdentity(ctx, db, "")
+	require.NoError(t, err)
+	inviteSvc := serviceinvites.NewService(db, srvID.PublicServiceID)
+	pubKeyB64 := generateTestRSAPubKeyB64(t)
+	wrappedB64 := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{1}, 64))
+	saltB64 := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{2}, 32))
+
+	newRPRouter := func(emailPolicy string) *gin.Engine {
+		prov, pErr := oauth.NewCVNetProvider(oauth.CVNetConfig{
+			Issuer:                 issuer,
+			ClientID:               client.ClientID,
+			AllowInsecureHTTPInDev: true,
+			AllowLoopbackInTest:    true,
+			HTTPClient:             opSrv.Client(),
+		})
+		require.NoError(t, pErr)
+		reg := oauth.NewRegistry()
+		reg.Register(prov)
+		h := oauth.NewHandler(oauth.HandlerDeps{
+			Registry:       reg,
+			Redis:          rdb,
+			DB:             db,
+			AuthHandler:    &fakeE2EAuthAdapter{db: db},
+			ServiceInvites: inviteSvc,
+			SelfHosted:     true,
+			EmailPolicy:    emailPolicy,
+			AgePolicy:      config.AgePolicyDisabled,
+		})
+		r := gin.New()
+		r.POST("/sso/:provider/initiate", h.InitiateWithBody)
+		r.POST("/sso/:provider/session", h.ProviderSession)
+		r.POST("/sso/:provider/complete-registration", h.CompleteRegistration)
+		return r
+	}
+
+	jwksResp, err := opSrv.Client().Get(opSrv.URL + "/api/v1/oidc/jwks")
+	require.NoError(t, err)
+	defer func() { _ = jwksResp.Body.Close() }()
+	require.Equal(t, http.StatusOK, jwksResp.StatusCode)
+	var jwks jose.JSONWebKeySet
+	require.NoError(t, json.NewDecoder(jwksResp.Body).Decode(&jwks))
+	require.Len(t, jwks.Keys, 1)
+
+	runNarrowedOPFlow := func(redirectURI, requestedScope, state, nonce, challenge, verifier string) string {
+		prevBody, mErr := json.Marshal(map[string]any{
+			"client_id":             client.ClientID,
+			"redirect_uri":          redirectURI,
+			"response_type":         "code",
+			"scope":                 requestedScope,
+			"state":                 state,
+			"nonce":                 nonce,
+			"code_challenge":        challenge,
+			"code_challenge_method": "S256",
+		})
+		require.NoError(t, mErr)
+		prevResp, pErr := opSrv.Client().Post(opSrv.URL+"/api/v1/oidc/authorize/preview", "application/json", bytes.NewReader(prevBody))
+		require.NoError(t, pErr)
+		defer func() { _ = prevResp.Body.Close() }()
+		var prevRaw map[string]any
+		require.NoError(t, json.NewDecoder(prevResp.Body).Decode(&prevRaw))
+		require.Equal(t, http.StatusOK, prevResp.StatusCode,
+			"OP AuthorizePreview must narrow scope=%q when client AllowEmailClaim=false instead of rejecting with %v", requestedScope, prevRaw)
+		assert.Equal(t, []any{"openid"}, prevRaw["granted_scopes"],
+			"OP AuthorizePreview granted_scopes must be narrowed to [\"openid\"] when client AllowEmailClaim=false")
+		sharedClaims, ok := prevRaw["shared_claims"].(map[string]any)
+		require.True(t, ok, "OP AuthorizePreview response must include shared_claims object")
+		emailVal, hasEmailKey := sharedClaims["email"]
+		assert.True(t, hasEmailKey, "OP AuthorizePreview shared_claims must contain key \"email\" when client AllowEmailClaim=false")
+		assert.Nil(t, emailVal, "OP AuthorizePreview shared_claims.email must be JSON null when client AllowEmailClaim=false")
+
+		ticket, ok := prevRaw["consent_ticket"].(string)
+		require.True(t, ok, "OP AuthorizePreview must return consent_ticket")
+
+		authBody, mErr := json.Marshal(map[string]any{"consent_ticket": ticket, "approved": true})
+		require.NoError(t, mErr)
+		authResp, aErr := opSrv.Client().Post(opSrv.URL+"/api/v1/oidc/authorize", "application/json", bytes.NewReader(authBody))
+		require.NoError(t, aErr)
+		defer func() { _ = authResp.Body.Close() }()
+		require.Equal(t, http.StatusOK, authResp.StatusCode, "OP Authorize must approve narrowed consent_ticket")
+		var authOut struct {
+			Code string `json:"code"`
+		}
+		require.NoError(t, json.NewDecoder(authResp.Body).Decode(&authOut))
+		require.NotEmpty(t, authOut.Code, "OP Authorize must return authorization code")
+
+		form := url.Values{}
+		form.Set("grant_type", "authorization_code")
+		form.Set("code", authOut.Code)
+		form.Set("client_id", client.ClientID)
+		form.Set("redirect_uri", redirectURI)
+		form.Set("code_verifier", verifier)
+		tokResp, tErr := opSrv.Client().PostForm(opSrv.URL+"/api/v1/oidc/token", form)
+		require.NoError(t, tErr)
+		defer func() { _ = tokResp.Body.Close() }()
+		require.Equal(t, http.StatusOK, tokResp.StatusCode, "OP Token must succeed with narrowed scope")
+		var tokOut struct {
+			Scope   string `json:"scope"`
+			IDToken string `json:"id_token"`
+		}
+		require.NoError(t, json.NewDecoder(tokResp.Body).Decode(&tokOut))
+		assert.Equal(t, "openid", tokOut.Scope, "OP Token response scope must be \"openid\" when client AllowEmailClaim=false")
+		require.NotEmpty(t, tokOut.IDToken, "OP Token must return id_token")
+
+		parsed, jErr := jose.ParseSignedCompact(tokOut.IDToken, []jose.SignatureAlgorithm{jose.ES384})
+		require.NoError(t, jErr, "id_token must parse as ES384 compact JWS")
+		payload, vErr := parsed.Verify(&jwks.Keys[0])
+		require.NoError(t, vErr, "id_token ES384 signature must verify against OP JWKS")
+		var claims map[string]any
+		require.NoError(t, json.Unmarshal(payload, &claims))
+		_, hasEmailClaim := claims["email"]
+		_, hasVerifiedClaim := claims["email_verified"]
+		assert.False(t, hasEmailClaim, "ES384 id_token payload must omit \"email\" claim when client AllowEmailClaim=false")
+		assert.False(t, hasVerifiedClaim, "ES384 id_token payload must omit \"email_verified\" claim when client AllowEmailClaim=false")
+
+		return tokOut.IDToken
+	}
+
+	// Flow 1: EMAIL_POLICY=optional (self-hosted default).
+	rpOptional := newRPRouter(config.EmailPolicyOptional)
+	inv, err := inviteSvc.Issue(ctx, serviceinvites.IssueRequest{
+		Kind: serviceinvites.KindMember, TTL: time.Hour, Actor: serviceinvites.Actor{Via: serviceinvites.ViaCLI},
+	})
+	require.NoError(t, err)
+	ver1, chal1 := makePKCEPair()
+	bind1 := makeBindingHeader()
+	redirectURI1 := "http://127.0.0.1:43210/oauth/callback"
+	initBody1, err := json.Marshal(map[string]any{
+		"intent": "create", "redirect_uri": redirectURI1,
+		"code_challenge": chal1, "service_invite_code": inv.Code,
+	})
+	require.NoError(t, err)
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/sso/cvnet/initiate", bytes.NewReader(initBody1))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Concord-SSO-Client-Binding", bind1)
+	rpOptional.ServeHTTP(w, req)
+	require.Equal(t, http.StatusOK, w.Code, "RP initiate under EMAIL_POLICY=optional must succeed: %s", w.Body.String())
+	var init1 struct {
+		State string `json:"state"`
+		Nonce string `json:"nonce"`
+		Scope string `json:"scope"`
+	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &init1))
+	assert.Equal(t, "openid email", init1.Scope, "RP initiate under EMAIL_POLICY=optional must request \"openid email\"")
+
+	idTok1 := runNarrowedOPFlow(redirectURI1, init1.Scope, init1.State, init1.Nonce, chal1, ver1)
+
+	sessBody1, err := json.Marshal(map[string]any{"id_token": idTok1, "state": init1.State})
+	require.NoError(t, err)
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/sso/cvnet/session", bytes.NewReader(sessBody1))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Concord-SSO-Client-Binding", bind1)
+	rpOptional.ServeHTTP(w, req)
+	require.Equal(t, http.StatusOK, w.Code, "RP session under EMAIL_POLICY=optional must succeed without email claim: %s", w.Body.String())
+	var sess1 struct {
+		SSOToken string `json:"sso_token"`
+		Email    string `json:"email"`
+	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &sess1))
+	assert.Empty(t, sess1.Email, "RP session email must be empty when client AllowEmailClaim=false")
+	require.NotEmpty(t, sess1.SSOToken, "RP session must return sso_token for new user registration")
+
+	regBody, err := json.Marshal(map[string]any{
+		"sso_token":           sess1.SSOToken,
+		"username":            "alice_default_client",
+		"password":            "ValidP@ssw0rd123!",
+		"wrapped_private_key": wrappedB64,
+		"key_derivation_salt": saltB64,
+		"public_key":          pubKeyB64,
+		"terms_accepted":      true,
+		"privacy_accepted":    true,
+	})
+	require.NoError(t, err)
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/sso/cvnet/complete-registration", bytes.NewReader(regBody))
+	req.Header.Set("Content-Type", "application/json")
+	rpOptional.ServeHTTP(w, req)
+	require.Equal(t, http.StatusCreated, w.Code, "RP complete-registration under EMAIL_POLICY=optional must succeed without email: %s", w.Body.String())
+
+	var storedEmail sql.NullString
+	var providerEmail string
+	require.NoError(t, db.QueryRowContext(ctx, `
+		SELECT u.email, s.provider_email
+		  FROM users u
+		  JOIN user_sso_identities s ON s.user_id = u.id
+		 WHERE u.username = 'alice_default_client'`,
+	).Scan(&storedEmail, &providerEmail))
+	assert.False(t, storedEmail.Valid, "users.email must be NULL when AllowEmailClaim=false and EMAIL_POLICY=optional")
+	assert.Equal(t, "", providerEmail, "user_sso_identities.provider_email must be empty string when AllowEmailClaim=false")
+
+	// Follow-on sign_in flow on the same RP resolves the existing user.
+	verSignIn, chalSignIn := makePKCEPair()
+	bindSignIn := makeBindingHeader()
+	redirectSignIn := "http://127.0.0.1:43211/oauth/callback"
+	initSignInBody, err := json.Marshal(map[string]any{
+		"intent": "sign_in", "redirect_uri": redirectSignIn, "code_challenge": chalSignIn,
+	})
+	require.NoError(t, err)
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/sso/cvnet/initiate", bytes.NewReader(initSignInBody))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Concord-SSO-Client-Binding", bindSignIn)
+	rpOptional.ServeHTTP(w, req)
+	require.Equal(t, http.StatusOK, w.Code, "RP sign_in initiate under EMAIL_POLICY=optional must succeed: %s", w.Body.String())
+	var initSignIn struct {
+		State string `json:"state"`
+		Nonce string `json:"nonce"`
+		Scope string `json:"scope"`
+	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &initSignIn))
+	assert.Equal(t, "openid email", initSignIn.Scope, "RP sign_in initiate under EMAIL_POLICY=optional must request \"openid email\"")
+
+	idTokSignIn := runNarrowedOPFlow(redirectSignIn, initSignIn.Scope, initSignIn.State, initSignIn.Nonce, chalSignIn, verSignIn)
+
+	sessSignInBody, err := json.Marshal(map[string]any{"id_token": idTokSignIn, "state": initSignIn.State})
+	require.NoError(t, err)
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/sso/cvnet/session", bytes.NewReader(sessSignInBody))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Concord-SSO-Client-Binding", bindSignIn)
+	rpOptional.ServeHTTP(w, req)
+	require.Equal(t, http.StatusOK, w.Code, "RP sign_in session under EMAIL_POLICY=optional must resolve existing user: %s", w.Body.String())
+	var signInResp map[string]any
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &signInResp))
+	accTok, hasAccTok := signInResp["access_token"].(string)
+	assert.True(t, hasAccTok && accTok != "", "RP sign_in session must return non-empty access_token for existing user")
+
+	// Flow 2: EMAIL_POLICY=required with the same AllowEmailClaim=false client fails closed at RP session.
+	rpRequired := newRPRouter(config.EmailPolicyRequired)
+	invReq, err := inviteSvc.Issue(ctx, serviceinvites.IssueRequest{
+		Kind: serviceinvites.KindMember, TTL: time.Hour, Actor: serviceinvites.Actor{Via: serviceinvites.ViaCLI},
+	})
+	require.NoError(t, err)
+	ver2, chal2 := makePKCEPair()
+	bind2 := makeBindingHeader()
+	redirectURI2 := "http://127.0.0.1:43212/oauth/callback"
+	initBody2, err := json.Marshal(map[string]any{
+		"intent": "create", "redirect_uri": redirectURI2,
+		"code_challenge": chal2, "service_invite_code": invReq.Code,
+	})
+	require.NoError(t, err)
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/sso/cvnet/initiate", bytes.NewReader(initBody2))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Concord-SSO-Client-Binding", bind2)
+	rpRequired.ServeHTTP(w, req)
+	require.Equal(t, http.StatusOK, w.Code, "RP initiate under EMAIL_POLICY=required must succeed: %s", w.Body.String())
+	var init2 struct {
+		State string `json:"state"`
+		Nonce string `json:"nonce"`
+		Scope string `json:"scope"`
+	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &init2))
+	assert.Equal(t, "openid email", init2.Scope, "RP initiate under EMAIL_POLICY=required must request \"openid email\"")
+
+	idTok2 := runNarrowedOPFlow(redirectURI2, init2.Scope, init2.State, init2.Nonce, chal2, ver2)
+
+	sessBody2, err := json.Marshal(map[string]any{"id_token": idTok2, "state": init2.State})
+	require.NoError(t, err)
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/sso/cvnet/session", bytes.NewReader(sessBody2))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Concord-SSO-Client-Binding", bind2)
+	rpRequired.ServeHTTP(w, req)
+	require.Equal(t, http.StatusForbidden, w.Code,
+		"RP session under EMAIL_POLICY=required must fail closed with 403 when client AllowEmailClaim=false omits email: %s", w.Body.String())
+	var errOut map[string]any
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &errOut))
+	assert.Equal(t, "oauth_email_unverified", errOut["error_code"],
+		"RP session under EMAIL_POLICY=required must return error_code=oauth_email_unverified when email claim is absent")
 }
