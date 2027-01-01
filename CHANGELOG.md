@@ -30,9 +30,11 @@ belongs in it, and write it if the section has none. Do not edit the
 
 ## [Prerelease]
 
+A repeated start of a self-hosted server no longer fails while voice reconnects.
+
 ### Fixed
 
-- **Updates:** Running `up` again with nothing changed could end with an error that voice "cannot self-retire", while voice kept running. `up` now gives the media plane time to reach the new control plane before it stops it.
+- **Updates:** Running `up` again with nothing changed could end with an error that voice "cannot self-retire", while voice kept running. `up` now waits up to 30 seconds for the media plane to reconnect to the new control plane before it replaces it.
 
 ## [1.0.0] - 2027-01-01
 

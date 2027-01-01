@@ -98,6 +98,14 @@ class RetirementPreflight(unittest.TestCase):
             self.preflight([False] * 10)
         self.assertEqual((self.opened, self.closed), (3, 3))
 
+    def test_other_refusals_end_at_once(self):
+        refused = unittest.mock.Mock(side_effect=containment.OperatorRefusal("no boot identity"))
+        args = types.SimpleNamespace(container_id="c", slot="media-plane", compose_project="p")
+        with unittest.mock.patch.object(containment, "ContainerObservation", refused):
+            with self.assertRaisesRegex(containment.OperatorRefusal, "no boot identity"):
+                containment.retirement_preflight(args)
+        refused.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()
