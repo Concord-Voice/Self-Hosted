@@ -21,11 +21,13 @@ import (
 // the hourly attestation counters (a week).
 const lostRedisExpiry = 24 * time.Hour
 
+const lastSeenPrefix = "last_seen:"
+
 // expiringRedisKeys lists the families that must always have an expiry. A key
 // outside the list is never touched: some have none on purpose, and an operator
 // may share the Redis instance with another program.
 var expiringRedisKeys = map[string]time.Duration{
-	"last_seen:":            presence.LastSeenTTL,
+	lastSeenPrefix:          presence.LastSeenTTL,
 	"attach_budget:":        lostRedisExpiry,
 	"attach_sess:":          lostRedisExpiry,
 	"attestation:issued:":   lostRedisExpiry,
@@ -37,7 +39,7 @@ var expiringRedisKeys = map[string]time.Duration{
 
 // accountRedisKeys are deleted once their account no longer exists. An erasure
 // cannot do this alone: a closing connection writes last_seen after it.
-var accountRedisKeys = []string{"last_seen:", "mfa_emailsms_enabled:"}
+var accountRedisKeys = []string{lastSeenPrefix, "mfa_emailsms_enabled:"}
 
 // lostExpiryWait separates a key that lost its limit from one whose writer is
 // between the write and the limit. NX would keep the sweep's longer limit.
@@ -106,6 +108,21 @@ func unlimitedRedisKeys(ctx context.Context, rdb *redis.Client, keys []string) (
 	return found, err
 }
 
+// redisKeyLimit is the time a key of a listed family has left. last_seen holds
+// its own start, so its limit can lie in the past, which deletes the key.
+func redisKeyLimit(key, value string) time.Duration {
+	for prefix, ttl := range expiringRedisKeys {
+		if !strings.HasPrefix(key, prefix) {
+			continue
+		}
+		if at, err := strconv.ParseInt(value, 10, 64); err == nil && prefix == lastSeenPrefix {
+			return min(ttl, time.Until(time.Unix(at, 0).Add(ttl)))
+		}
+		return ttl
+	}
+	return lostRedisExpiry
+}
+
 func expireRedisKeys(ctx context.Context, rdb *redis.Client, keys []string) (limited int64, err error) {
 	values, err := rdb.MGet(ctx, keys...).Result()
 	if err != nil {
@@ -113,16 +130,8 @@ func expireRedisKeys(ctx context.Context, rdb *redis.Client, keys []string) (lim
 	}
 	cmds, err := rdb.Pipelined(ctx, func(pipe redis.Pipeliner) error {
 		for i, key := range keys {
-			for prefix, ttl := range expiringRedisKeys {
-				if strings.HasPrefix(key, prefix) {
-					// last_seen holds its own start. A limit in the past deletes the key.
-					value, _ := values[i].(string)
-					if at, err := strconv.ParseInt(value, 10, 64); err == nil && prefix == "last_seen:" {
-						ttl = min(ttl, time.Until(time.Unix(at, 0).Add(ttl)))
-					}
-					pipe.ExpireNX(ctx, key, ttl) // NX: a running limit stays as it is
-				}
-			}
+			value, _ := values[i].(string)
+			pipe.ExpireNX(ctx, key, redisKeyLimit(key, value)) // NX: a running limit stays as it is
 		}
 		return nil
 	})
