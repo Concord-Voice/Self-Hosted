@@ -9,7 +9,7 @@ Concord Voice builds privacy- and security-critical software. We take vulnerabil
 | The newest release | Yes            |
 | Any older release  | No             |
 
-Fixes ship in the next patch, minor or major release. They are not added to older releases, so update to the newest [release](https://github.com/Concord-Voice/Self-Hosted/releases) to get them. If we name a version for long-term support, this table will list it. There is none today.
+Fixes ship in the next patch, minor or major release. They are not added to older releases, so update to the newest release of the [server](https://github.com/Concord-Voice/Self-Hosted/releases), the [desktop app](https://github.com/Concord-Voice/Desktop/releases) or the mobile app to get them. If we name a version for long-term support, this table will list it. There is none today.
 
 ## Reporting a Vulnerability
 
