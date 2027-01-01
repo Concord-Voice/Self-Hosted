@@ -219,8 +219,8 @@ Self-Hosted published it from verify run `53121266861`. The published archive ha
 SHA-256 `f33f6e17a207da4ffb49b5a7a4f2ae6ae1211ff05780ac7faec52ee883b9af72`.
 
 The same archive was also tested on a small public test server. The update
-and the repeated `up` runs were made as a user without root rights. Setting up the
-backup key and the restore need root.
+and the repeated `up` runs were made as a user in the `docker` group, without
+`sudo`. Setting up the backup key and the restore need root.
 
 - The update from v0.7.2 with its data kept: the first `up` took about 8 minutes.
 - Three repeated `up` runs with nothing changed: about 11 minutes each.

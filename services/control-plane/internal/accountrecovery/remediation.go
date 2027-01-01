@@ -20,18 +20,18 @@ type RemediationAction string
 
 // Supported account remediation audit actions.
 const (
-	RemediationRestorePrimaryEmail  RemediationAction = "restore_primary_email"
-	RemediationRestoreBackupEmail   RemediationAction = "restore_backup_email"
-	RemediationRestorePhone         RemediationAction = "restore_phone"
-	RemediationChangePassword       RemediationAction = "change_password"
-	RemediationRewrapE2EEKey        RemediationAction = "rewrap_e2ee_key"
-	RemediationResetE2EEKey         RemediationAction = "reset_e2ee_key"
-	RemediationAddMFAFactor         RemediationAction = "add_mfa_factor"
-	RemediationUpdateMFAFactor      RemediationAction = "update_mfa_factor"
-	RemediationRemoveMFAFactor      RemediationAction = "remove_mfa_factor"
-	RemediationRevokeSessions       RemediationAction = "revoke_sessions"
-	RemediationRevokeSSOIdentities  RemediationAction = "revoke_sso_identities"
-	RemediationEnterPostRecovery    RemediationAction = "enter_post_recovery"
+	RemediationRestorePrimaryEmail RemediationAction = "restore_primary_email"
+	RemediationRestoreBackupEmail  RemediationAction = "restore_backup_email"
+	RemediationRestorePhone        RemediationAction = "restore_phone"
+	RemediationChangePassword      RemediationAction = "change_password"
+	RemediationRewrapE2EEKey       RemediationAction = "rewrap_e2ee_key"
+	RemediationResetE2EEKey        RemediationAction = "reset_e2ee_key"
+	RemediationAddMFAFactor        RemediationAction = "add_mfa_factor"
+	RemediationUpdateMFAFactor     RemediationAction = "update_mfa_factor"
+	RemediationRemoveMFAFactor     RemediationAction = "remove_mfa_factor"
+	RemediationRevokeSessions      RemediationAction = "revoke_sessions"
+	RemediationRevokeSSOIdentities RemediationAction = "revoke_sso_identities"
+	RemediationEnterPostRecovery   RemediationAction = "enter_post_recovery"
 )
 
 // ErrAffirmationRequired is returned when Step 6 completion prerequisites are not met.
@@ -95,16 +95,16 @@ type RemediationDiffSummary struct {
 }
 
 type summaryChainRow struct {
-	id                 string
-	oldPrimaryEmail    string
-	newPrimaryEmail    string
-	backupEmailsJSON   []byte
-	mfaMethods         []string
-	hasPhone           bool
-	hasOldWrappedKey   bool
-	oldKeySalt         []byte
-	oldKeyAlg          sql.NullString
-	oldPublicKey       []byte
+	id               string
+	oldPrimaryEmail  string
+	newPrimaryEmail  string
+	backupEmailsJSON []byte
+	mfaMethods       []string
+	hasPhone         bool
+	hasOldWrappedKey bool
+	oldKeySalt       []byte
+	oldKeyAlg        sql.NullString
+	oldPublicKey     []byte
 }
 
 // BuildRemediationDiffSummary reads the snapshot chain for userID ordered by
@@ -277,7 +277,7 @@ func CompleteRecoveryAffirmationTx(ctx context.Context, tx *sql.Tx, in CompleteA
 		return time.Time{}, ErrInvalidInput
 	}
 	if in.CrucibleVerifiedAt == nil ||
-		in.PasswordRemediatedAt == nil ||
+		in.PasswordRemediatedAt == nil || // pragma: allowlist secret
 		!in.AffirmReviewedItems ||
 		!in.AffirmSessionsReviewed {
 		return time.Time{}, ErrAffirmationRequired
