@@ -828,7 +828,16 @@ type confirmSessionTokens struct {
 // and emailing a verification code. The user is NOT promoted to the users table
 // until ConfirmRegistration succeeds. See #621.
 func (h *Handler) Register(c *gin.Context) {
-	req, normalizedEmail, ok := h.parseAndValidateRegisterRequest(c)
+	var req RegisterRequest
+	if err := bindRegisterRequest(c, &req); err != nil {
+		if errors.Is(err, errRegisterBodyTooLarge) {
+			c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "Registration request is too large"})
+			return
+		}
+		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgInvalidRequestBody})
+		return
+	}
+	normalizedEmail, ok := h.validateRegisterRequest(c, &req)
 	if !ok {
 		return
 	}
@@ -853,7 +862,7 @@ func (h *Handler) Register(c *gin.Context) {
 
 	normalizedUsername := NormalizeUsername(req.Username)
 	if normalizedEmail == "" {
-		h.registerDirectNoEmail(c, req, normalizedUsername, publicKey, wrappedKey, salt)
+		h.registerDirectNoEmail(c, &req, normalizedUsername, publicKey, wrappedKey, salt)
 		return
 	}
 	if h.effectiveEmailPolicy() == config.EmailPolicyOptional && h.emailSvc == nil {
@@ -905,34 +914,24 @@ func (h *Handler) Register(c *gin.Context) {
 	h.finalizePendingRegistration(c, pendingID, normalizedEmail, normalizedUsername, expiresAt, takenOverID, refundIssuance)
 }
 
-func (h *Handler) parseAndValidateRegisterRequest(c *gin.Context) (*RegisterRequest, string, bool) {
-	var req RegisterRequest
-	if err := bindRegisterRequest(c, &req); err != nil {
-		if errors.Is(err, errRegisterBodyTooLarge) {
-			c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "Registration request is too large"})
-			return nil, "", false
-		}
-		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgInvalidRequestBody})
-		return nil, "", false
-	}
-
-	normalizedEmail, errCode, err := h.validateRegistrationPolicy(&req)
+func (h *Handler) validateRegisterRequest(c *gin.Context, req *RegisterRequest) (string, bool) {
+	normalizedEmail, errCode, err := h.validateRegistrationPolicy(req)
 	if err != nil {
 		if WriteCredentialError(c, err) {
-			return nil, "", false
+			return "", false
 		}
 		resp := gin.H{"error": err.Error()}
 		if errCode != "" {
 			resp["code"] = errCode
 		}
 		c.JSON(http.StatusBadRequest, resp)
-		return nil, "", false
+		return "", false
 	}
 
 	if !h.validateRegisterServiceInvite(c, req.ServiceInviteCode) {
-		return nil, "", false
+		return "", false
 	}
-	return &req, normalizedEmail, true
+	return normalizedEmail, true
 }
 
 func (h *Handler) handleRegisterInsertError(c *gin.Context, err error, refundIssuance func()) {
