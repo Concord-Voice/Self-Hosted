@@ -30,7 +30,7 @@ belongs in it, and write it if the section has none. Do not edit the
 
 ## [Prerelease]
 
-The API description is complete again.
+The API description now lists every route that takes a code in the request body.
 
 ### Fixed
 

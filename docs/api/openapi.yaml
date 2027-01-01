@@ -12072,22 +12072,22 @@ paths:
                     description: Present only when valid is true; omitted otherwise (#945).
                   valid:
                     type: boolean
-                    description: >-
-                      False when revoked, expired, or at max uses. An hourly cleanup deletes such
-                      codes. After that the answer is 404.
+                    description: False when revoked, expired, or at max uses
+                  service_id:
+                    type: string
+                    format: uuid
+                    description: The service that owns the code. Absent when valid is false, or when the server has no service identity.
                 required:
                 - user_id
                 - valid
         '400':
-          description: Code is not a well-formed friend code — wrong length, or a character
-            outside the confusable-free code charset (#945 moved this guard from a bare
-            length check to full charset validation).
+          description: Body or code missing or malformed, or the code is not a friend code
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
         '404':
-          description: Invalid friend code
+          description: Code not found, or it names another service
           content:
             application/json:
               schema:
@@ -12243,23 +12243,37 @@ paths:
                         type: string
                         nullable: true
         '400':
-          description: Code missing or malformed
+          description: Body or code missing or malformed, the code is not a friend code, or it is your own
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: This user cannot be added as a friend
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
         '404':
-          description: Friend code not found
+          description: Code not found, or it names another service
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Already friends, or a friend request is pending
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
         '410':
-          description: Friend code revoked, expired or used up. An hourly cleanup deletes it. After that the answer is 404.
+          description: Friend code revoked, expired or used up
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '429':
+          $ref: '#/components/responses/RateLimited'
   /friends/codes/{code}/claim:
     post:
       tags:
@@ -12744,7 +12758,6 @@ paths:
           description: >-
             Invite info. For revoked, expired, or exhausted invites the endpoint returns
             `200 {"valid": false}` without server metadata (after any directory NSFW gate).
-            An hourly cleanup deletes such invites. After that the answer is 404.
           content:
             application/json:
               schema:
@@ -12772,20 +12785,40 @@ paths:
                       tags, and one is configured; omitted otherwise.
                   member_count:
                     type: integer
+                  server_banner:
+                    type: string
+                    nullable: true
                   valid:
                     type: boolean
+                  service_id:
+                    type: string
+                    format: uuid
+                    description: The service that owns the code. Absent when the server has no service identity.
+                  structured_code:
+                    type: string
+                    description: The code in the form that names its service. Absent when the server has no service identity.
+                required:
+                - valid
         '400':
-          description: Code missing or malformed
+          description: Body or code missing or malformed, or the code is not an invite code
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '403':
+          description: The server is NSFW and this account has no NSFW access
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PolicyError'
         '404':
-          description: Invalid invite code
+          description: Code not found, or it names another service
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '429':
+          $ref: '#/components/responses/RateLimited'
   /invites/{code}:
     get:
       tags:
