@@ -22,7 +22,10 @@ func TestLimitRedisKeys(t *testing.T) {
 		require.NoError(t, rdb.Set(ctx, key, "1", ttl).Err())
 		return key
 	}
-	seen := set("last_seen:"+user, 0)
+	seen := "last_seen:" + user
+	require.NoError(t, rdb.Set(ctx, seen, time.Now().Add(-24*time.Hour).Unix(), 0).Err())
+	old := "last_seen:" + testdb.CreateUser(t, db).String()
+	require.NoError(t, rdb.Set(ctx, old, time.Now().Add(-presence.LastSeenTTL-time.Hour).Unix(), 0).Err())
 	counter := set("ratelimit:user:"+user+":x", 0)
 	running := set("auth_failures:ip:192.0.2.1", time.Minute)
 	method := set("mfa_emailsms_enabled:"+user+":email", 0)
@@ -33,13 +36,14 @@ func TestLimitRedisKeys(t *testing.T) {
 		set("mfa_emailsms_enabled:"+gone+":email", 0),
 		set("mfa_emailsms_enabled:"+gone+":sms", 0),
 		"attach_orphaned_objects",
+		old,
 	}
 	require.NoError(t, rdb.RPush(ctx, "attach_orphaned_objects", "attachments/x").Err())
 
 	var logs bytes.Buffer
 	limitRedisKeys(ctx, db, rdb, logger.NewWithWriter(&logs))
 
-	assert.InDelta(t, presence.LastSeenTTL, rdb.TTL(ctx, seen).Val(), float64(time.Minute))
+	assert.InDelta(t, presence.LastSeenTTL-24*time.Hour, rdb.TTL(ctx, seen).Val(), float64(time.Minute))
 	assert.InDelta(t, lostRedisExpiry, rdb.TTL(ctx, counter).Val(), float64(time.Minute))
 	assert.LessOrEqual(t, rdb.TTL(ctx, running).Val(), time.Minute)
 	for _, key := range []string{method, disabled, foreign} {

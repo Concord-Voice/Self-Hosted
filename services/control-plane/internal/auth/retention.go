@@ -56,11 +56,12 @@ func SweepSpentProofs(ctx context.Context, db *sql.DB) (changed int64, err error
 			}
 		}
 	}
-	var n int64
-	if err := db.QueryRowContext(ctx, `SELECT public.expire_local_recovery_tokens()`).Scan(&n); err != nil {
-		return changed, fmt.Errorf("delete operator recovery tokens: %w", err)
+	for n := int64(proofBatch); n == proofBatch; changed += n {
+		if err := db.QueryRowContext(ctx, `SELECT public.expire_local_recovery_tokens()`).Scan(&n); err != nil {
+			return changed, fmt.Errorf("delete operator recovery tokens: %w", err)
+		}
 	}
-	return changed + n, nil
+	return changed, nil
 }
 
 // OverdueProofs counts temporary proofs that storage still holds an hour after

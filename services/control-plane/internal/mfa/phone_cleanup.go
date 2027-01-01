@@ -190,6 +190,9 @@ const overduePhoneSQL = `
 		LEFT JOIN phone_mfa_destination_claims d ON o.factor_id IS NOT NULL
 			AND d.service_namespace = $1 AND d.destination_digest = o.destination_digest
 			AND d.owner_operation_id = o.operation_id AND d.owner_generation = o.provider_generation
+			AND ((o.purpose IN ('login','recovery_challenge','mfa_upgrade','secondary_mfa') AND o.state = 'pending'
+					AND o.dispatch_state IN ('completed','in_flight'))
+				OR (o.purpose IN ('login','mfa_upgrade','secondary_mfa') AND o.state = 'approved' AND o.dispatch_state = 'completed'))
 		UNION ALL SELECT expires_at FROM mfa_recovery_phone_proofs
 		UNION ALL SELECT safe_reuse_after FROM phone_mfa_destination_claims
 		UNION ALL SELECT e.retained_until FROM phone_mfa_consent_events e

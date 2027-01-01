@@ -49,6 +49,11 @@ func TestOverduePhoneMFA_EachRecordHasItsOwnClock(t *testing.T) {
 	require.Equal(t, PhoneMFACleanupResult{ConsentReceipts: 1}, result, "the receipt ends alone")
 	requireOverdue(0, 0)
 
+	// A claim protects only what the cleanup keeps. Anything else is late now.
+	exec(`UPDATE phone_mfa_operations SET state = 'expired'`)
+	requireOverdue(1, 60)
+	exec(`UPDATE phone_mfa_operations SET state = 'pending'`)
+
 	exec(`UPDATE phone_mfa_destination_claims SET safe_reuse_after = now() - interval '10 minutes'`)
 	requireOverdue(2, 10)
 	result, err = CleanupExpiredPhoneMFA(t.Context(), db, 10)

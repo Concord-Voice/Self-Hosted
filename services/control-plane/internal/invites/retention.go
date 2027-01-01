@@ -31,6 +31,7 @@ var ended = []struct{ table, sweep, late string }{
 			SELECT DISTINCT lower(code), now() + interval '1080 hours', 'deleted' FROM gone
 			WHERE lower(code) ~ '^[a-z0-9](?:[a-z0-9-]{1,30}[a-z0-9])$' AND code !~ '--'
 			ON CONFLICT (slug) DO UPDATE SET
+				previous_server_id = NULL,
 				held_until = GREATEST(server_vanity_invite_holdbacks.held_until, EXCLUDED.held_until))
 		DELETE FROM server_invites WHERE id IN (SELECT id FROM gone)`,
 		`SELECT count(*), COALESCE(extract(epoch FROM now() - min(expires_at)), 0)

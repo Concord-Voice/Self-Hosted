@@ -71,6 +71,14 @@ func TestSpentProofs_EndAfterTheirDeadline(t *testing.T) {
 	require.NoError(t, err)
 	assert.Zero(t, count)
 
+	// The database function takes 1,000 tokens a call. One pass takes them all.
+	exec(`INSERT INTO local_recovery_tokens (user_id, token_hash, credential_epoch, issued_by, created_at, expires_at)
+		SELECT $1, sha256(('backlog' || n)::bytea), '', 'cli', now() - interval '3 days', now() - interval '2 hours'
+		FROM generate_series(1, 1001) n`, owner)
+	changed, err = auth.SweepSpentProofs(t.Context(), db)
+	require.NoError(t, err)
+	assert.EqualValues(t, 1001, changed)
+
 	_, err = db.Exec(`DELETE FROM local_recovery_tokens`)
 	require.Error(t, err, "the runtime still cannot choose which operator tokens go")
 }

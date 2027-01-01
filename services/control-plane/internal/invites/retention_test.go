@@ -131,3 +131,64 @@ func TestEndedCommunityRecordsGoAndLiveOnesStay(t *testing.T) {
 	_, _, err = OverdueTransfers(t.Context(), broken)
 	require.Error(t, err)
 }
+
+// A claim that runs while the sweep commits must see the invite or its
+// reservation. The table lock makes the claim wait at its read of the invites.
+func TestAVanityClaimCannotSlipPastTheSweep(t *testing.T) {
+	db, _ := testdb.SetupTestDB(t)
+	owner, server, former := uuid.New(), uuid.New(), uuid.New()
+	exec := func(query string, args ...any) {
+		t.Helper()
+		_, err := db.Exec(query, args...)
+		require.NoError(t, err)
+	}
+	name := "race-" + owner.String()[:8]
+	exec(`INSERT INTO users (id, username, email, password_hash, age_verified)
+		VALUES ($1, $2, $3, 'synthetic', TRUE)`, owner, name, name+"@example.test")
+	for _, id := range []uuid.UUID{server, former} {
+		exec(`INSERT INTO servers (id, name, owner_id) VALUES ($1, 'race', $2)`, id, owner)
+	}
+	t.Cleanup(func() {
+		exec(`DELETE FROM server_vanity_invite_holdbacks WHERE slug IN ('race-new', 'race-old')`)
+		exec(`DELETE FROM servers WHERE id IN ($1, $2)`, server, former)
+		exec(`DELETE FROM users WHERE id = $1`, owner)
+	})
+	// The old reservation of race-old ended, and named the server that had it.
+	exec(`INSERT INTO server_vanity_invite_holdbacks (slug, previous_server_id, held_until, reason)
+		VALUES ('race-old', $1, now() - interval '1 hour', 'deleted')`, former)
+	exec(`INSERT INTO server_invites (server_id, created_by, code, is_revoked)
+		VALUES ($1, $2, 'race-new', TRUE), ($1, $2, 'race-old', TRUE)`, server, owner)
+
+	sweep, err := db.Begin()
+	require.NoError(t, err)
+	defer func() { _ = sweep.Rollback() }()
+	_, err = sweep.Exec(`LOCK TABLE server_invites IN ACCESS EXCLUSIVE MODE`)
+	require.NoError(t, err)
+	_, err = sweep.Exec(ended[0].sweep, endedBatch)
+	require.NoError(t, err)
+
+	claim, err := db.Begin()
+	require.NoError(t, err)
+	defer func() { _ = claim.Rollback() }()
+	var pid int
+	require.NoError(t, claim.QueryRow(`SELECT pg_backend_pid()`).Scan(&pid))
+	claimed := make(chan error, 1)
+	go func() {
+		_, _, err := (&Handler{}).preparePutVanityTx(t.Context(), claim, former.String(), "race-new", time.Now())
+		claimed <- err
+	}()
+	require.Eventually(t, func() bool {
+		var waiting bool
+		err := db.QueryRow(`SELECT cardinality(pg_blocking_pids($1)) > 0`, pid).Scan(&waiting)
+		return err == nil && waiting
+	}, 10*time.Second, 10*time.Millisecond)
+	require.NoError(t, sweep.Commit())
+	require.ErrorIs(t, <-claimed, errVanitySlugTaken)
+
+	// The server that once had the code gets no exception either.
+	again, err := db.Begin()
+	require.NoError(t, err)
+	defer func() { _ = again.Rollback() }()
+	_, _, err = (&Handler{}).preparePutVanityTx(t.Context(), again, former.String(), "race-old", time.Now())
+	require.ErrorIs(t, err, errVanitySlugTaken)
+}

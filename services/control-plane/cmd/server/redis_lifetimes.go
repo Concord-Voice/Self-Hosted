@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -106,10 +107,19 @@ func unlimitedRedisKeys(ctx context.Context, rdb *redis.Client, keys []string) (
 }
 
 func expireRedisKeys(ctx context.Context, rdb *redis.Client, keys []string) (limited int64, err error) {
+	values, err := rdb.MGet(ctx, keys...).Result()
+	if err != nil {
+		return 0, fmt.Errorf("read redis values: %w", err)
+	}
 	cmds, err := rdb.Pipelined(ctx, func(pipe redis.Pipeliner) error {
-		for _, key := range keys {
+		for i, key := range keys {
 			for prefix, ttl := range expiringRedisKeys {
 				if strings.HasPrefix(key, prefix) {
+					// last_seen holds its own start. A limit in the past deletes the key.
+					value, _ := values[i].(string)
+					if at, err := strconv.ParseInt(value, 10, 64); err == nil && prefix == "last_seen:" {
+						ttl = min(ttl, time.Until(time.Unix(at, 0).Add(ttl)))
+					}
 					pipe.ExpireNX(ctx, key, ttl) // NX: a running limit stays as it is
 				}
 			}
