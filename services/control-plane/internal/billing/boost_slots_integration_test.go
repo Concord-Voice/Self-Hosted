@@ -532,7 +532,7 @@ func TestBoostSlot_CodeSourcedAssignMoveRevoke(t *testing.T) {
 	srvA := createServerAndMember(t, env, user, false)
 	srvB := createServerAndMember(t, env, user, false)
 
-	periodEnd := now.Add(60 * 24 * time.Hour)
+	periodEnd := time.Now().Add(60 * 24 * time.Hour)
 	var subID uuid.UUID
 	require.NoError(t, env.DB.QueryRow(`
 		INSERT INTO subscriptions (user_id, tier, plan, status, source, current_period_end)

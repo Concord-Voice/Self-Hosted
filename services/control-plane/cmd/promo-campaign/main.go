@@ -447,6 +447,7 @@ func runCampaign(ctx context.Context, db *sql.DB, issuer campaignIssuer, sender 
 		})
 		lastSend = time.Now()
 		if err := recordDeliveryOutcome(ctx, db, opts.CampaignID, r.id, sendErr); err != nil {
+			_, _ = fmt.Fprintf(out, "warning: recording delivery outcome failed for user_id=%s email_sent=%t\n", r.id.String(), sendErr == nil)
 			summary.Failed++
 			continue
 		}
