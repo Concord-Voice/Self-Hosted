@@ -1,7 +1,7 @@
 # Exact version plus digest. A floating tag here is frozen at whatever the host
 # first pulled, because a deploy rebuild reuses the cached base. Dependabot
 # refreshes this line; its ignore rule holds the major at 16 (dependabot.yml).
-FROM postgres:16.16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d
+FROM postgres:16.16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
 
 RUN mkdir -p /etc/postgresql \
     && chown postgres:postgres /etc/postgresql \
