@@ -139,7 +139,7 @@ func buildOAuthHandler(
 			Issuer:                 cfg.CVNetSSO.Issuer,
 			ClientID:               cfg.CVNetSSO.ClientID,
 			AllowInsecureHTTPInDev: cfg.CVNetSSO.AllowInsecureHTTPInDev,
-			AllowLoopbackInTest:    cfg.CVNetSSO.AllowInsecureHTTPInDev,
+			AllowLoopbackInTest:    false,
 		})
 		if err != nil {
 			log.Fatal("Failed to construct CVNet SSO provider", "error", err)

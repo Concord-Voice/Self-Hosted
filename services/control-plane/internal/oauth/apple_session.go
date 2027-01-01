@@ -206,6 +206,11 @@ func (h *Handler) cvnetSessionUserInfo(ctx context.Context, c *gin.Context, p *C
 		c.JSON(http.StatusUnauthorized, gin.H{"error_code": "invalid_id_token"})
 		return nil, false
 	}
+	email, emailVerified := applyCVNetEmailPolicy(h.effectiveEmailPolicy(), claims)
+	if h.effectiveEmailPolicy() == config.EmailPolicyRequired && !emailVerified {
+		c.JSON(http.StatusForbidden, gin.H{"error_code": "oauth_email_unverified"})
+		return nil, false
+	}
 	claimed, err := h.deps.Redis.SetNX(ctx, cvnetReplayKey(claims.Issuer, claims.JTI), "1", cvnetReplayTTL(claims.ExpiresAt)).Result()
 	if err != nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error_code": "redis_unavailable"})
@@ -213,11 +218,6 @@ func (h *Handler) cvnetSessionUserInfo(ctx context.Context, c *gin.Context, p *C
 	}
 	if !claimed {
 		c.JSON(http.StatusUnauthorized, gin.H{"error_code": "invalid_id_token"})
-		return nil, false
-	}
-	email, emailVerified := applyCVNetEmailPolicy(h.effectiveEmailPolicy(), claims)
-	if h.effectiveEmailPolicy() == config.EmailPolicyRequired && !emailVerified {
-		c.JSON(http.StatusForbidden, gin.H{"error_code": "oauth_email_unverified"})
 		return nil, false
 	}
 	return &UserInfo{

@@ -332,17 +332,19 @@ func buildSSRFProtectedHTTPClient(allowLoopback bool) *http.Client {
 }
 
 var (
-	cgnatPrefix      = netip.MustParsePrefix("100.64.0.0/10")
-	benchmarkPrefix  = netip.MustParsePrefix("198.18.0.0/15")
-	nat64WellKnown   = netip.MustParsePrefix("64:ff9b::/96")
-	nat64LocalUse    = netip.MustParsePrefix("64:ff9b:1::/48")
+	cgnatPrefix     = netip.MustParsePrefix("100.64.0.0/10")
+	benchmarkPrefix = netip.MustParsePrefix("198.18.0.0/15")
+	nat64WellKnown  = netip.MustParsePrefix("64:ff9b::/96")
+	nat64LocalUse   = netip.MustParsePrefix("64:ff9b:1::/48")
+	sixToFourPrefix = netip.MustParsePrefix("2002::/16")
 )
 
 func isAllowedRemoteIP(ip netip.Addr, allowLoopback bool) bool {
 	if !ip.IsValid() || ip.IsUnspecified() || ip.IsMulticast() ||
 		ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsPrivate() ||
 		cgnatPrefix.Contains(ip) || benchmarkPrefix.Contains(ip) ||
-		nat64WellKnown.Contains(ip) || nat64LocalUse.Contains(ip) {
+		nat64WellKnown.Contains(ip) || nat64LocalUse.Contains(ip) ||
+		sixToFourPrefix.Contains(ip) {
 		return false
 	}
 	if ip.IsLoopback() {

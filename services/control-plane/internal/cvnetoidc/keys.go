@@ -127,6 +127,9 @@ func (s *Store) PromoteKey(ctx context.Context, kid string) (*SigningKeyMetadata
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtext('cvnet_oidc_signing_keys'))`); err != nil {
+		return nil, fmt.Errorf("lock signing keys: %w", err)
+	}
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE cvnet_oidc_signing_keys
 		   SET status = 'verify_only', retired_at = NOW()
@@ -166,6 +169,9 @@ func (s *Store) RotateKey(ctx context.Context) (*SigningKeyMetadata, error) {
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtext('cvnet_oidc_signing_keys'))`); err != nil {
+		return nil, fmt.Errorf("lock signing keys: %w", err)
+	}
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE cvnet_oidc_signing_keys
 		   SET status = 'verify_only', retired_at = NOW()
