@@ -18,21 +18,20 @@ To celebrate New Year's Day 2027 and the Concord Voice v1.0 release, every curre
   - Active Wing/Squadron seat members receive `409 seat_member` and keep their token unredeemed for use if their seat ends before `expires_at`.
 - **Ownership boundary:** Generic control-plane capabilities, migrations, email template, OpenAPI updates, and the CLI live upstream in `Concord-Voice/Self-Hosted` and mirror to `Hosted` via `upstream-import.yml`. The focused UI change lives in `Concord-Voice/Desktop`.
 
-## 2. Database Schema (`Self-Hosted` migrations `000285`–`000286`)
+## 2. Database Schema (`Self-Hosted` migrations `000285`–`000288`)
 
-Both migrations follow PostgreSQL 16 safety rules: `SET LOCAL lock_timeout = '3s'`, `TIMESTAMPTZ` everywhere, explicit `ON DELETE` behavior, and paired `.up.sql` / `.down.sql` files.
+Migrations follow PostgreSQL 16 and `.squawk.toml` safety rules: `SET LOCAL lock_timeout = '3s'`, `TIMESTAMPTZ` everywhere, explicit `ON DELETE` behavior, FKs to live tables added `NOT VALID` and validated in a separate migration (`000287`), concurrent index on existing live table in its own single-statement file (`000288`), and paired `.up.sql` / `.down.sql` files.
 
 ### 2.1 `000285_redemption_code_target_user`
 
 Adds optional account binding to `redemption_codes`:
 
 - **Up:**
-  - `ALTER TABLE redemption_codes ADD COLUMN IF NOT EXISTS target_user_id UUID NULL REFERENCES users(id) ON DELETE CASCADE;`
+  - `ALTER TABLE redemption_codes ADD COLUMN IF NOT EXISTS target_user_id UUID NULL;`
     - Metadata-only nullable column addition on PostgreSQL 16 (no table rewrite, no backfill).
-  - `CREATE INDEX IF NOT EXISTS idx_redemption_codes_target_user ON redemption_codes (target_user_id) WHERE target_user_id IS NOT NULL;`
-    - Plain single-transaction index (the migration runner executes each file inside an implicit transaction, so `CONCURRENTLY` is disallowed; `redemption_codes` is small and the partial index only tracks account-bound rows).
+  - `ALTER TABLE redemption_codes ADD CONSTRAINT redemption_codes_target_user_id_fkey FOREIGN KEY (target_user_id) REFERENCES users(id) ON DELETE CASCADE NOT VALID;`
 - **Down:**
-  - `DROP INDEX IF EXISTS idx_redemption_codes_target_user;`
+  - `ALTER TABLE redemption_codes DROP CONSTRAINT IF EXISTS redemption_codes_target_user_id_fkey;`
   - `ALTER TABLE redemption_codes DROP COLUMN IF EXISTS target_user_id;`
 
 Lock order note: `redemption_codes.target_user_id` references `users(id)`. Claiming locks `users` first (`lockUser`), then updates `redemption_codes`, matching the canonical `users -> domain` lock order.
@@ -45,8 +44,8 @@ Tracks per-user campaign issuance and SMTP delivery state without ever storing c
   ```sql
   CREATE TABLE IF NOT EXISTS promo_campaign_deliveries (
       campaign_id      VARCHAR(64) NOT NULL,
-      user_id          UUID        NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-      code_id          UUID        NOT NULL REFERENCES redemption_codes(id) ON DELETE CASCADE,
+      user_id          UUID        NOT NULL,
+      code_id          UUID        NOT NULL,
       status           VARCHAR(16) NOT NULL
                            CONSTRAINT promo_campaign_deliveries_status_check
                            CHECK (status IN ('minted', 'sent', 'failed')),
@@ -62,10 +61,26 @@ Tracks per-user campaign issuance and SMTP delivery state without ever storing c
 
   CREATE INDEX IF NOT EXISTS idx_promo_campaign_deliveries_campaign_status
       ON promo_campaign_deliveries (campaign_id, status);
+
+  ALTER TABLE promo_campaign_deliveries
+      ADD CONSTRAINT promo_campaign_deliveries_user_id_fkey
+          FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE NOT VALID,
+      ADD CONSTRAINT promo_campaign_deliveries_code_id_fkey
+          FOREIGN KEY (code_id) REFERENCES redemption_codes(id) ON DELETE CASCADE NOT VALID;
   ```
 - **Down (guarded):**
   - `LOCK TABLE promo_campaign_deliveries IN ACCESS EXCLUSIVE MODE` (inside a `to_regclass` existence check) and `RAISE EXCEPTION` if any row with `status = 'sent'` exists, preventing accidental loss of delivery audit evidence (following the 000098/000155 guarded-down pattern). Otherwise `DROP TABLE IF EXISTS promo_campaign_deliveries`.
 - **Privacy:** Neither code plaintext nor `code_hash` is stored in `promo_campaign_deliveries`.
+
+### 2.3 `000287_validate_promo_campaign_fks`
+
+- **Up:** Separate transaction releasing `000285`–`000286` locks before running `VALIDATE CONSTRAINT` (under `SHARE UPDATE EXCLUSIVE`, `SET LOCAL lock_timeout = '5s'`) for `redemption_codes_target_user_id_fkey`, `promo_campaign_deliveries_user_id_fkey`, and `promo_campaign_deliveries_code_id_fkey`.
+- **Down:** Documented no-op (matching `000284`).
+
+### 2.4 `000288_idx_redemption_codes_target_user`
+
+- **Up (single statement):** `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_redemption_codes_target_user ON redemption_codes (target_user_id) WHERE target_user_id IS NOT NULL;`
+- **Down (single statement):** `DROP INDEX CONCURRENTLY IF EXISTS idx_redemption_codes_target_user;`
 
 ## 3. Redemption Engine & Bundled Code Grants (`services/control-plane/internal/redemption/`)
 
