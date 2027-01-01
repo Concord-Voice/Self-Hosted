@@ -426,6 +426,34 @@ else:
             with self.subTest(failure=changes):
                 self.assertFalse(run("", **changes)["ok"])
 
+    def test_failed_guest_harness_names_how_it_ended_in_fixed_words(self):
+        launcher = (VERIFIER.parent / "run-selfhost-acceptance-guest.sh").read_text()
+        start = launcher.index('if ! timeout "$harness_timeout" ')
+        block = launcher[start:launcher.index("\n# Keep remote logs private.", start)]
+        previous, unknown = "previous release, media plane exited", "unknown"
+        for status, state, ended, where in (
+                (1, "exited", "harness exit status 1", previous),
+                (124, "exited", "time limit reached", previous),
+                (255, "exited", "connection to the guest lost", previous),
+                (1, "PRIVATE text", "harness exit status 1", unknown),
+                (0, "exited", None, None)):
+            with self.subTest(status=status, state=state), tempfile.TemporaryDirectory() as scratch:
+                # The first remote call is the harness; the second asks for the guest state.
+                remote = Path(scratch) / "remote"
+                remote.write_text('#!/bin/bash\n[[ $1 != "bash -se"* ]] || exit ' + str(status) + "\n"
+                                  'docker() { printf "%s\\n" "' + state + '"; }; eval "$1"\n')
+                remote.chmod(0o700)
+                result = subprocess.run(
+                    ["bash", "-c", "set -euo pipefail\n" + block + '\nprintf "failed=%s\\n" "$guest_failed"'],
+                    env={"PATH": os.environ["PATH"], "scratch": scratch, "harness_timeout": "1m",
+                         "remote": str(remote), "upgrade": "1", "previous_bundle": "concord-selfhost-0.0.1",
+                         "guest_failed": "0", "workdir": "w", "acceptance_sha": "s", "acceptance_run_id": "1",
+                         "acceptance_run_attempt": "1", "mode": "m"},
+                    capture_output=True, text=True, timeout=30, check=True)
+                expected = ["failed=0"] if ended is None else [
+                    f"Guest acceptance ended: {ended}", f"Guest state at the failure: {where}", "failed=1"]
+                self.assertEqual(result.stdout.splitlines(), expected)
+
     def test_guest_harness_prologue_normalizes_inherited_umask(self):
         launcher = (VERIFIER.parent / "run-selfhost-acceptance-guest.sh").read_text()
         harness_block = launcher.split('if ! timeout "$harness_timeout" ', 1)[1].split("<<'GUEST'\n", 1)[1]
