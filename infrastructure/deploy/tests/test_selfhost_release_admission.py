@@ -500,6 +500,7 @@ def main(argv):
                 f"echo '{step}'; echo 'voice-enforcement-rollout: PRIVATE'; echo PRIVATE\n"
                 f"echo '{refused}' >&2\n"
                 "echo 'container concordvoice-media-plane is unhealthy PRIVATE' >&2\n"
+                "echo 'voice lifecycle: observation refused: slot admission unavailable' >&2\n"
                 "echo 'voice lifecycle: running media-plane cannot self-retire (no live protocol-4 transport) PRIVATE' >&2\n"
                 "exit 3\n")
             docker = root / "docker"

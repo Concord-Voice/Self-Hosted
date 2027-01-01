@@ -30,7 +30,8 @@ _CAUSES = {
     r"is already in use by container": "container name in use",
     r"cannot self-retire \(no live protocol-4 transport\)": "media plane not connected to the control plane",
     r"reports no protocol-4 boot identity": "media plane without a boot identity",
-    r"voice lifecycle: observation refused": "media plane observation refused",
+    # The wait for a new media plane prints these two reasons while it polls.
+    r"voice lifecycle: observation refused(?!: slot (?:protocol4 transport|admission) unavailable)": "media plane observation refused",
     r"failed to solve|failed to resolve source metadata": "image build failed",
     r"toomanyrequests|429 Too Many Requests": "registry limit reached",
 }
