@@ -1,6 +1,6 @@
 # syntax=docker.io/docker/dockerfile:1.7.1@sha256:a57df69d0ea827fb7266491f2813635de6f17269be881f696fbfdf2d83dda33e
 
-FROM docker.io/library/golang:1.27.5-bookworm@sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120e66cf6a5b6b6d29ed8f AS buildkit-compile
+FROM docker.io/library/golang:1.27.5-bookworm@sha256:d545147393d9f53226bb60624f0f53a6173493c9d3eb456ec800e15b9152036e AS buildkit-compile
 ARG BUILDPLATFORM
 ARG TARGETPLATFORM
 ENV GOTOOLCHAIN=local GOPROXY=off CGO_ENABLED=0
@@ -66,7 +66,7 @@ FROM scratch AS binaries
 COPY --from=buildkit-compile /out/ /out/
 COPY --from=helpers-compile /out/ /out/
 
-FROM docker.io/library/alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS buildkit
+FROM docker.io/library/alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS buildkit
 ARG TARGETARCH
 RUN --network=none --mount=type=bind,source=apk,target=/lock \
     sh /lock/install-apks.sh buildkit "$TARGETARCH" \
@@ -83,7 +83,7 @@ VOLUME /var/lib/buildkit
 USER 0:0
 ENTRYPOINT ["/usr/bin/buildkitd-entrypoint"]
 
-FROM docker.io/library/alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS rootless
+FROM docker.io/library/alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS rootless
 ARG TARGETARCH
 RUN --network=none --mount=type=bind,source=apk,target=/lock \
     sh /lock/install-apks.sh rootless "$TARGETARCH" \
