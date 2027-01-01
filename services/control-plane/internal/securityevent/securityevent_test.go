@@ -185,6 +185,104 @@ func TestWriterAcceptsAccountChangeRecoveryReasonsAndRoutes(t *testing.T) {
 	}
 }
 
+func TestWriterAcceptsRecoveryPortalReasonsAndRoutes(t *testing.T) {
+	portalReasons := []struct {
+		reason ReasonCode
+		wire   string
+	}{
+		{ReasonAccountInRecoveryDenied, "account_in_recovery_denied"},
+		{ReasonRecoveryContainmentStarted, "recovery_containment_started"},
+		{ReasonRecoveryContainmentDenied, "recovery_containment_denied"},
+		{ReasonRecoveryCrucibleChallengeIssued, "recovery_crucible_challenge_issued"},
+		{ReasonRecoveryCrucibleVerified, "recovery_crucible_verified"},
+		{ReasonRecoveryCrucibleFailed, "recovery_crucible_failed"},
+		{ReasonRecoveryRemediationCompleted, "recovery_remediation_completed"},
+		{ReasonRecoveryPortalSessionRevoked, "recovery_portal_session_revoked"},
+		{ReasonRecoveryIOCRecorded, "recovery_ioc_recorded"},
+	}
+
+	portalRoutes := []struct {
+		route RouteTemplate
+		wire  string
+	}{
+		{RouteRecoveryPortalContainmentDescriptor, "POST /api/v1/auth/recovery/portal/containment/descriptor"},
+		{RouteRecoveryPortalContainmentConfirm, "POST /api/v1/auth/recovery/portal/containment/confirm"},
+		{RouteRecoveryPortalStatus, "GET /api/v1/auth/recovery/portal/status"},
+		{RouteRecoveryPortalCrucibleReverify, "POST /api/v1/auth/recovery/portal/crucible/reverify"},
+		{RouteRecoveryPortalCrucibleSend, "POST /api/v1/auth/recovery/portal/crucible/send-code"},
+		{RouteRecoveryPortalCrucibleVerify, "POST /api/v1/auth/recovery/portal/crucible/verify"},
+		{RouteRecoveryPortalRemediationSummary, "GET /api/v1/auth/recovery/portal/remediation/summary"},
+		{RouteRecoveryPortalRemediationEmail, "POST /api/v1/auth/recovery/portal/remediation/email"},
+		{RouteRecoveryPortalRemediationPhone, "POST /api/v1/auth/recovery/portal/remediation/phone"},
+		{RouteRecoveryPortalRemediationPassword, "POST /api/v1/auth/recovery/portal/remediation/password"},
+		{RouteRecoveryPortalRemediationMFA, "POST /api/v1/auth/recovery/portal/remediation/mfa"},
+		{RouteRecoveryPortalRemediationIOC, "POST /api/v1/auth/recovery/portal/remediation/ioc"},
+		{RouteRecoveryPortalComplete, "POST /api/v1/auth/recovery/portal/complete"},
+		{RouteRecoveryPortalLogout, "POST /api/v1/auth/recovery/portal/logout"},
+	}
+
+	for _, tc := range portalReasons {
+		t.Run("reason/"+tc.wire, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "events.jsonl")
+			clock := newFakeClock(time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC))
+			w := newWriter(path, ServiceControlPlane, nil, clock.Now, newUUIDv4)
+			w.Emit(context.Background(), Event{
+				EventType:  EventSecurityControl,
+				Outcome:    OutcomeSuccess,
+				Severity:   SeverityMedium,
+				ReasonCode: tc.reason,
+			})
+			clock.Advance(time.Second)
+			require.NoError(t, w.Close())
+			require.Zero(t, w.Health().ValidationFailures)
+			line := readOneJSONLine(t, path)
+			reason, ok := line["reason_code"].(string)
+			require.True(t, ok)
+			require.Equal(t, tc.wire, reason)
+		})
+	}
+
+	for _, tc := range portalRoutes {
+		t.Run("route/"+tc.wire, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "events.jsonl")
+			clock := newFakeClock(time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC))
+			w := newWriter(path, ServiceControlPlane, nil, clock.Now, newUUIDv4)
+			w.Emit(context.Background(), Event{
+				EventType:     EventSecurityControl,
+				Outcome:       OutcomeSuccess,
+				Severity:      SeverityInformational,
+				ReasonCode:    ReasonRecoveryContainmentStarted,
+				RouteTemplate: tc.route,
+			})
+			clock.Advance(time.Second)
+			require.NoError(t, w.Close())
+			require.Zero(t, w.Health().ValidationFailures)
+			line := readOneJSONLine(t, path)
+			route, ok := line["route_template"].(string)
+			require.True(t, ok)
+			require.Equal(t, tc.wire, route)
+		})
+	}
+
+	t.Run("control: unknown recovery portal reason and route are refused", func(t *testing.T) {
+		w := newWriter(filepath.Join(t.TempDir(), "events.jsonl"), ServiceControlPlane, nil, time.Now, newUUIDv4)
+		w.Emit(context.Background(), Event{
+			EventType:  EventSecurityControl,
+			Outcome:    OutcomeDenied,
+			Severity:   SeverityHigh,
+			ReasonCode: "recovery_portal_unknown",
+		})
+		w.Emit(context.Background(), Event{
+			EventType:     EventSecurityControl,
+			Outcome:       OutcomeDenied,
+			Severity:      SeverityHigh,
+			ReasonCode:    ReasonRecoveryContainmentDenied,
+			RouteTemplate: "POST /api/v1/auth/recovery/portal/unknown",
+		})
+		require.Equal(t, uint64(2), w.Health().ValidationFailures)
+	})
+}
+
 func TestWriterRejectsUnknownEnumAndEvidence(t *testing.T) {
 	w := newWriter(filepath.Join(t.TempDir(), "events.jsonl"), ServiceControlPlane, nil, time.Now, newUUIDv4)
 	w.Emit(context.Background(), Event{EventType: EventType("unknown")})

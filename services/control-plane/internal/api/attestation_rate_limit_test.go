@@ -20,8 +20,8 @@ func TestRouterAttestationRateLimits_Wiring(t *testing.T) {
 	source := string(sourceBytes)
 
 	for _, snippet := range []string{
-		"v1.POST(\"/attestation/verify\",\n\t\t\tmiddleware.AuthRequired(cfg.JWTSecret, redis, db, credFence),\n\t\t\tmiddleware.RequireSessionHeaderMatchesToken(),\n\t\t\tmiddleware.RateLimitByUserFailClosed(redis, 30, 1*time.Minute),",
-		"v1.POST(\"/attestation/challenge\",\n\t\t\tmiddleware.AuthRequired(cfg.JWTSecret, redis, db, credFence),\n\t\t\tmiddleware.RequireSessionHeaderMatchesToken(),\n\t\t\tmiddleware.RateLimitByUserFailClosed(redis, 30, 1*time.Minute),",
+		"v1.POST(\"/attestation/verify\",\n\t\t\tmiddleware.AuthRequired(cfg.JWTSecret, redis, db, credFence),\n\t\t\tmiddleware.RequireInRecoveryLockdown(db, redis),\n\t\t\tmiddleware.RequireSessionHeaderMatchesToken(),\n\t\t\tmiddleware.RateLimitByUserFailClosed(redis, 30, 1*time.Minute),",
+		"v1.POST(\"/attestation/challenge\",\n\t\t\tmiddleware.AuthRequired(cfg.JWTSecret, redis, db, credFence),\n\t\t\tmiddleware.RequireInRecoveryLockdown(db, redis),\n\t\t\tmiddleware.RequireSessionHeaderMatchesToken(),\n\t\t\tmiddleware.RateLimitByUserFailClosed(redis, 30, 1*time.Minute),",
 		"v1.POST(\"/internal/attestation/publish/spa\",\n\t\t\tmiddleware.RateLimitByIPFailClosed(redis, 20, 1*time.Minute),",
 		"v1.POST(\"/internal/attestation/publish/binary\",\n\t\t\tmiddleware.RateLimitByIPFailClosed(redis, 20, 1*time.Minute),",
 	} {
