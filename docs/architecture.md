@@ -74,8 +74,8 @@ The client can read `GET /api/v1/client/config`, `GET /api/v1/server/capabilitie
 
 An authenticated owner can enroll optional phone MFA only after recording consent for the current disclosure version. A verified phone on an account with hardened recovery requires email and phone proofs from the same recovery ceremony. A partial proof does not authorize recovery. [Phone MFA runbook](runbooks/phone-mfa.md) · [Authentication API](api/openapi.yaml)
 
-1. The client sends the password to the control plane over TLS.
-2. The control plane checks the password hash and any required MFA challenge.
+1. The client derives a proof from the password and sends the proof to the control plane over TLS. Current apps never send the password. Apps from before this sign-in still send it, and only for an account that has not moved ([ADR-0051](adr/0051-nonmedia-e2ee-context-and-credential-domains.md)).
+2. The control plane checks the proof against the stored hash, and any required MFA challenge.
 3. The control plane issues a short-lived access JWT and a separate opaque refresh token. It stores a hash of the refresh token.
 4. The client requests a single-use ticket at `POST /api/v1/auth/ws-ticket`.
 5. The client presents the ticket to open the messaging connection at `/api/v1/ws`.
