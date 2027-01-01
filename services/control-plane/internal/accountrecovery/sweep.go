@@ -12,14 +12,16 @@ const SweepBatchSize = 500
 
 // expiredSweeps are the statements SweepExpired repeats until a short batch.
 // Each picks its rows with SKIP LOCKED, so a row that a request holds waits for
-// the next pass and the row lock rechecks the expiry. Snapshots lock in the
-// canonical order (users -> account_recovery_states -> account_recovery_snapshots),
-// skip an account being erased, and keep unconsumed snapshots while the account
-// is in in_recovery. FOR SHARE OF ars forces PostgreSQL READ COMMITTED EPQ to
-// re-evaluate state against the latest committed row so a concurrent
-// EnterInRecoveryTx cannot lose its snapshot. Orphan snapshots without a state
-// row are swept separately because FOR SHARE cannot lock the nullable side of a
-// LEFT JOIN and EnterInRecoveryTx requires an existing state row.
+// the next pass and the row lock rechecks the expiry. Snapshots skip an account
+// being erased and keep unconsumed snapshots while the account is in
+// in_recovery. PostgreSQL's runtime lock order across multiple FOR ... OF
+// clauses follows the join plan; SKIP LOCKED on every lock clause prevents
+// deadlocks regardless of that order. FOR SHARE OF ars forces PostgreSQL READ
+// COMMITTED EPQ to re-evaluate state against the latest committed row so a
+// concurrent EnterInRecoveryTx cannot lose its snapshot. Orphan snapshots
+// without a state row are swept separately because FOR SHARE cannot lock the
+// nullable side of a LEFT JOIN and EnterInRecoveryTx requires an existing state
+// row.
 var expiredSweeps = []struct{ name, query string }{
 	{"snapshots", `
 		DELETE FROM account_recovery_snapshots

@@ -26,7 +26,9 @@ const (
 var (
 	// ErrContainmentFailed is returned for every Step 1 containment failure class.
 	ErrContainmentFailed = errors.New("recovery containment failed")
-	// ErrSnapshotNotFound indicates no active unconsumed, unexpired snapshot matched.
+	// ErrSnapshotNotFound indicates no active unconsumed snapshot matched
+	// (unexpired outside StateInRecovery, or any unconsumed snapshot while
+	// the account is in StateInRecovery).
 	ErrSnapshotNotFound = errors.New("account recovery snapshot not found")
 )
 
