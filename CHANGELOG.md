@@ -30,8 +30,17 @@ belongs in it, and write it if the section has none. Do not edit the
 
 ## [Prerelease]
 
+## [1.0.1] - 2027-01-01
+
+This is the first published release with the [1.0.0 changes](https://github.com/Concord-Voice/Self-Hosted/blob/v1.0.1/CHANGELOG.md#100---2027-01-01), because the update tests of 1.0.0 found the problem fixed here. Backups are now encrypted with a key that you keep off the server, and the server makes none after the update until you set that key up. Personal records are deleted sooner, so read the 1.0.0 changes, copy out what you still need and take a rollback point before you update.
+
+### Fixed
+
+- **Updates:** Running `up` again with nothing changed could end with an error that voice "cannot self-retire", while voice kept running. `up` now waits up to 30 seconds for the media plane to reconnect to the new control plane before it replaces it.
+
 ## [1.0.0] - 2027-01-01
 
+This version was never published, and its contents shipped in 1.0.1.
 This is the 1.0 release of the server behind Concord Voice, for people who want to run it on their own machine. Backups are now encrypted with a key that you keep off the server, and the server makes none after the update until you set that key up. Personal records are deleted sooner, so copy out what you still need and take a rollback point before you update.
 
 ### Added
