@@ -4,11 +4,12 @@ Concord Voice builds privacy- and security-critical software. We take vulnerabil
 
 ## Supported Versions
 
-| Version | Supported |
-| ------- | --------- |
-| 0.x.x   | Yes       |
+| Version            | Security fixes |
+| ------------------ | -------------- |
+| The newest release | Yes            |
+| Any older release  | No             |
 
-**Note:** Concord Voice ships continuously on the v0.2.x beta line (current release v0.2.41), with v1.0 targeted for January 2027. Security updates are provided for the current release.
+Fixes ship in the next patch, minor or major release. They are not added to older releases, so update to the newest release of the [server](https://github.com/Concord-Voice/Self-Hosted/releases), the [desktop app](https://github.com/Concord-Voice/Desktop/releases) or the mobile app to get them. If we name a version for long-term support, this table will list it. There is none today.
 
 ## Reporting a Vulnerability
 
@@ -59,7 +60,7 @@ This policy applies to all repositories under the [Concord Voice organization](h
 
 ## Bug Bounty Program
 
-**Status:** targeted for v1.0.0. A formal program has not launched, and we are not currently paying vulnerability rewards. In the interim, reports are welcome through the channels above and researchers are credited in the Acknowledgements section below.
+**Status:** a formal program has not launched, and we are not currently paying vulnerability rewards. In the interim, reports are welcome through the channels above and researchers are credited in the Acknowledgements section below.
 
 Anticipated in scope:
 
@@ -206,7 +207,7 @@ git log --grep="Co-Authored-By.*Claude" --all -- "<affected-file-pattern>"
 
 **Last full internal audit:** internal security audit, 2026-03-27 — covering multi-factor authentication and WebAuthn, role-based access control, CORS hardening, credential extraction defenses, token theft detection, device binding, and recovery circles. Automated security scanning runs continuously; see "Static and dynamic analysis in CI" above.
 
-**Next audit:** a formal third-party audit is planned ahead of the v1.0 release.
+**Next audit:** a formal third-party audit is planned.
 
 ## Compliance
 
@@ -248,4 +249,4 @@ Thank you for helping keep Concord Voice and its users safe.
 
 ---
 
-**Last Updated:** 2026-08-20
+**Last Updated:** 2027-01-01
