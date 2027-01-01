@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"io"
+	"strings"
 	"testing"
 	"time"
 
@@ -13,6 +14,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 	"github.com/google/uuid"
+	"github.com/lib/pq"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -73,4 +75,72 @@ func TestRetentionPassesTakeNoTimeFromOtherTasks(t *testing.T) {
 	runCleanupWithLoginFamilySweep(t.Context(), db, rdb, logger.NewWithWriter(io.Discard), func(context.Context) { ownershipRan = true },
 		time.Nanosecond, loginfamily.SweepRetiredEvidence)
 	assert.Equal(t, 2, bounded)
+}
+
+func TestRunCleanupExpiresOnlyExpiredAccountRecoveryIOCsAsRuntimeRole(t *testing.T) {
+	db, rdb := loginFamilyCleanupStores(t)
+	userID := testdb.CreateUser(t, db).String()
+
+	var expiredID, liveID string
+	err := db.QueryRowContext(t.Context(), `
+		INSERT INTO account_recovery_iocs (user_id, kind, value_digest, reported_at, expires_at)
+		VALUES ($1, 'session', decode(repeat('aa', 32), 'hex'), now() - interval '2 hours', now() - interval '1 hour')
+		RETURNING id`, userID).Scan(&expiredID)
+	require.NoError(t, err)
+	require.NotEmpty(t, expiredID)
+
+	err = db.QueryRowContext(t.Context(), `
+		INSERT INTO account_recovery_iocs (user_id, kind, value_digest, reported_at, expires_at)
+		VALUES ($1, 'session', decode(repeat('bb', 32), 'hex'), now(), now() + interval '45 days')
+		RETURNING id`, userID).Scan(&liveID)
+	require.NoError(t, err)
+	require.NotEmpty(t, liveID)
+
+	_, err = db.ExecContext(t.Context(), `DELETE FROM account_recovery_iocs WHERE id = $1`, expiredID)
+	require.Error(t, err)
+	var pqErr *pq.Error
+	require.ErrorAs(t, err, &pqErr)
+	assert.Equal(t, "42501", string(pqErr.Code))
+
+	var count int
+	require.NoError(t, db.QueryRowContext(t.Context(),
+		`SELECT count(*) FROM account_recovery_iocs WHERE user_id = $1`, userID).Scan(&count))
+	assert.Equal(t, 2, count)
+
+	var logs bytes.Buffer
+	runCleanup(t.Context(), db, rdb, logger.NewWithWriter(&logs), nil)
+
+	var remaining string
+	require.NoError(t, db.QueryRowContext(t.Context(),
+		`SELECT COALESCE(string_agg(id::text, ','), '') FROM account_recovery_iocs WHERE user_id = $1`, userID).Scan(&remaining))
+	assert.Equal(t, liveID, remaining)
+
+	firstRunLogs := logs.String()
+	var passLine string
+	for _, line := range strings.Split(firstRunLogs, "\n") {
+		if strings.Contains(line, `task="account recovery reports"`) {
+			passLine = line
+			break
+		}
+	}
+	require.NotEmpty(t, passLine)
+	assert.Contains(t, passLine, "level=INFO")
+	assert.Contains(t, passLine, "removed data at its limit")
+	assert.Contains(t, passLine, "count=1")
+	assert.NotContains(t, passLine, "past its limit or unchecked")
+	for _, identifier := range []string{userID, expiredID, liveID} {
+		assert.NotContains(t, firstRunLogs, identifier)
+	}
+
+	logs.Reset()
+	runCleanup(t.Context(), db, rdb, logger.NewWithWriter(&logs), nil)
+
+	var afterSecondRun string
+	require.NoError(t, db.QueryRowContext(t.Context(),
+		`SELECT COALESCE(string_agg(id::text, ','), '') FROM account_recovery_iocs WHERE user_id = $1`, userID).Scan(&afterSecondRun))
+	assert.Equal(t, liveID, afterSecondRun)
+	assert.NotContains(t, logs.String(), "account recovery reports")
+	for _, identifier := range []string{userID, expiredID, liveID} {
+		assert.NotContains(t, logs.String(), identifier)
+	}
 }
