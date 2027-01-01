@@ -24,20 +24,20 @@ const (
 
 // SessionAnomaly represents a row in account_recovery_session_anomalies.
 type SessionAnomaly struct {
-	ID                    string
-	SnapshotID            string
-	UserID                string
-	SessionID             string
-	FamilyID              string
-	DeviceName            string
-	UserAgent             string
-	IPPrefix              string
-	DeviceFingerprintHMAC []byte
-	SessionCreatedAt      time.Time
-	LastUsedAt            time.Time
-	RevokedAt             *time.Time
-	UsedNewCredentials    bool
-	IsSuspicious          bool
+	ID                    string     `json:"id"`
+	SnapshotID            string     `json:"snapshot_id"`
+	UserID                string     `json:"user_id"`
+	SessionID             string     `json:"session_id"`
+	FamilyID              string     `json:"family_id"`
+	DeviceName            string     `json:"device_name"`
+	UserAgent             string     `json:"user_agent"`
+	IPPrefix              string     `json:"ip_prefix"`
+	DeviceFingerprintHMAC []byte     `json:"-"`
+	SessionCreatedAt      time.Time  `json:"session_created_at"`
+	LastUsedAt            time.Time  `json:"last_used_at"`
+	RevokedAt             *time.Time `json:"revoked_at,omitempty"`
+	UsedNewCredentials    bool       `json:"used_new_credentials"`
+	IsSuspicious          bool       `json:"is_suspicious"`
 }
 
 // MaskIPPrefix masks an IP address or CIDR to /24 (IPv4) or /48 (IPv6).

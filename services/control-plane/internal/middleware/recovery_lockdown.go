@@ -26,6 +26,7 @@ const (
 
 	inRecoveryState       = "in_recovery"
 	inRecoveryMarkerValue = "1"
+	inRecoveryMarkerTTL   = 5 * time.Minute
 	inRecoveryErrMsg      = "Account is currently in recovery"
 	inRecoveryTimeout     = 2 * time.Second
 )
@@ -47,7 +48,7 @@ func SetInRecoveryMarker(ctx context.Context, rdb *redis.Client, userID string, 
 
 	key := InRecoveryRedisKey(userID)
 	if inRecovery {
-		if err := rdb.Set(writeCtx, key, inRecoveryMarkerValue, 0).Err(); err != nil {
+		if err := rdb.Set(writeCtx, key, inRecoveryMarkerValue, inRecoveryMarkerTTL).Err(); err != nil {
 			return fmt.Errorf("set in-recovery marker: %w", err)
 		}
 		return nil
@@ -148,7 +149,7 @@ func backfillInRecoveryMarker(ctx context.Context, rdb *redis.Client, userID str
 	backfillCtx, cancel := context.WithTimeout(ctx, inRecoveryTimeout)
 	defer cancel()
 
-	_ = rdb.Set(backfillCtx, InRecoveryRedisKey(userID), inRecoveryMarkerValue, 0).Err()
+	_ = rdb.Set(backfillCtx, InRecoveryRedisKey(userID), inRecoveryMarkerValue, inRecoveryMarkerTTL).Err()
 }
 
 func authenticatedUserID(c *gin.Context) (string, bool) {

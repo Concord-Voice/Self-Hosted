@@ -392,6 +392,62 @@ func TestCreateCrucibleChannelChallengeTxUnit(t *testing.T) {
 			t.Fatal("expected error from insert query")
 		}
 	})
+
+	t.Run("expired exhausted row cannot be reset", func(t *testing.T) {
+		db := newFakeDB(t, &fakeDBState{
+			queryFn: func(q string, _ []driver.NamedValue) (driver.Rows, error) {
+				if strings.Contains(q, "cooldown_active") {
+					return fakeCrucibleChallengeRows("c-expired", CrucibleChannelPrimaryEmail, 1, MaxChallengeFailedAttempts, true, false), nil
+				}
+				t.Fatalf("unexpected query: %s", q)
+				return nil, nil
+			},
+		})
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = tx.Rollback() }()
+
+		if _, _, err := CreateCrucibleChannelChallengeTx(ctx, tx, CreateCrucibleChallengeInput{
+			UserID: "u1", PortalSessionID: "ps1", SnapshotID: "snap1", Channel: CrucibleChannelPrimaryEmail,
+		}); !errors.Is(err, ErrChallengeExhausted) {
+			t.Fatalf("got %v, want ErrChallengeExhausted", err)
+		}
+	})
+
+	t.Run("cumulative sends across expired rows cannot be reset", func(t *testing.T) {
+		db := newFakeDB(t, &fakeDBState{
+			queryFn: func(q string, _ []driver.NamedValue) (driver.Rows, error) {
+				if strings.Contains(q, "cooldown_active") {
+					return &fakeRows{
+						cols: []string{
+							"id", "user_id", "portal_session_id", "snapshot_id", "channel", "destination_digest",
+							"send_count", "failed_attempts", "verified_at", "consumed_at",
+							"expires_at", "created_at", "updated_at", "expired", "cooldown_active",
+						},
+						data: [][]driver.Value{
+							{"c2", "u1", "ps1", "snap1", string(CrucibleChannelPrimaryEmail), "sha256:dest", int64(2), int64(1), nil, nil, testNow.Add(-time.Minute), testNow, testNow, true, false},
+							{"c1", "u1", "ps1", "snap1", string(CrucibleChannelPrimaryEmail), "sha256:dest", int64(MaxChallengeSends - 2), int64(1), nil, testNow, testNow.Add(-time.Hour), testNow, testNow, true, false},
+						},
+					}, nil
+				}
+				t.Fatalf("unexpected query: %s", q)
+				return nil, nil
+			},
+		})
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = tx.Rollback() }()
+
+		if _, _, err := CreateCrucibleChannelChallengeTx(ctx, tx, CreateCrucibleChallengeInput{
+			UserID: "u1", PortalSessionID: "ps1", SnapshotID: "snap1", Channel: CrucibleChannelPrimaryEmail,
+		}); !errors.Is(err, ErrChallengeSendLimit) {
+			t.Fatalf("got %v, want ErrChallengeSendLimit", err)
+		}
+	})
 }
 
 func TestVerifyCrucibleChannelCodeTxUnit(t *testing.T) {

@@ -296,7 +296,11 @@ func (h *Handler) admitRegisteredClient(c *gin.Context, userID uuid.UUID, client
 	if err := h.checkInRecovery(c.Request.Context(), userID.String()); err != nil {
 		client.stopTokenExpiry()
 		log.Printf("Evicting WebSocket client for user %s: recovery containment check refused: %v", sanitizeLogValue(userID.String()), err)
-		client.closeRevokedConnection()
+		if errors.Is(err, errAccountInRecovery) {
+			client.closeRevokedConnection()
+		} else {
+			closeRetryableConnection(client, "Authentication temporarily unavailable")
+		}
 		client.cancelIngressLifecycle()
 		client.requestUnregister()
 		return false
@@ -320,6 +324,25 @@ func (h *Handler) admitRegisteredClient(c *gin.Context, userID uuid.UUID, client
 }
 
 var errAccountInRecovery = errors.New("account in recovery")
+
+// closeRetryableConnection sends RFC 6455 1013 (Try Again Later) before
+// closing so clients treat transient dependency outages as retryable rather
+// than a terminal session revocation.
+func closeRetryableConnection(client *Client, reason string) {
+	if client.Conn == nil {
+		return
+	}
+	if err := client.Conn.WriteControl(
+		websocket.CloseMessage,
+		websocket.FormatCloseMessage(websocket.CloseTryAgainLater, reason),
+		time.Now().Add(time.Second),
+	); err != nil {
+		log.Printf("WebSocket retryable close frame failed: %s", describeSocketFailure(err))
+	}
+	if err := client.Conn.Close(); err != nil && !alreadyDisconnected(err) {
+		log.Printf("Failed to close retryable WebSocket: %s", describeSocketFailure(err))
+	}
+}
 
 // webSocketAuthFailure maps an authentication error to its HTTP status and
 // client-facing message.

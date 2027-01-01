@@ -151,18 +151,21 @@ func CreateCrucibleChannelChallengeTx(ctx context.Context, tx *sql.Tx, in Create
 	}
 	codeSum := sha256.Sum256([]byte(code))
 
-	ch, found, err := lockLatestCrucibleChallengeTx(ctx, tx, in.PortalSessionID, in.Channel)
+	locked, err := lockCrucibleChallengesTx(ctx, tx, in.PortalSessionID, in.Channel)
 	if err != nil {
 		return CrucibleChallenge{}, "", err
 	}
-	if found && ch.usable {
-		if ch.row.SendCount >= MaxChallengeSends {
-			return CrucibleChallenge{}, "", ErrChallengeSendLimit
-		}
-		if ch.cooldownActive {
+	if locked.totalFailed >= MaxChallengeFailedAttempts {
+		return CrucibleChallenge{}, "", ErrChallengeExhausted
+	}
+	if locked.totalSends >= MaxChallengeSends {
+		return CrucibleChallenge{}, "", ErrChallengeSendLimit
+	}
+	if locked.hasLatest && locked.latest.usable {
+		if locked.latest.cooldownActive {
 			return CrucibleChallenge{}, "", ErrChallengeSendCooldown
 		}
-		updated, err := updateCrucibleChallengeSendTx(ctx, tx, ch.row.ID, codeSum[:], in.DestinationDigest, ttl)
+		updated, err := updateCrucibleChallengeSendTx(ctx, tx, locked.latest.row.ID, codeSum[:], in.DestinationDigest, ttl)
 		if err != nil {
 			return CrucibleChallenge{}, "", err
 		}
@@ -182,42 +185,62 @@ type lockedCrucibleChallenge struct {
 	cooldownActive bool
 }
 
-func lockLatestCrucibleChallengeTx(ctx context.Context, tx *sql.Tx, sessionID string, channel CrucibleChannel) (lockedCrucibleChallenge, bool, error) {
-	var (
-		out      lockedCrucibleChallenge
-		chanStr  string
-		expired  bool
-		consumed sql.NullTime
-	)
-	err := tx.QueryRowContext(ctx, `
+type lockedCrucibleChallengeSummary struct {
+	latest      lockedCrucibleChallenge
+	hasLatest   bool
+	totalSends  int
+	totalFailed int
+}
+
+func lockCrucibleChallengesTx(ctx context.Context, tx *sql.Tx, sessionID string, channel CrucibleChannel) (lockedCrucibleChallengeSummary, error) {
+	rows, err := tx.QueryContext(ctx, `
 		SELECT id, user_id, portal_session_id, snapshot_id, channel, destination_digest,
 		       send_count, failed_attempts, verified_at, consumed_at,
 		       expires_at, created_at, updated_at,
 		       (expires_at <= clock_timestamp()) AS expired,
 		       (send_count > 0 AND updated_at > clock_timestamp() - ($3 * interval '1 millisecond')) AS cooldown_active
 		FROM account_recovery_crucible_challenges
-		WHERE portal_session_id = $1 AND channel = $2 AND consumed_at IS NULL
+		WHERE portal_session_id = $1 AND channel = $2
 		ORDER BY created_at DESC, id DESC
-		LIMIT 1
 		FOR UPDATE`,
 		sessionID, string(channel), ChallengeSendCooldown.Milliseconds(),
-	).Scan(
-		&out.row.ID, &out.row.UserID, &out.row.PortalSessionID, &out.row.SnapshotID,
-		&chanStr, &out.row.DestinationDigest,
-		&out.row.SendCount, &out.row.FailedAttempts, &out.row.VerifiedAt, &consumed,
-		&out.row.ExpiresAt, &out.row.CreatedAt, &out.row.UpdatedAt,
-		&expired, &out.cooldownActive,
 	)
-	if errors.Is(err, sql.ErrNoRows) {
-		return lockedCrucibleChallenge{}, false, nil
-	}
 	if err != nil {
-		return lockedCrucibleChallenge{}, false, fmt.Errorf("accountrecovery: lock crucible challenge: %w", err)
+		return lockedCrucibleChallengeSummary{}, fmt.Errorf("accountrecovery: lock crucible challenge: %w", err)
 	}
-	out.row.Channel = CrucibleChannel(chanStr)
-	out.row.ConsumedAt = consumed
-	out.usable = !consumed.Valid && !expired && out.row.FailedAttempts < MaxChallengeFailedAttempts
-	return out, true, nil
+	defer func() { _ = rows.Close() }()
+
+	var summary lockedCrucibleChallengeSummary
+	for rows.Next() {
+		var (
+			cur      lockedCrucibleChallenge
+			chanStr  string
+			expired  bool
+			consumed sql.NullTime
+		)
+		if err := rows.Scan(
+			&cur.row.ID, &cur.row.UserID, &cur.row.PortalSessionID, &cur.row.SnapshotID,
+			&chanStr, &cur.row.DestinationDigest,
+			&cur.row.SendCount, &cur.row.FailedAttempts, &cur.row.VerifiedAt, &consumed,
+			&cur.row.ExpiresAt, &cur.row.CreatedAt, &cur.row.UpdatedAt,
+			&expired, &cur.cooldownActive,
+		); err != nil {
+			return lockedCrucibleChallengeSummary{}, fmt.Errorf("accountrecovery: scan crucible challenge: %w", err)
+		}
+		cur.row.Channel = CrucibleChannel(chanStr)
+		cur.row.ConsumedAt = consumed
+		cur.usable = !consumed.Valid && !expired && cur.row.FailedAttempts < MaxChallengeFailedAttempts
+		summary.totalSends += cur.row.SendCount
+		summary.totalFailed += cur.row.FailedAttempts
+		if !summary.hasLatest && !consumed.Valid {
+			summary.latest = cur
+			summary.hasLatest = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return lockedCrucibleChallengeSummary{}, fmt.Errorf("accountrecovery: iterate crucible challenges: %w", err)
+	}
+	return summary, nil
 }
 
 func updateCrucibleChallengeSendTx(ctx context.Context, tx *sql.Tx, id string, codeHash []byte, destDigest string, ttl time.Duration) (CrucibleChallenge, error) {

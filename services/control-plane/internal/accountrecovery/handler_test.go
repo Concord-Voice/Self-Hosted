@@ -1160,20 +1160,18 @@ func TestPortalHandler_CompleteRecoveryAndLogout(t *testing.T) {
 
 func TestPortalHandler_VerifySSOReauthInputPassthrough(t *testing.T) {
 	want := VerifySSOReauthInput{
-		Provider:      "google",
-		IDToken:       "id-token-123",
-		Nonce:         "nonce-abc",
-		ExpectedNonce: "nonce-expected",
-		CodeChallenge: "challenge-xyz",
-		CodeVerifier:  "verifier-789",
+		Provider:     "google",
+		State:        "state-expected",
+		IDToken:      "id-token-123",
+		Nonce:        "nonce-abc",
+		CodeVerifier: "verifier-789",
 	}
 
 	ssoFields := func(base map[string]any) map[string]any {
 		base["sso_provider"] = want.Provider
+		base["sso_state"] = want.State
 		base["sso_id_token"] = want.IDToken
 		base["sso_nonce"] = want.Nonce
-		base["sso_expected_nonce"] = want.ExpectedNonce
-		base["sso_code_challenge"] = want.CodeChallenge
 		base["sso_code_verifier"] = want.CodeVerifier
 		return base
 	}
@@ -1284,6 +1282,29 @@ func testSnapshotRowsWithOptions(mutate func(row []driver.Value)) *fakeRows {
 
 func testErrBoom() error {
 	return errors.New("boom")
+}
+
+func TestClientIP(t *testing.T) {
+	tests := []struct {
+		name       string
+		remoteAddr string
+		want       string
+	}{
+		{name: "ipv4 with port", remoteAddr: "203.0.113.10:8080", want: "203.0.113.10"},
+		{name: "ipv4 without port", remoteAddr: "203.0.113.10", want: "203.0.113.10"},
+		{name: "ipv6 with port", remoteAddr: "[2001:db8::1]:443", want: "2001:db8::1"},
+		{name: "ipv6 without port", remoteAddr: "2001:db8::1", want: "2001:db8::1"},
+		{name: "ipv6 with whitespace", remoteAddr: "  [2001:db8::2]:8443  ", want: "2001:db8::2"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/", nil)
+			req.RemoteAddr = tc.remoteAddr
+			if got := clientIP(req); got != tc.want {
+				t.Fatalf("clientIP(%q) = %q, want %q", tc.remoteAddr, got, tc.want)
+			}
+		})
+	}
 }
 
 func TestPortalHandler_SecureCookieAlwaysTrue(t *testing.T) {

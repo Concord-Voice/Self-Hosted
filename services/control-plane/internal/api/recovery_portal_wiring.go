@@ -6,7 +6,10 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"database/sql"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -29,11 +32,18 @@ import (
 )
 
 const (
-	recoveryHMACSalt     = "concordvoice:recovery:v1"
-	recoveryHMACInfo     = "concordvoice:account-recovery:hmac-key:v1\x01"
-	recoveryCodeTTLMin   = 15
-	recoveryPhoneConsent = "recovery_restore"
+	recoveryHMACSalt       = "concordvoice:recovery:v1"
+	recoveryHMACInfo       = "concordvoice:account-recovery:hmac-key:v1\x01"
+	recoveryCodeTTLMin     = 15
+	recoveryPhoneConsent   = "recovery_restore"
+	recoverySSOStatePrefix = "recovery_sso_state:"
 )
+
+type recoverySSOStateRecord struct {
+	Provider      string `json:"provider"`
+	ExpectedNonce string `json:"expected_nonce"`
+	CodeChallenge string `json:"code_challenge"`
+}
 
 // deriveRecoveryHMACKey derives a dedicated, domain-separated 32-byte HMAC key
 // from jwtSecret using an HKDF-SHA256 extract/expand step.
@@ -221,15 +231,34 @@ func postCommitRecoveryClearMarker(ctx context.Context, rdb *redis.Client, log *
 }
 
 // verifyRecoverySSOReauth delegates fresh OIDC re-authentication verification
-// to oauth.VerifyRecoverySSOReauth with zero trust_sso_security bypass.
-func verifyRecoverySSOReauth(ctx context.Context, instanceType string, registry *oauth.Registry, snap accountrecovery.SnapshotData, in accountrecovery.VerifySSOReauthInput) (bool, error) {
-	if registry == nil {
+// to oauth.VerifyRecoverySSOReauth with server-side OIDC state binding and zero
+// trust_sso_security bypass.
+func verifyRecoverySSOReauth(ctx context.Context, rdb *redis.Client, instanceType string, registry *oauth.Registry, snap accountrecovery.SnapshotData, in accountrecovery.VerifySSOReauthInput) (bool, error) {
+	if registry == nil || rdb == nil {
+		return false, nil
+	}
+	state := strings.TrimSpace(in.State)
+	if state == "" {
 		return false, nil
 	}
 	providerName := strings.TrimSpace(strings.ToLower(in.Provider))
 	provider, err := registry.Get(providerName)
 	if err != nil {
 		return false, nil //nolint:nilerr // Unknown/unconfigured provider fails closed as (false, nil).
+	}
+	stateSum := sha256.Sum256([]byte(state))
+	key := recoverySSOStatePrefix + hex.EncodeToString(stateSum[:])
+	raw, err := rdb.GetDel(ctx, key).Result()
+	if err != nil {
+		return false, nil //nolint:nilerr // Missing/expired/replayed state or Redis error fails closed as (false, nil).
+	}
+	var rec recoverySSOStateRecord
+	if err := json.Unmarshal([]byte(raw), &rec); err != nil {
+		return false, nil //nolint:nilerr // Malformed state record fails closed as (false, nil).
+	}
+	recProvider := strings.TrimSpace(strings.ToLower(rec.Provider))
+	if recProvider == "" || subtle.ConstantTimeCompare([]byte(recProvider), []byte(providerName)) != 1 {
+		return false, nil
 	}
 	identities := make([]oauth.RecoverySSOIdentityTuple, len(snap.SSOIdentities))
 	for i, s := range snap.SSOIdentities {
@@ -242,12 +271,12 @@ func verifyRecoverySSOReauth(ctx context.Context, instanceType string, registry 
 	_, err = oauth.VerifyRecoverySSOReauth(ctx, oauth.RecoverySSOReauthInput{
 		InstanceType:       instanceType,
 		ProviderName:       providerName,
-		ExpectedProvider:   providerName,
+		ExpectedProvider:   recProvider,
 		Provider:           provider,
 		IDToken:            in.IDToken,
 		Nonce:              in.Nonce,
-		ExpectedNonce:      in.ExpectedNonce,
-		CodeChallenge:      in.CodeChallenge,
+		ExpectedNonce:      rec.ExpectedNonce,
+		CodeChallenge:      rec.CodeChallenge,
 		CodeVerifier:       in.CodeVerifier,
 		SnapshotIdentities: identities,
 	})
@@ -400,7 +429,7 @@ func buildRecoveryPortalHandler(w recoveryPortalWiring) *accountrecovery.PortalH
 			return verifyRecoveryPreChangeMFATx(ctx, tx, w.mfaKeyring, snap, method, code)
 		},
 		VerifySSOReauth: func(ctx context.Context, snap accountrecovery.SnapshotData, in accountrecovery.VerifySSOReauthInput) (bool, error) {
-			return verifyRecoverySSOReauth(ctx, instanceType, registry, snap, in)
+			return verifyRecoverySSOReauth(ctx, w.redis, instanceType, registry, snap, in)
 		},
 		SendChannelCode: func(ctx context.Context, channel accountrecovery.CrucibleChannel, snap accountrecovery.SnapshotData, code string) error {
 			return sendRecoveryChannelCode(ctx, w.emailSvc, channel, snap, code)

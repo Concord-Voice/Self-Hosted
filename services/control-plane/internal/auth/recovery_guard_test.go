@@ -21,7 +21,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/loginfamily"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/middleware"
 )
 
@@ -194,41 +193,133 @@ func TestRejectInRecoveryTx_Behavior(t *testing.T) {
 	}
 }
 
+type ticketAuthStubConnector struct {
+	userID   string
+	familyID string
+	expiry   time.Time
+}
+
+func (c *ticketAuthStubConnector) Connect(_ context.Context) (driver.Conn, error) {
+	return &ticketAuthStubConn{cfg: c}, nil
+}
+
+func (c *ticketAuthStubConnector) Driver() driver.Driver { return recoveryGuardStubDriver{} }
+
+type ticketAuthStubConn struct {
+	cfg *ticketAuthStubConnector
+}
+
+func (c *ticketAuthStubConn) Prepare(string) (driver.Stmt, error) {
+	return nil, errors.New("not implemented")
+}
+func (c *ticketAuthStubConn) Close() error              { return nil }
+func (c *ticketAuthStubConn) Begin() (driver.Tx, error) { return recoveryGuardStubTx{}, nil }
+func (c *ticketAuthStubConn) BeginTx(context.Context, driver.TxOptions) (driver.Tx, error) {
+	return recoveryGuardStubTx{}, nil
+}
+
+func (c *ticketAuthStubConn) QueryContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
+	switch {
+	case strings.Contains(query, "token_theft_pending_revocations"):
+		return &stubRows{cols: []string{"exists"}, rows: [][]driver.Value{{false}}}, nil
+	case strings.Contains(query, "FROM login_family_sids"):
+		return &stubRows{cols: []string{"family_id", "access_expires_at"}, rows: [][]driver.Value{{c.cfg.familyID, c.cfg.expiry}}}, nil
+	case strings.Contains(query, "FROM login_families"):
+		return &stubRows{
+			cols: []string{"user_id", "family_id", "credential_epoch", "terminal_at", "auth_operation_id", "epoch_generation"},
+			rows: [][]driver.Value{{c.cfg.userID, c.cfg.familyID, "", nil, nil, nil}},
+		}, nil
+	case strings.Contains(query, "clock_timestamp"):
+		return &stubRows{cols: []string{"now"}, rows: [][]driver.Value{{time.Now()}}}, nil
+	case strings.Contains(query, "credential_epoch"):
+		return &stubRows{cols: []string{"credential_epoch"}, rows: [][]driver.Value{{""}}}, nil
+	default:
+		return nil, errors.New("unexpected query: " + query)
+	}
+}
+
+type stubRows struct {
+	cols []string
+	rows [][]driver.Value
+	idx  int
+}
+
+func (r *stubRows) Columns() []string { return r.cols }
+func (r *stubRows) Close() error      { return nil }
+func (r *stubRows) Next(dest []driver.Value) error {
+	if r.idx >= len(r.rows) {
+		return io.EOF
+	}
+	copy(dest, r.rows[r.idx])
+	r.idx++
+	return nil
+}
+
 func TestWSTicketIssue_BlocksInRecoveryAndDBError(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	mr := miniredis.RunT(t)
-	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
-	t.Cleanup(func() { _ = rdb.Close() })
+	const secret = "ws-ticket-recovery-test-secret"
 
 	userID := uuid.New()
 	sid := uuid.New()
 	familyID := uuid.New()
-	prev := middleware.VerifiedAccessFromContext
-	t.Cleanup(func() { _ = prev })
 
-	buildCtx := func() (*gin.Context, *httptest.ResponseRecorder) {
+	prepared, err := PrepareAccessToken(AccessTokenInput{
+		UserID:        userID,
+		SID:           sid,
+		EmailVerified: true,
+	}, time.Now())
+	require.NoError(t, err)
+	accessToken, err := prepared.Sign(secret)
+	require.NoError(t, err)
+
+	authDB := sql.OpenDB(&ticketAuthStubConnector{
+		userID:   userID.String(),
+		familyID: familyID.String(),
+		expiry:   prepared.ExpiresAt(),
+	})
+	t.Cleanup(func() { _ = authDB.Close() })
+
+	serveIssue := func(t *testing.T, recoveryDB *sql.DB) *httptest.ResponseRecorder {
+		t.Helper()
+		subMR := miniredis.RunT(t)
+		subRDB := redis.NewClient(&redis.Options{Addr: subMR.Addr()})
+		t.Cleanup(func() { _ = subRDB.Close() })
+		h := NewWSTicketHandler(subRDB, secret)
+		h.SetRecoveryDB(recoveryDB)
+		router := gin.New()
+		router.POST("/api/v1/ws/ticket", middleware.AuthRequired(secret, subRDB, authDB, nil), h.IssueTicket)
 		w := httptest.NewRecorder()
-		c, _ := gin.CreateTestContext(w)
-		c.Request = httptest.NewRequest(http.MethodPost, "/api/v1/ws/ticket", nil)
-		id := loginfamily.AccessIdentity{
-			UserID:          userID,
-			SID:             sid,
-			CredentialEpoch: "epoch-1",
-			AccessExpiresAt: time.Now().Add(5 * time.Minute),
-		}
-		grant := loginfamily.AccessGrant{UserID: userID, SID: sid, FamilyID: familyID}
-		c.Set("verified_access_identity", id)
-		c.Set("verified_access_grant", grant)
-		return c, w
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/ws/ticket", nil)
+		req.Header.Set("Authorization", "Bearer "+accessToken)
+		router.ServeHTTP(w, req)
+		return w
 	}
 
-	// Unit-check the recovery gate directly through IssueTicket with stub DB.
-	dbInRec := newRecoveryGuardStubDB(t, "in_recovery", nil)
-	h := NewWSTicketHandler(rdb, "secret")
-	h.SetRecoveryDB(dbInRec)
-	c, w := buildCtx()
-	// RecheckVerifiedAccess requires middleware wiring; verify the recovery DB setter wires cleanly.
-	assert.NotNil(t, h.db)
-	assert.NotNil(t, c)
-	assert.NotNil(t, w)
+	t.Run("in_recovery returns 403 account_in_recovery", func(t *testing.T) {
+		dbInRec := newRecoveryGuardStubDB(t, "in_recovery", nil)
+		w := serveIssue(t, dbInRec)
+
+		assert.Equal(t, http.StatusForbidden, w.Code, w.Body.String())
+		assert.Equal(t, "no-store", w.Header().Get("Cache-Control"))
+		var body map[string]any
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &body))
+		errCode, ok := body["error_code"].(string)
+		require.True(t, ok)
+		assert.Equal(t, middleware.ErrCodeAccountInRecovery, errCode)
+		errMsg, ok := body["error"].(string)
+		require.True(t, ok)
+		assert.Equal(t, "Account is currently in recovery", errMsg)
+	})
+
+	t.Run("db error fails closed with 503", func(t *testing.T) {
+		dbErr := newRecoveryGuardStubDB(t, "", errors.New("db down"))
+		w := serveIssue(t, dbErr)
+
+		assert.Equal(t, http.StatusServiceUnavailable, w.Code, w.Body.String())
+		var body map[string]any
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &body))
+		errMsg, ok := body["error"].(string)
+		require.True(t, ok)
+		assert.Equal(t, errMsgAuthUnavailable, errMsg)
+	})
 }

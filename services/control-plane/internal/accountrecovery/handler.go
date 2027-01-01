@@ -10,6 +10,7 @@ import (
 	"errors"
 	"io"
 	"mime"
+	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -88,31 +89,28 @@ type RemediateMFAInput struct {
 // VerifySSOReauthInput carries the fresh OIDC re-authentication proof
 // submitted for password-disabled SSO containment or Crucible verification.
 type VerifySSOReauthInput struct {
-	Provider      string
-	IDToken       string
-	Nonce         string
-	ExpectedNonce string
-	CodeChallenge string
-	CodeVerifier  string
+	Provider     string
+	State        string
+	IDToken      string
+	Nonce        string
+	CodeVerifier string
 }
 
 type ssoReauthReqFields struct {
-	SSOProvider      string `json:"sso_provider"`
-	SSOIDToken       string `json:"sso_id_token"`
-	SSONonce         string `json:"sso_nonce"`
-	SSOExpectedNonce string `json:"sso_expected_nonce"`
-	SSOCodeChallenge string `json:"sso_code_challenge"`
-	SSOCodeVerifier  string `json:"sso_code_verifier"`
+	SSOProvider     string `json:"sso_provider"`
+	SSOState        string `json:"sso_state"`
+	SSOIDToken      string `json:"sso_id_token"`
+	SSONonce        string `json:"sso_nonce"`
+	SSOCodeVerifier string `json:"sso_code_verifier"`
 }
 
 func (f ssoReauthReqFields) toInput() VerifySSOReauthInput {
 	return VerifySSOReauthInput{
-		Provider:      strings.TrimSpace(f.SSOProvider),
-		IDToken:       strings.TrimSpace(f.SSOIDToken),
-		Nonce:         strings.TrimSpace(f.SSONonce),
-		ExpectedNonce: strings.TrimSpace(f.SSOExpectedNonce),
-		CodeChallenge: strings.TrimSpace(f.SSOCodeChallenge),
-		CodeVerifier:  strings.TrimSpace(f.SSOCodeVerifier),
+		Provider:     strings.TrimSpace(f.SSOProvider),
+		State:        strings.TrimSpace(f.SSOState),
+		IDToken:      strings.TrimSpace(f.SSOIDToken),
+		Nonce:        strings.TrimSpace(f.SSONonce),
+		CodeVerifier: strings.TrimSpace(f.SSOCodeVerifier),
 	}
 }
 
@@ -562,11 +560,11 @@ func (h *PortalHandler) finishContainmentTx(w http.ResponseWriter, r *http.Reque
 }
 
 func clientIP(r *http.Request) string {
-	host, _, found := strings.Cut(strings.TrimSpace(r.RemoteAddr), ":")
-	if found {
+	raw := strings.TrimSpace(r.RemoteAddr)
+	if host, _, err := net.SplitHostPort(raw); err == nil {
 		return host
 	}
-	return strings.TrimSpace(r.RemoteAddr)
+	return raw
 }
 
 // PortalStatus handles GET /api/v1/auth/recovery/portal/status.
@@ -981,7 +979,7 @@ func (h *PortalHandler) RemediationEmail(w http.ResponseWriter, r *http.Request)
 	if !h.decodeJSON(w, r, defaultMaxBodyBytes, &req) {
 		return
 	}
-	ps, ok := h.requireCrucibleVerified(w, r)
+	_, ok := h.requireCrucibleVerified(w, r)
 	if !ok {
 		return
 	}
@@ -997,7 +995,7 @@ func (h *PortalHandler) RemediationEmail(w http.ResponseWriter, r *http.Request)
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	ps, ok = h.lockRemediationTx(w, r, tx)
+	ps, ok := h.lockRemediationTx(w, r, tx)
 	if !ok {
 		return
 	}
@@ -1038,7 +1036,7 @@ func (h *PortalHandler) RemediationPhone(w http.ResponseWriter, r *http.Request)
 	if !h.decodeJSON(w, r, defaultMaxBodyBytes, &req) {
 		return
 	}
-	ps, ok := h.requireCrucibleVerified(w, r)
+	_, ok := h.requireCrucibleVerified(w, r)
 	if !ok {
 		return
 	}
@@ -1054,7 +1052,7 @@ func (h *PortalHandler) RemediationPhone(w http.ResponseWriter, r *http.Request)
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	ps, ok = h.lockRemediationTx(w, r, tx)
+	ps, ok := h.lockRemediationTx(w, r, tx)
 	if !ok {
 		return
 	}
@@ -1102,7 +1100,7 @@ func (h *PortalHandler) RemediationPassword(w http.ResponseWriter, r *http.Reque
 	if !h.decodeJSON(w, r, passwordMaxBodyBytes, &req) {
 		return
 	}
-	ps, ok := h.requireCrucibleVerified(w, r)
+	_, ok := h.requireCrucibleVerified(w, r)
 	if !ok {
 		return
 	}
@@ -1138,7 +1136,7 @@ func (h *PortalHandler) RemediationPassword(w http.ResponseWriter, r *http.Reque
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	ps, ok = h.lockRemediationTx(w, r, tx)
+	ps, ok := h.lockRemediationTx(w, r, tx)
 	if !ok {
 		return
 	}
@@ -1207,7 +1205,7 @@ func (h *PortalHandler) RemediationMFA(w http.ResponseWriter, r *http.Request) {
 	if !h.decodeJSON(w, r, defaultMaxBodyBytes, &req) {
 		return
 	}
-	ps, ok := h.requireCrucibleVerified(w, r)
+	_, ok := h.requireCrucibleVerified(w, r)
 	if !ok {
 		return
 	}
@@ -1228,7 +1226,7 @@ func (h *PortalHandler) RemediationMFA(w http.ResponseWriter, r *http.Request) {
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	ps, ok = h.lockRemediationTx(w, r, tx)
+	ps, ok := h.lockRemediationTx(w, r, tx)
 	if !ok {
 		return
 	}
@@ -1270,7 +1268,7 @@ func (h *PortalHandler) RemediationIOC(w http.ResponseWriter, r *http.Request) {
 	if !h.decodeJSON(w, r, defaultMaxBodyBytes, &req) {
 		return
 	}
-	ps, ok := h.requireCrucibleVerified(w, r)
+	_, ok := h.requireCrucibleVerified(w, r)
 	if !ok {
 		return
 	}
@@ -1301,7 +1299,7 @@ func (h *PortalHandler) RemediationIOC(w http.ResponseWriter, r *http.Request) {
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	ps, ok = h.lockRemediationTx(w, r, tx)
+	ps, ok := h.lockRemediationTx(w, r, tx)
 	if !ok {
 		return
 	}

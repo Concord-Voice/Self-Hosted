@@ -144,7 +144,7 @@ func TestSetInRecoveryMarker(t *testing.T) {
 		assert.NoError(t, err)
 	})
 
-	t.Run("sets marker without TTL and clears it", func(t *testing.T) {
+	t.Run("sets marker with bounded TTL and clears it", func(t *testing.T) {
 		rdb := newRecoveryRedis(t)
 
 		err := SetInRecoveryMarker(context.Background(), rdb, testRecoveryUserID, true)
@@ -156,7 +156,8 @@ func TestSetInRecoveryMarker(t *testing.T) {
 
 		ttl, err := rdb.TTL(context.Background(), InRecoveryRedisKey(testRecoveryUserID)).Result()
 		require.NoError(t, err)
-		assert.Equal(t, time.Duration(-1), ttl)
+		assert.Greater(t, ttl, time.Duration(0))
+		assert.LessOrEqual(t, ttl, 5*time.Minute)
 
 		err = SetInRecoveryMarker(context.Background(), rdb, testRecoveryUserID, false)
 		require.NoError(t, err)
@@ -220,6 +221,11 @@ func TestCheckInRecovery(t *testing.T) {
 		val, getErr := rdb.Get(context.Background(), InRecoveryRedisKey(testRecoveryUserID)).Result()
 		require.NoError(t, getErr)
 		assert.Equal(t, "1", val)
+
+		ttl, ttlErr := rdb.TTL(context.Background(), InRecoveryRedisKey(testRecoveryUserID)).Result()
+		require.NoError(t, ttlErr)
+		assert.Greater(t, ttl, time.Duration(0))
+		assert.LessOrEqual(t, ttl, 5*time.Minute)
 	})
 
 	t.Run("redis hit short-circuits db query", func(t *testing.T) {

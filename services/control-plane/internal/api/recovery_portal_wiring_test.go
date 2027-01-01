@@ -8,6 +8,8 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"database/sql/driver"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -26,6 +28,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/credepoch"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/email"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/mfa"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/middleware"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/oauth"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/securityevent"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/websocket"
@@ -196,21 +199,41 @@ func TestVerifyRecoveryOldPassword(t *testing.T) {
 }
 
 func TestVerifyRecoverySSOReauth(t *testing.T) {
+	ctx := context.Background()
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = rdb.Close() })
+
+	seedState := func(state string, rec recoverySSOStateRecord) string {
+		t.Helper()
+		b, err := json.Marshal(rec)
+		if err != nil {
+			t.Fatalf("json.Marshal: %v", err)
+		}
+		sum := sha256.Sum256([]byte(state))
+		key := recoverySSOStatePrefix + hex.EncodeToString(sum[:])
+		if err := mr.Set(key, string(b)); err != nil {
+			t.Fatalf("mr.Set: %v", err)
+		}
+		return key
+	}
+
 	snap := accountrecovery.SnapshotData{
 		SSOIdentities: []accountrecovery.SSOIdentitySnap{
 			{ID: "id-1", Provider: "google", ProviderUserID: "sub-123"},
 		},
 	}
 	in := accountrecovery.VerifySSOReauthInput{
-		Provider:      "google",
-		IDToken:       "token",
-		Nonce:         "nonce",
-		ExpectedNonce: "nonce",
+		Provider:     "google",
+		State:        "state-token-1",
+		IDToken:      "token",
+		Nonce:        "nonce",
+		CodeVerifier: "verifier",
 	}
 
 	t.Run("nil registry fails closed", func(t *testing.T) {
 		for _, instanceType := range []string{"self-hosted", "hosted"} {
-			ok, err := verifyRecoverySSOReauth(context.Background(), instanceType, nil, snap, in)
+			ok, err := verifyRecoverySSOReauth(ctx, rdb, instanceType, nil, snap, in)
 			if err != nil {
 				t.Fatalf("instanceType %q: expected nil error, got %v", instanceType, err)
 			}
@@ -220,9 +243,10 @@ func TestVerifyRecoverySSOReauth(t *testing.T) {
 		}
 	})
 
-	t.Run("unregistered provider fails closed", func(t *testing.T) {
+	t.Run("nil redis fails closed", func(t *testing.T) {
 		reg := oauth.NewRegistry()
-		ok, err := verifyRecoverySSOReauth(context.Background(), "hosted", reg, snap, in)
+		reg.Register(stubWiringOAuthProvider{name: "google"})
+		ok, err := verifyRecoverySSOReauth(ctx, nil, "hosted", reg, snap, in)
 		if err != nil {
 			t.Fatalf("expected nil error, got %v", err)
 		}
@@ -231,15 +255,118 @@ func TestVerifyRecoverySSOReauth(t *testing.T) {
 		}
 	})
 
-	t.Run("registered stub provider fails closed on invalid token", func(t *testing.T) {
+	t.Run("empty state fails closed", func(t *testing.T) {
 		reg := oauth.NewRegistry()
 		reg.Register(stubWiringOAuthProvider{name: "google"})
-		ok, err := verifyRecoverySSOReauth(context.Background(), "self-hosted", reg, snap, in)
+		emptyState := in
+		emptyState.State = "   "
+		ok, err := verifyRecoverySSOReauth(ctx, rdb, "hosted", reg, snap, emptyState)
 		if err != nil {
 			t.Fatalf("expected nil error, got %v", err)
 		}
 		if ok {
 			t.Fatal("expected fail-closed false")
+		}
+	})
+
+	t.Run("unregistered provider fails closed", func(t *testing.T) {
+		reg := oauth.NewRegistry()
+		ok, err := verifyRecoverySSOReauth(ctx, rdb, "hosted", reg, snap, in)
+		if err != nil {
+			t.Fatalf("expected nil error, got %v", err)
+		}
+		if ok {
+			t.Fatal("expected fail-closed false")
+		}
+	})
+
+	t.Run("missing state fails closed", func(t *testing.T) {
+		reg := oauth.NewRegistry()
+		reg.Register(stubWiringOAuthProvider{name: "google"})
+		missingIn := in
+		missingIn.State = "missing-state-token"
+		ok, err := verifyRecoverySSOReauth(ctx, rdb, "hosted", reg, snap, missingIn)
+		if err != nil {
+			t.Fatalf("expected nil error, got %v", err)
+		}
+		if ok {
+			t.Fatal("expected fail-closed false")
+		}
+	})
+
+	t.Run("malformed state json fails closed and consumes key", func(t *testing.T) {
+		reg := oauth.NewRegistry()
+		reg.Register(stubWiringOAuthProvider{name: "google"})
+		sum := sha256.Sum256([]byte("malformed-state"))
+		key := recoverySSOStatePrefix + hex.EncodeToString(sum[:])
+		if err := mr.Set(key, "{not-json"); err != nil {
+			t.Fatalf("mr.Set: %v", err)
+		}
+		badIn := in
+		badIn.State = "malformed-state"
+		ok, err := verifyRecoverySSOReauth(ctx, rdb, "hosted", reg, snap, badIn)
+		if err != nil {
+			t.Fatalf("expected nil error, got %v", err)
+		}
+		if ok {
+			t.Fatal("expected fail-closed false")
+		}
+		if mr.Exists(key) {
+			t.Fatalf("expected malformed state key %q to be consumed", key)
+		}
+	})
+
+	t.Run("mismatched provider fails closed and consumes key", func(t *testing.T) {
+		reg := oauth.NewRegistry()
+		reg.Register(stubWiringOAuthProvider{name: "google"})
+		mismatchIn := in
+		mismatchIn.State = "mismatch-state"
+		key := seedState(mismatchIn.State, recoverySSOStateRecord{
+			Provider:      "apple",
+			ExpectedNonce: "nonce",
+			CodeChallenge: "challenge",
+		})
+		ok, err := verifyRecoverySSOReauth(ctx, rdb, "hosted", reg, snap, mismatchIn)
+		if err != nil {
+			t.Fatalf("expected nil error, got %v", err)
+		}
+		if ok {
+			t.Fatal("expected fail-closed false")
+		}
+		if mr.Exists(key) {
+			t.Fatalf("expected mismatched state key %q to be consumed", key)
+		}
+	})
+
+	t.Run("valid state is consumed once and replay is rejected", func(t *testing.T) {
+		reg := oauth.NewRegistry()
+		reg.Register(stubWiringOAuthProvider{name: "google"})
+		validIn := in
+		validIn.State = "valid-one-shot-state"
+		key := seedState(validIn.State, recoverySSOStateRecord{
+			Provider:      "google",
+			ExpectedNonce: "nonce",
+			CodeChallenge: "challenge",
+		})
+		if !mr.Exists(key) {
+			t.Fatalf("expected state key %q to exist before verification", key)
+		}
+		ok, err := verifyRecoverySSOReauth(ctx, rdb, "self-hosted", reg, snap, validIn)
+		if err != nil {
+			t.Fatalf("first call: expected nil error, got %v", err)
+		}
+		if ok {
+			t.Fatal("first call: expected fail-closed false for stub provider")
+		}
+		if mr.Exists(key) {
+			t.Fatalf("expected state key %q to be deleted after first call", key)
+		}
+		ok, err = verifyRecoverySSOReauth(ctx, rdb, "self-hosted", reg, snap, validIn)
+		if err != nil {
+			t.Fatalf("replay call: expected nil error, got %v", err)
+		}
+		if ok {
+			t.Fatal("replay call: expected fail-closed false")
 		}
 	})
 }
@@ -663,10 +790,20 @@ func TestRecoveryPortalWiring_PostCommitHelpers(t *testing.T) {
 	hub := websocket.NewHub(nil, rdb)
 
 	userID := uuid.NewString()
+	markerKey := middleware.InRecoveryRedisKey(userID)
 	postCommitRecoveryEvict(ctx, rdb, nil, log, userID)
+	if !mr.Exists(markerKey) {
+		t.Fatalf("expected Redis marker %q to exist after postCommitRecoveryEvict", markerKey)
+	}
 	postCommitRecoveryEvict(ctx, rdb, hub, log, "not-a-uuid")
 	postCommitRecoveryEvict(ctx, rdb, hub, log, userID)
+	if !mr.Exists(markerKey) {
+		t.Fatalf("expected Redis marker %q to exist after postCommitRecoveryEvict with hub", markerKey)
+	}
 	postCommitRecoveryClearMarker(ctx, rdb, log, userID)
+	if mr.Exists(markerKey) {
+		t.Fatalf("expected Redis marker %q to be deleted after postCommitRecoveryClearMarker", markerKey)
+	}
 
 	closedRDB := redis.NewClient(&redis.Options{Addr: mr.Addr()})
 	_ = closedRDB.Close()
@@ -699,8 +836,8 @@ func TestRecoveryPortalWiring_BuildHandler(t *testing.T) {
 	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
 	h.ContainmentConfirm(rec, req)
-	if rec.Code == 0 {
-		t.Fatal("expected HTTP status code")
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected status %d, got %d", http.StatusUnauthorized, rec.Code)
 	}
 	if len(emitter.events) == 0 {
 		t.Fatal("expected EmitEvent callback to fire on ContainmentConfirm")
@@ -718,8 +855,8 @@ func TestRecoveryPortalWiring_BuildHandler(t *testing.T) {
 	reqNil := httptest.NewRequest(http.MethodPost, "/api/v1/auth/recovery/portal/containment/confirm", strings.NewReader(`{"email":"old@example.com","old_password":"wrong"}`))
 	reqNil.Header.Set("Content-Type", "application/json")
 	hNil.ContainmentConfirm(recNil, reqNil)
-	if recNil.Code == 0 {
-		t.Fatal("expected HTTP status code")
+	if recNil.Code != http.StatusUnauthorized {
+		t.Fatalf("expected status %d, got %d", http.StatusUnauthorized, recNil.Code)
 	}
 }
 

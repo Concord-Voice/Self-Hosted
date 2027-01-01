@@ -3,6 +3,7 @@ package accountrecovery
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"testing"
 	"time"
@@ -60,6 +61,71 @@ func TestSessionAnomalyHelpersAndValidation(t *testing.T) {
 	}
 	if _, err := ListSessionAnomalies(ctx, nil, "s1"); !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("ListSessionAnomalies(nil) = %v, want ErrInvalidInput", err)
+	}
+}
+
+func TestSessionAnomalyJSONSerialization(t *testing.T) {
+	created := time.Date(2026, 12, 31, 10, 0, 0, 0, time.UTC)
+	lastUsed := time.Date(2026, 12, 31, 11, 0, 0, 0, time.UTC)
+	revoked := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
+
+	a := SessionAnomaly{
+		ID:                    "anom-1",
+		SnapshotID:            "snap-1",
+		UserID:                "user-1",
+		SessionID:             "sess-1",
+		FamilyID:              "fam-1",
+		DeviceName:            "Laptop",
+		UserAgent:             "UA/1",
+		IPPrefix:              "192.0.2.0/24",
+		DeviceFingerprintHMAC: []byte("secret-hmac-bytes"),
+		SessionCreatedAt:      created,
+		LastUsedAt:            lastUsed,
+		UsedNewCredentials:    true,
+		IsSuspicious:          true,
+	}
+
+	raw, err := json.Marshal(a)
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("json.Unmarshal: %v", err)
+	}
+
+	if _, exists := got["DeviceFingerprintHMAC"]; exists {
+		t.Fatal("DeviceFingerprintHMAC must not be serialized")
+	}
+	if _, exists := got["device_fingerprint_hmac"]; exists {
+		t.Fatal("device_fingerprint_hmac must not be serialized")
+	}
+	if _, exists := got["revoked_at"]; exists {
+		t.Fatal("revoked_at should be omitted when nil")
+	}
+
+	wantKeys := []string{
+		"id", "snapshot_id", "user_id", "session_id", "family_id",
+		"device_name", "user_agent", "ip_prefix", "session_created_at",
+		"last_used_at", "used_new_credentials", "is_suspicious",
+	}
+	for _, k := range wantKeys {
+		if _, exists := got[k]; !exists {
+			t.Fatalf("missing expected snake_case key %q in %v", k, got)
+		}
+	}
+
+	a.RevokedAt = &revoked
+	raw, err = json.Marshal(a)
+	if err != nil {
+		t.Fatalf("json.Marshal with revoked_at: %v", err)
+	}
+	got = nil
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("json.Unmarshal with revoked_at: %v", err)
+	}
+	if _, exists := got["revoked_at"]; !exists {
+		t.Fatal("expected revoked_at when non-nil")
 	}
 }
 
