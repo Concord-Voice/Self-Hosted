@@ -157,6 +157,7 @@ export function RecoveryApp() {
 
   useEffect(() => {
     setOnPortalSessionInvalid(() => {
+      bootAbortRef.current?.abort();
       clearSensitiveState();
       setBootError(
         "Your recovery portal session expired or was revoked. Start again to continue.",
@@ -248,7 +249,13 @@ export function RecoveryApp() {
   );
 
   const handleCruciblePassed = useCallback(() => {
+    setCrucibleReverifyRequired(false);
     setStep("remediation");
+  }, []);
+
+  const handleDeviceReverifyRequired = useCallback(() => {
+    setCrucibleReverifyRequired(true);
+    setStep("crucible");
   }, []);
 
   const handlePasswordRemediated = useCallback(() => {
@@ -379,10 +386,7 @@ export function RecoveryApp() {
               verifiedChannels={verifiedChannels}
               initialReverifyRequired={crucibleReverifyRequired}
               onChannelVerified={handleChannelVerified}
-              onPassed={() => {
-                setCrucibleReverifyRequired(false);
-                handleCruciblePassed();
-              }}
+              onPassed={handleCruciblePassed}
             />
           ) : null}
 
@@ -390,10 +394,7 @@ export function RecoveryApp() {
             <RemediationStep
               passwordRemediated={passwordRemediated}
               onPasswordRemediated={handlePasswordRemediated}
-              onDeviceReverifyRequired={() => {
-                setCrucibleReverifyRequired(true);
-                setStep("crucible");
-              }}
+              onDeviceReverifyRequired={handleDeviceReverifyRequired}
               onContinue={() => setStep("affirm")}
               onActionRecorded={handleActionRecorded}
               onIocReported={handleIocReported}

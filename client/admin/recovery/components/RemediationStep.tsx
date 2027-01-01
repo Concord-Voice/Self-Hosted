@@ -64,7 +64,12 @@ export function RemediationStep({
   const headingRef = useRef<HTMLHeadingElement>(null);
   const loadAbortRef = useRef<AbortController | null>(null);
   const actionAbortRef = useRef<AbortController | null>(null);
+  const onDeviceReverifyRequiredRef = useRef(onDeviceReverifyRequired);
   const baseId = useId();
+
+  useEffect(() => {
+    onDeviceReverifyRequiredRef.current = onDeviceReverifyRequired;
+  }, [onDeviceReverifyRequired]);
 
   const [loadedSummary, setLoadedSummary] =
     useState<RemediationSummaryResponse | null>(null);
@@ -109,9 +114,9 @@ export function RemediationStep({
           err instanceof RecoveryApiError &&
           err.status === 403 &&
           err.code === "device_reverify_required" &&
-          onDeviceReverifyRequired !== undefined
+          onDeviceReverifyRequiredRef.current !== undefined
         ) {
-          onDeviceReverifyRequired();
+          onDeviceReverifyRequiredRef.current();
           return;
         }
         setLoadError(
@@ -122,7 +127,7 @@ export function RemediationStep({
     return () => {
       controller.abort();
     };
-  }, [externalSummary, reloadTick, onDeviceReverifyRequired]);
+  }, [externalSummary, reloadTick]);
 
   useEffect(() => {
     return () => {
@@ -567,7 +572,12 @@ export function RemediationStep({
           <p className="field-hint">
             Set a new sign-in password above to continue.
           </p>
-        ) : summary === null || loadError !== null ? (
+        ) : loadError !== null ? (
+          <p className="field-hint">
+            Your recovery summary failed to load. Retry loading it above to
+            continue.
+          </p>
+        ) : summary === null ? (
           <p className="field-hint">
             Wait for your recovery summary to finish loading before continuing.
           </p>
