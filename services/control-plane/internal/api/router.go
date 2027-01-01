@@ -4260,60 +4260,60 @@ func wireRecoveryPortalRoutes(w recoveryPortalWiring) {
 	}
 	portalHandler := buildRecoveryPortalHandler(w)
 
-	portal := w.authRoutes.Group("/recovery/portal")
-	portal.POST("/containment/descriptor",
+	authRoutes := w.authRoutes
+	authRoutes.POST("/recovery/portal/containment/descriptor",
 		middleware.RateLimitByIPFailClosed(w.redis, 10, 15*time.Minute),
 		gin.WrapF(portalHandler.ContainmentDescriptor),
 	)
-	portal.POST("/containment/confirm",
+	authRoutes.POST("/recovery/portal/containment/confirm",
 		middleware.RateLimitByIPFailClosed(w.redis, 5, 15*time.Minute),
 		gin.WrapF(portalHandler.ContainmentConfirm),
 	)
-	portal.GET("/status",
+	authRoutes.GET("/recovery/portal/status",
 		middleware.RateLimitByIPFailClosed(w.redis, 30, 1*time.Minute),
 		gin.WrapF(portalHandler.PortalStatus),
 	)
-	portal.POST("/crucible/reverify",
+	authRoutes.POST("/recovery/portal/crucible/reverify",
 		middleware.RateLimitByIPFailClosed(w.redis, 10, 15*time.Minute),
 		gin.WrapF(portalHandler.CrucibleReverify),
 	)
-	portal.POST("/crucible/send-code",
+	authRoutes.POST("/recovery/portal/crucible/send-code",
 		middleware.RateLimitByIPFailClosed(w.redis, 5, 15*time.Minute),
 		gin.WrapF(portalHandler.CrucibleSendCode),
 	)
-	portal.POST("/crucible/verify",
+	authRoutes.POST("/recovery/portal/crucible/verify",
 		middleware.RateLimitByIPFailClosed(w.redis, 10, 15*time.Minute),
 		gin.WrapF(portalHandler.CrucibleVerify),
 	)
-	portal.GET("/remediation/summary",
+	authRoutes.GET("/recovery/portal/remediation/summary",
 		middleware.RateLimitByIPFailClosed(w.redis, 30, 1*time.Minute),
 		gin.WrapF(portalHandler.RemediationSummary),
 	)
-	portal.POST("/remediation/email",
+	authRoutes.POST("/recovery/portal/remediation/email",
 		middleware.RateLimitByIPFailClosed(w.redis, 5, 15*time.Minute),
 		gin.WrapF(portalHandler.RemediationEmail),
 	)
-	portal.POST("/remediation/phone",
+	authRoutes.POST("/recovery/portal/remediation/phone",
 		middleware.RateLimitByIPFailClosed(w.redis, 5, 15*time.Minute),
 		gin.WrapF(portalHandler.RemediationPhone),
 	)
-	portal.POST("/remediation/password",
+	authRoutes.POST("/recovery/portal/remediation/password",
 		middleware.RateLimitByIPFailClosed(w.redis, 5, 15*time.Minute),
 		gin.WrapF(portalHandler.RemediationPassword),
 	)
-	portal.POST("/remediation/mfa",
+	authRoutes.POST("/recovery/portal/remediation/mfa",
 		middleware.RateLimitByIPFailClosed(w.redis, 5, 15*time.Minute),
 		gin.WrapF(portalHandler.RemediationMFA),
 	)
-	portal.POST("/remediation/ioc",
+	authRoutes.POST("/recovery/portal/remediation/ioc",
 		middleware.RateLimitByIPFailClosed(w.redis, 10, 15*time.Minute),
 		gin.WrapF(portalHandler.RemediationIOC),
 	)
-	portal.POST("/complete",
+	authRoutes.POST("/recovery/portal/complete",
 		middleware.RateLimitByIPFailClosed(w.redis, 5, 15*time.Minute),
 		gin.WrapF(portalHandler.CompleteRecovery),
 	)
-	portal.POST("/logout",
+	authRoutes.POST("/recovery/portal/logout",
 		middleware.RateLimitByIPFailClosed(w.redis, 10, 1*time.Minute),
 		gin.WrapF(portalHandler.PortalLogout),
 	)

@@ -37,7 +37,7 @@ func openTestDB(t *testing.T) *sql.DB {
 func execMigrationFile(t *testing.T, db *sql.DB, name string) error {
 	t.Helper()
 	path := filepath.Join(".", name)
-	body, err := os.ReadFile(path)
+	body, err := os.ReadFile(path) // #nosec G304 -- test reads fixed migration filenames in this directory.
 	require.NoError(t, err)
 	_, err = db.Exec(string(body))
 	return err
