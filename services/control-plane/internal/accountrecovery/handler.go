@@ -40,8 +40,8 @@ const (
 	contentTypeJSONUTF8 = "application/json; charset=utf-8"
 	cacheControlNoStore = "no-store"
 
-	errCodeUnsupportedMediaType = "unsupported_media_type"
-	errCodeInvalidRequest       = "invalid_request"
+	errCodeUnsupportedMediaType   = "unsupported_media_type"
+	errCodeInvalidRequest         = "invalid_request"
 	errCodePortalUnauthorized     = "portal_session_invalid"
 	errCodeCrucibleRequired       = "crucible_required"
 	errCodeDeviceReverifyRequired = "device_reverify_required"
@@ -312,7 +312,7 @@ func (h *PortalHandler) lockRemediationTx(w http.ResponseWriter, r *http.Request
 }
 
 func (h *PortalHandler) verifyPrimaryCredential(ctx context.Context, snap SnapshotData, password string, sso VerifySSOReauthInput) bool {
-	if strings.TrimSpace(password) != "" && h.deps.VerifyOldPassword != nil {
+	if strings.TrimSpace(password) != "" && h.deps.VerifyOldPassword != nil { // pragma: allowlist secret
 		if h.deps.VerifyOldPassword(ctx, snap, password) {
 			return true
 		}
@@ -601,7 +601,7 @@ func (h *PortalHandler) PortalStatus(w http.ResponseWriter, r *http.Request) {
 		"required_channels":         requiredChannels,
 		"verified_channels":         verifiedChannels,
 		"crucible_verified":         ps.CrucibleVerifiedAt != nil,
-		"password_remediated":       ps.PasswordRemediatedAt != nil,
+		"password_remediated":       ps.PasswordRemediatedAt != nil, // pragma: allowlist secret
 		"portal_session_expires_at": ps.ExpiresAt.UTC().Format(time.RFC3339),
 	}
 	if postRecoveryUntil.Valid {
@@ -1108,7 +1108,7 @@ func (h *PortalHandler) RemediationPassword(w http.ResponseWriter, r *http.Reque
 		h.writeError(w, http.StatusBadRequest, errCodeInvalidRequest, errMsgInvalidRequest)
 		return
 	}
-	if h.deps.RemediatePassword == nil {
+	if h.deps.RemediatePassword == nil { // pragma: allowlist secret
 		h.writeError(w, http.StatusServiceUnavailable, errCodeServiceUnavailable, errMsgServiceUnavailable)
 		return
 	}
@@ -1348,7 +1348,7 @@ func (h *PortalHandler) CompleteRecovery(w http.ResponseWriter, r *http.Request)
 	if !ok {
 		return
 	}
-	if ps.PasswordRemediatedAt == nil || !req.AffirmReviewedItems || !req.AffirmSessionsReviewed {
+	if ps.PasswordRemediatedAt == nil || !req.AffirmReviewedItems || !req.AffirmSessionsReviewed { // pragma: allowlist secret
 		h.writeError(w, http.StatusConflict, errCodeAffirmationRequired, "All recovery remediation prerequisites must be completed before finishing.")
 		return
 	}

@@ -1648,7 +1648,7 @@ func TestClaimFriendCode_NotFound(t *testing.T) {
 	ts := setupTS(t)
 	user := ts.CreateTestUser(t, "claimnotf1")
 
-	w := ts.DoRequest("POST", pathFriendCodes+"/ABCD1234/claim", nil, testhelpers.AuthHeaders(user.AccessToken))
+	w := ts.DoRequest("POST", pathFriendCodes+"/ABCD2345/claim", nil, testhelpers.AuthHeaders(user.AccessToken))
 	assert.Equal(t, http.StatusNotFound, w.Code)
 }
 
@@ -1774,9 +1774,9 @@ func TestClaimFriendCode_ExpiredCode(t *testing.T) {
 	// Insert an already-expired code directly
 	expiredAt := time.Now().UTC().Add(-1 * time.Hour)
 	maxUses := 5
-	createFriendCode(t, ts, owner.ID, "CLMX1234", &maxUses, &expiredAt, false)
+	createFriendCode(t, ts, owner.ID, "CLMX2345", &maxUses, &expiredAt, false)
 
-	w := ts.DoRequest("POST", pathFriendCodes+"/CLMX1234/claim", nil, testhelpers.AuthHeaders(claimer.AccessToken))
+	w := ts.DoRequest("POST", pathFriendCodes+"/CLMX2345/claim", nil, testhelpers.AuthHeaders(claimer.AccessToken))
 	assert.Equal(t, http.StatusGone, w.Code)
 
 	var body map[string]interface{}
@@ -1792,12 +1792,12 @@ func TestClaimFriendCode_MaxUsesReached(t *testing.T) {
 	// Insert a code with max_uses=1 and use_count already at 1
 	maxUses := 1
 	futureExpiry := time.Now().UTC().Add(1 * time.Hour)
-	codeID := createFriendCode(t, ts, owner.ID, "MAXC1234", &maxUses, &futureExpiry, false)
+	codeID := createFriendCode(t, ts, owner.ID, "MAXC2345", &maxUses, &futureExpiry, false)
 
 	_, err := ts.DB.Exec(`UPDATE friend_codes SET use_count = 1 WHERE id = $1`, codeID)
 	require.NoError(t, err)
 
-	w := ts.DoRequest("POST", pathFriendCodes+"/MAXC1234/claim", nil, testhelpers.AuthHeaders(claimer.AccessToken))
+	w := ts.DoRequest("POST", pathFriendCodes+"/MAXC2345/claim", nil, testhelpers.AuthHeaders(claimer.AccessToken))
 	assert.Equal(t, http.StatusGone, w.Code)
 
 	var body map[string]interface{}
@@ -1809,7 +1809,7 @@ func TestClaimFriendCode_Unauthorized(t *testing.T) {
 	ts := setupTS(t)
 	_ = ts
 
-	w := ts.DoRequest("POST", pathFriendCodes+"/ABCD1234/claim", nil, nil)
+	w := ts.DoRequest("POST", pathFriendCodes+"/ABCD2345/claim", nil, nil)
 	assert.Equal(t, http.StatusUnauthorized, w.Code)
 }
 
