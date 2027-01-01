@@ -4,6 +4,7 @@ package api
 import (
 	"context"
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
 	"errors"
@@ -34,8 +35,6 @@ const (
 	recoveryPhoneConsent = "recovery_restore"
 )
 
-var dummyArgon2Salt = []byte("concordvoice-recovery-dummy-salt")
-
 // deriveRecoveryHMACKey derives a dedicated, domain-separated 32-byte HMAC key
 // from jwtSecret using an HKDF-SHA256 extract/expand step.
 func deriveRecoveryHMACKey(jwtSecret string) []byte {
@@ -53,7 +52,11 @@ func deriveRecoveryHMACKey(jwtSecret string) []byte {
 // a constant-work timing floor.
 func runDummyArgon2Work() {
 	p := auth.DefaultParams()
-	_ = argon2.IDKey([]byte("dummy-recovery-password"), dummyArgon2Salt, p.Iterations, p.Memory, p.Parallelism, p.KeyLength)
+	salt := make([]byte, 16)
+	if _, err := rand.Read(salt); err != nil {
+		return
+	}
+	_ = argon2.IDKey([]byte("dummy-recovery-password"), salt, p.Iterations, p.Memory, p.Parallelism, p.KeyLength)
 }
 
 func recoveryDescriptorLookup(ctx context.Context, authHandler *auth.Handler, normalizedOldEmail string, snap *accountrecovery.SnapshotRow) (any, error) {

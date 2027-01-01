@@ -81,22 +81,6 @@ func IsInRecoveryTx(ctx context.Context, tx *sql.Tx, userID string) (bool, error
 	return inRecovery, nil
 }
 
-const snapshotSelectColumns = `
-	s.id, s.user_id, s.trigger_kind,
-	s.old_username, s.old_primary_email, s.new_primary_email,
-	s.old_primary_email_norm, s.new_primary_email_norm,
-	s.old_password_hash, s.old_credential_descriptor,
-	s.old_wrapped_private_key, s.old_key_derivation_salt,
-	s.old_key_derivation_alg, s.old_public_key,
-	s.backup_emails_snapshot, COALESCE(s.mfa_methods_snapshot, '{}'),
-	s.totp_secret_enc, s.totp_secret_nonce, s.totp_key_version, s.totp_last_used_step,
-	COALESCE(s.backup_codes_hash, '{}'), COALESCE(s.backup_codes_used, '{}'),
-	s.webauthn_credentials_snapshot,
-	s.phone_factor_id, s.phone_factor_revision, s.phone_ciphertext, s.phone_nonce,
-	s.phone_encryption_key_version, s.phone_destination_digest, s.phone_selected_route,
-	s.sso_identities_snapshot,
-	s.expires_at, s.consumed_at, s.created_at`
-
 func scanSnapshotRow(row *sql.Row) (SnapshotRow, error) {
 	var (
 		sr           SnapshotRow
@@ -161,7 +145,21 @@ func LoadEarliestActiveSnapshotTx(ctx context.Context, tx *sql.Tx, userID string
 		return SnapshotRow{}, ErrInvalidInput
 	}
 	row := tx.QueryRowContext(ctx, `
-		SELECT `+snapshotSelectColumns+`
+		SELECT
+			s.id, s.user_id, s.trigger_kind,
+			s.old_username, s.old_primary_email, s.new_primary_email,
+			s.old_primary_email_norm, s.new_primary_email_norm,
+			s.old_password_hash, s.old_credential_descriptor,
+			s.old_wrapped_private_key, s.old_key_derivation_salt,
+			s.old_key_derivation_alg, s.old_public_key,
+			s.backup_emails_snapshot, COALESCE(s.mfa_methods_snapshot, '{}'),
+			s.totp_secret_enc, s.totp_secret_nonce, s.totp_key_version, s.totp_last_used_step,
+			COALESCE(s.backup_codes_hash, '{}'), COALESCE(s.backup_codes_used, '{}'),
+			s.webauthn_credentials_snapshot,
+			s.phone_factor_id, s.phone_factor_revision, s.phone_ciphertext, s.phone_nonce,
+			s.phone_encryption_key_version, s.phone_destination_digest, s.phone_selected_route,
+			s.sso_identities_snapshot,
+			s.expires_at, s.consumed_at, s.created_at
 		FROM account_recovery_snapshots s
 		WHERE s.user_id = $1
 		  AND s.consumed_at IS NULL
@@ -187,7 +185,21 @@ func LoadActiveSnapshotByOldEmailTx(ctx context.Context, tx *sql.Tx, normalizedO
 		return "", SnapshotRow{}, false, ErrInvalidInput
 	}
 	row := tx.QueryRowContext(ctx, `
-		SELECT `+snapshotSelectColumns+`
+		SELECT
+			s.id, s.user_id, s.trigger_kind,
+			s.old_username, s.old_primary_email, s.new_primary_email,
+			s.old_primary_email_norm, s.new_primary_email_norm,
+			s.old_password_hash, s.old_credential_descriptor,
+			s.old_wrapped_private_key, s.old_key_derivation_salt,
+			s.old_key_derivation_alg, s.old_public_key,
+			s.backup_emails_snapshot, COALESCE(s.mfa_methods_snapshot, '{}'),
+			s.totp_secret_enc, s.totp_secret_nonce, s.totp_key_version, s.totp_last_used_step,
+			COALESCE(s.backup_codes_hash, '{}'), COALESCE(s.backup_codes_used, '{}'),
+			s.webauthn_credentials_snapshot,
+			s.phone_factor_id, s.phone_factor_revision, s.phone_ciphertext, s.phone_nonce,
+			s.phone_encryption_key_version, s.phone_destination_digest, s.phone_selected_route,
+			s.sso_identities_snapshot,
+			s.expires_at, s.consumed_at, s.created_at
 		FROM account_recovery_snapshots s
 		JOIN account_recovery_states ars ON ars.user_id = s.user_id
 		WHERE s.old_primary_email_norm = $1

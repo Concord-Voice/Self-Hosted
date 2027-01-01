@@ -191,3 +191,12 @@ func TestVerifyRecoverySSOReauth(t *testing.T) {
 		require.ErrorIs(t, err, ErrRecoverySSOEmailUnverified)
 	})
 }
+
+func TestHandlerRegistry(t *testing.T) {
+	var nilHandler *Handler
+	assert.Nil(t, nilHandler.Registry())
+
+	reg := NewRegistry()
+	h := NewHandler(HandlerDeps{Registry: reg})
+	assert.Same(t, reg, h.Registry())
+}

@@ -3,6 +3,7 @@ package accountrecovery
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql/driver"
 	"encoding/json"
 	"errors"
 	"strings"
@@ -135,4 +136,64 @@ func TestIntegrationIOCLifecycle(t *testing.T) {
 	if _, leaked := rec.Metadata["email"]; leaked {
 		t.Fatalf("unknown metadata key leaked: %+v", rec.Metadata)
 	}
+}
+
+func TestIOCUnitBranches(t *testing.T) {
+	ctx := context.Background()
+	digest := sha256.Sum256([]byte("ioc-val"))
+
+	if _, err := PruneExpiredIOCs(ctx, newFakeDB(t, &fakeDBState{}), 0); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("limit=0: got %v, want ErrInvalidInput", err)
+	}
+
+	t.Run("PruneExpiredIOCs success and error", func(t *testing.T) {
+		db := newFakeDB(t, &fakeDBState{
+			execFn: func(string, []driver.NamedValue) (driver.Result, error) {
+				return fakeResult{affected: 5}, nil
+			},
+		})
+		n, err := PruneExpiredIOCs(ctx, db, 100)
+		if err != nil || n != 5 {
+			t.Fatalf("PruneExpiredIOCs = (%d, %v), want (5, nil)", n, err)
+		}
+
+		errDB := newFakeDB(t, &fakeDBState{
+			execFn: func(string, []driver.NamedValue) (driver.Result, error) {
+				return nil, errors.New("delete fail")
+			},
+		})
+		if _, err := PruneExpiredIOCs(ctx, errDB, 10); err == nil {
+			t.Fatal("expected error from PruneExpiredIOCs")
+		}
+	})
+
+	t.Run("RecordIOCTx invalid metadata and query error", func(t *testing.T) {
+		db := newFakeDB(t, &fakeDBState{
+			queryFn: func(string, []driver.NamedValue) (driver.Rows, error) {
+				return nil, errors.New("insert fail")
+			},
+		})
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = tx.Rollback() }()
+
+		if _, err := RecordIOCTx(ctx, tx, RecordIOCInput{
+			UserID:      "u1",
+			Kind:        IOCKindSession,
+			ValueDigest: digest[:],
+			Metadata:    map[string]any{"ip_prefix": 42},
+		}); !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("invalid metadata: got %v, want ErrInvalidInput", err)
+		}
+
+		if _, err := RecordIOCTx(ctx, tx, RecordIOCInput{
+			UserID:      "u1",
+			Kind:        IOCKindSession,
+			ValueDigest: digest[:],
+		}); err == nil {
+			t.Fatal("expected error from query failure")
+		}
+	})
 }

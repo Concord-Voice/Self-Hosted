@@ -120,8 +120,7 @@ func isAnomalySuspicious(famEpoch, preChangeEpoch string, createdAt, snapshotCre
 func CaptureSessionAnomaliesTx(
 	ctx context.Context,
 	tx *sql.Tx,
-	userID, snapshotID string,
-	preChangeEpoch string,
+	userID, snapshotID, preChangeEpoch string,
 	snapshotCreatedAt time.Time,
 	hmacKey []byte,
 ) (int, error) {

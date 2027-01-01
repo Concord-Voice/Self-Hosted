@@ -221,13 +221,13 @@ func (h *PortalHandler) setCookie(w http.ResponseWriter, name, value string, sam
 }
 
 func (h *PortalHandler) setCookieWithPath(w http.ResponseWriter, name, value, path string, sameSite http.SameSite, maxAge int) {
-	// #nosec G124 -- Secure is configured via h.deps.SecureCookies (true in production, configurable only for HTTP localhost tests).
+	// #nosec G124 -- HttpOnly and Secure are always true; SameSite is passed as http.SameSiteStrictMode by all callers.
 	http.SetCookie(w, &http.Cookie{
 		Name:     name,
 		Value:    value,
 		Path:     path,
 		HttpOnly: true,
-		Secure:   h.deps.SecureCookies,
+		Secure:   true,
 		SameSite: sameSite,
 		MaxAge:   maxAge,
 	})
@@ -475,38 +475,49 @@ func (h *PortalHandler) ContainmentConfirm(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	h.finishContainmentTx(w, r, tx, userID, snap, reqChannels, deviceHash, identHMAC, deviceToken, mintedDevice, req.Reason)
+	h.finishContainmentTx(w, r, containmentCommitParams{
+		tx:           tx,
+		userID:       userID,
+		snap:         snap,
+		reqChannels:  reqChannels,
+		deviceHash:   deviceHash,
+		identHMAC:    identHMAC,
+		deviceToken:  deviceToken,
+		mintedDevice: mintedDevice,
+		reason:       req.Reason,
+	})
 }
 
-func (h *PortalHandler) finishContainmentTx(
-	w http.ResponseWriter,
-	r *http.Request,
-	tx *sql.Tx,
-	userID string,
-	snap SnapshotRow,
-	reqChannels []CrucibleChannel,
-	deviceHash, identHMAC []byte,
-	deviceToken string,
-	mintedDevice bool,
-	reason string,
-) {
+type containmentCommitParams struct {
+	tx           *sql.Tx
+	userID       string
+	snap         SnapshotRow
+	reqChannels  []CrucibleChannel
+	deviceHash   []byte
+	identHMAC    []byte
+	deviceToken  string
+	mintedDevice bool
+	reason       string
+}
+
+func (h *PortalHandler) finishContainmentTx(w http.ResponseWriter, r *http.Request, p containmentCommitParams) {
 	newEpoch := ""
 	if h.deps.RotateEpochAndRevoke != nil {
 		var err error
-		newEpoch, err = h.deps.RotateEpochAndRevoke(r.Context(), tx, userID)
+		newEpoch, err = h.deps.RotateEpochAndRevoke(r.Context(), p.tx, p.userID)
 		if err != nil {
 			h.uniformContainmentFail(w)
 			return
 		}
 	}
 
-	res, err := EnterInRecoveryTx(r.Context(), tx, EnterInRecoveryInput{
-		UserID:               userID,
-		SnapshotID:           snap.ID,
-		DeviceCredentialHash: deviceHash,
-		Reason:               reason,
-		RequiredChannels:     reqChannels,
-		IdentifierHMAC:       identHMAC,
+	res, err := EnterInRecoveryTx(r.Context(), p.tx, EnterInRecoveryInput{
+		UserID:               p.userID,
+		SnapshotID:           p.snap.ID,
+		DeviceCredentialHash: p.deviceHash,
+		Reason:               p.reason,
+		RequiredChannels:     p.reqChannels,
+		IdentifierHMAC:       p.identHMAC,
 		CredentialEpoch:      newEpoch,
 		AnomalyHMACKey:       h.deps.HMACKey,
 		OriginIP:             clientIP(r),
@@ -517,13 +528,13 @@ func (h *PortalHandler) finishContainmentTx(
 		return
 	}
 
-	if err := tx.Commit(); err != nil {
+	if err := p.tx.Commit(); err != nil {
 		h.uniformContainmentFail(w)
 		return
 	}
 
 	if h.deps.PostCommitEvict != nil {
-		h.deps.PostCommitEvict(r.Context(), userID)
+		h.deps.PostCommitEvict(r.Context(), p.userID)
 	}
 
 	h.setCookie(w, PortalSessionCookieName, res.PortalToken, http.SameSiteStrictMode, int(PortalSessionMaxTTL/time.Second))
@@ -538,13 +549,13 @@ func (h *PortalHandler) finishContainmentTx(
 	body := map[string]any{
 		"state":                     portalStateInRecovery,
 		"crucible_stage":            crucibleStagePending,
-		"required_channels":         reqChannels,
+		"required_channels":         p.reqChannels,
 		"portal_session_expires_at": res.PortalSession.ExpiresAt.UTC().Format(time.RFC3339),
 	}
 	if strings.TrimSpace(r.Header.Get(headerOrigin)) == "" {
 		body["portal_session_token"] = res.PortalToken
-		if mintedDevice {
-			body["device_token"] = deviceToken
+		if p.mintedDevice {
+			body["device_token"] = p.deviceToken
 		}
 	}
 	h.writeJSON(w, http.StatusOK, body)

@@ -8,6 +8,7 @@ import (
 	"database/sql/driver"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -1269,4 +1270,1294 @@ func TestPortalHandler_VerifySSOReauthInputPassthrough(t *testing.T) {
 			}
 		})
 	}
+}
+
+// --- Additional coverage tests for SonarCloud/coverage gate ---
+
+func testSnapshotRowsWithOptions(mutate func(row []driver.Value)) *fakeRows {
+	rows := testSnapshotRows()
+	if mutate != nil {
+		mutate(rows.data[0])
+	}
+	return rows
+}
+
+func testErrBoom() error {
+	return errors.New("boom")
+}
+
+func TestPortalHandler_SecureCookieAlwaysTrue(t *testing.T) {
+	h := NewPortalHandler(PortalHandlerDeps{SecureCookies: false})
+	rec := httptest.NewRecorder()
+	h.setCookieWithPath(rec, "test_cookie", "val", "/path", http.SameSiteStrictMode, 60)
+	cookies := rec.Result().Cookies()
+	if len(cookies) != 1 {
+		t.Fatalf("cookies count = %d, want 1", len(cookies))
+	}
+	if !cookies[0].Secure || !cookies[0].HttpOnly {
+		t.Fatalf("cookie = %+v, want Secure=true and HttpOnly=true", cookies[0])
+	}
+}
+
+func TestPortalHandler_ContainmentDescriptor_EdgeCases(t *testing.T) {
+	t.Run("missing_email", func(t *testing.T) {
+		h := NewPortalHandler(PortalHandlerDeps{
+			DB: newFakeDB(t, &fakeDBState{}),
+			DescriptorLookup: func(context.Context, string, *SnapshotRow) (any, error) {
+				return map[string]any{"ok": true}, nil
+			},
+		})
+		rec := httptest.NewRecorder()
+		h.ContainmentDescriptor(rec, newJSONReq(t, http.MethodPost, "/x", map[string]any{"email": "   "}))
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("status = %d, want 400", rec.Code)
+		}
+	})
+
+	t.Run("nil_deps_503", func(t *testing.T) {
+		h := NewPortalHandler(PortalHandlerDeps{})
+		rec := httptest.NewRecorder()
+		h.ContainmentDescriptor(rec, newJSONReq(t, http.MethodPost, "/x", map[string]any{"email": "a@b.com"}))
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("status = %d, want 503", rec.Code)
+		}
+	})
+
+	t.Run("snapshot_query_error_500", func(t *testing.T) {
+		state := &fakeDBState{
+			queryFn: func(string, []driver.NamedValue) (driver.Rows, error) {
+				return nil, testErrBoom()
+			},
+		}
+		h := NewPortalHandler(PortalHandlerDeps{
+			DB: newFakeDB(t, state),
+			DescriptorLookup: func(context.Context, string, *SnapshotRow) (any, error) {
+				return map[string]any{"ok": true}, nil
+			},
+		})
+		rec := httptest.NewRecorder()
+		h.ContainmentDescriptor(rec, newJSONReq(t, http.MethodPost, "/x", map[string]any{"email": "a@b.com"}))
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("status = %d, want 500", rec.Code)
+		}
+	})
+
+	t.Run("lookup_error_500", func(t *testing.T) {
+		state := &fakeDBState{
+			queryFn: func(string, []driver.NamedValue) (driver.Rows, error) {
+				return testSnapshotRows(), nil
+			},
+		}
+		h := NewPortalHandler(PortalHandlerDeps{
+			DB: newFakeDB(t, state),
+			DescriptorLookup: func(context.Context, string, *SnapshotRow) (any, error) {
+				return nil, testErrBoom()
+			},
+		})
+		rec := httptest.NewRecorder()
+		h.ContainmentDescriptor(rec, newJSONReq(t, http.MethodPost, "/x", map[string]any{"email": "alice@example.com"}))
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("status = %d, want 500", rec.Code)
+		}
+	})
+
+	t.Run("real_descriptor_found", func(t *testing.T) {
+		state := &fakeDBState{
+			queryFn: func(string, []driver.NamedValue) (driver.Rows, error) {
+				return testSnapshotRows(), nil
+			},
+		}
+		h := NewPortalHandler(PortalHandlerDeps{
+			DB: newFakeDB(t, state),
+			DescriptorLookup: func(_ context.Context, _ string, snap *SnapshotRow) (any, error) {
+				return map[string]any{"realm": "real", "matched": snap != nil}, nil
+			},
+		})
+		rec := httptest.NewRecorder()
+		h.ContainmentDescriptor(rec, newJSONReq(t, http.MethodPost, "/x", map[string]any{"email": "alice@example.com"}))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+		}
+		m := decodeMap(t, rec)
+		desc, ok := m["descriptor"].(map[string]any)
+		if !ok {
+			t.Fatalf("expected descriptor map, got %+v", m)
+		}
+		if matched, ok := desc["matched"].(bool); !ok || !matched {
+			t.Fatalf("expected matched=true, got %+v", desc)
+		}
+	})
+}
+
+func TestPortalHandler_ContainmentConfirm_EdgeCases(t *testing.T) {
+	t.Run("invalid_json", func(t *testing.T) {
+		h := NewPortalHandler(PortalHandlerDeps{DB: newFakeDB(t, &fakeDBState{}), HMACKey: testHMACKey()})
+		req := httptest.NewRequest(http.MethodPost, "/x", strings.NewReader("{bad"))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		h.ContainmentConfirm(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("status = %d, want 400", rec.Code)
+		}
+	})
+
+	t.Run("missing_hmac_or_db_503", func(t *testing.T) {
+		h := NewPortalHandler(PortalHandlerDeps{DB: newFakeDB(t, &fakeDBState{})})
+		rec := httptest.NewRecorder()
+		h.ContainmentConfirm(rec, newJSONReq(t, http.MethodPost, "/x", map[string]any{"email": "alice@example.com"}))
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("status = %d, want 503", rec.Code)
+		}
+	})
+
+	t.Run("nil_mfa_verifier_401", func(t *testing.T) {
+		state := &fakeDBState{
+			queryFn: func(q string, _ []driver.NamedValue) (driver.Rows, error) {
+				if strings.Contains(q, "account_recovery_attempt_budgets") {
+					return testBudgetRow(true), nil
+				}
+				return testSnapshotRows(), nil
+			},
+		}
+		h := NewPortalHandler(PortalHandlerDeps{
+			DB:                newFakeDB(t, state),
+			HMACKey:           testHMACKey(),
+			VerifyOldPassword: func(context.Context, SnapshotData, string) bool { return true },
+		})
+		rec := httptest.NewRecorder()
+		h.ContainmentConfirm(rec, newJSONReq(t, http.MethodPost, "/x", map[string]any{
+			"email": "alice@example.com", "old_password": "pw", "mfa_method": "totp", "mfa_code": "123456",
+		}))
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("status = %d, want 401", rec.Code)
+		}
+	})
+
+	t.Run("no_channel_409", func(t *testing.T) {
+		state := &fakeDBState{
+			queryFn: func(q string, _ []driver.NamedValue) (driver.Rows, error) {
+				if strings.Contains(q, "account_recovery_attempt_budgets") {
+					return testBudgetRow(true), nil
+				}
+				return testSnapshotRowsWithOptions(func(row []driver.Value) {
+					row[4] = "" // clear old_primary_email
+					row[6] = "" // clear old_primary_email_norm
+				}), nil
+			},
+		}
+		h := NewPortalHandler(PortalHandlerDeps{
+			DB:                newFakeDB(t, state),
+			HMACKey:           testHMACKey(),
+			VerifyOldPassword: func(context.Context, SnapshotData, string) bool { return true },
+			VerifyPreChangeMFA: func(context.Context, *sql.Tx, SnapshotRow, string, string) (bool, error) {
+				return true, nil
+			},
+		})
+		rec := httptest.NewRecorder()
+		h.ContainmentConfirm(rec, newJSONReq(t, http.MethodPost, "/x", map[string]any{
+			"email": "alice@example.com", "old_password": "pw", "mfa_method": "totp", "mfa_code": "123456",
+		}))
+		if rec.Code != http.StatusConflict {
+			t.Fatalf("status = %d, want 409; body=%s", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("rotate_epoch_error_401", func(t *testing.T) {
+		state := &fakeDBState{
+			queryFn: func(q string, _ []driver.NamedValue) (driver.Rows, error) {
+				if strings.Contains(q, "account_recovery_attempt_budgets") {
+					return testBudgetRow(true), nil
+				}
+				return testSnapshotRows(), nil
+			},
+		}
+		h := NewPortalHandler(PortalHandlerDeps{
+			DB:                newFakeDB(t, state),
+			HMACKey:           testHMACKey(),
+			VerifyOldPassword: func(context.Context, SnapshotData, string) bool { return true },
+			VerifyPreChangeMFA: func(context.Context, *sql.Tx, SnapshotRow, string, string) (bool, error) {
+				return true, nil
+			},
+			RotateEpochAndRevoke: func(context.Context, *sql.Tx, string) (string, error) {
+				return "", testErrBoom()
+			},
+		})
+		req := newJSONReq(t, http.MethodPost, "/x", map[string]any{
+			"email": "alice@example.com", "old_password": "pw", "mfa_method": "totp", "mfa_code": "123456",
+		})
+		req.RemoteAddr = "203.0.113.10" // also covers clientIP without port
+		req.Header.Set(DeviceCredentialHeaderName, "existing-dev")
+		rec := httptest.NewRecorder()
+		h.ContainmentConfirm(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("status = %d, want 401", rec.Code)
+		}
+	})
+}
+
+func TestPortalHandler_AuthenticatePortal_AndStatusErrors(t *testing.T) {
+	t.Run("nil_db_503", func(t *testing.T) {
+		h := NewPortalHandler(PortalHandlerDeps{})
+		rec := httptest.NewRecorder()
+		h.PortalStatus(rec, httptest.NewRequest(http.MethodGet, "/x", nil))
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("status = %d, want 503", rec.Code)
+		}
+	})
+
+	t.Run("invalid_session_401", func(t *testing.T) {
+		state := &fakeDBState{
+			queryFn: func(string, []driver.NamedValue) (driver.Rows, error) {
+				return &fakeRows{}, nil
+			},
+		}
+		h := NewPortalHandler(PortalHandlerDeps{DB: newFakeDB(t, state)})
+		req := httptest.NewRequest(http.MethodGet, "/x", nil)
+		req.Header.Set(PortalSessionHeaderName, "bad")
+		rec := httptest.NewRecorder()
+		h.PortalStatus(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("status = %d, want 401", rec.Code)
+		}
+	})
+
+	t.Run("session_db_error_500", func(t *testing.T) {
+		state := &fakeDBState{
+			queryFn: func(string, []driver.NamedValue) (driver.Rows, error) {
+				return nil, testErrBoom()
+			},
+		}
+		h := NewPortalHandler(PortalHandlerDeps{DB: newFakeDB(t, state)})
+		req := httptest.NewRequest(http.MethodGet, "/x", nil)
+		req.Header.Set(PortalSessionHeaderName, "tok")
+		rec := httptest.NewRecorder()
+		h.PortalStatus(rec, req)
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("status = %d, want 500", rec.Code)
+		}
+	})
+
+	t.Run("status_query_error_500", func(t *testing.T) {
+		state := &fakeDBState{
+			queryFn: func(q string, _ []driver.NamedValue) (driver.Rows, error) {
+				if strings.Contains(q, "FROM recovery_portal_sessions") {
+					return testPortalSessionRows(testNow, nil), nil
+				}
+				return nil, testErrBoom()
+			},
+		}
+		h := NewPortalHandler(PortalHandlerDeps{DB: newFakeDB(t, state)})
+		req := httptest.NewRequest(http.MethodGet, "/x", nil)
+		req.Header.Set(PortalSessionHeaderName, "tok")
+		rec := httptest.NewRecorder()
+		h.PortalStatus(rec, req)
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("status = %d, want 500", rec.Code)
+		}
+	})
+
+	t.Run("status_with_post_recovery_until", func(t *testing.T) {
+		state := &fakeDBState{
+			queryFn: func(q string, _ []driver.NamedValue) (driver.Rows, error) {
+				if strings.Contains(q, "FROM recovery_portal_sessions") {
+					return testPortalSessionRows(testNow, testNow), nil
+				}
+				return &fakeRows{
+					cols: []string{"state", "crucible_stage", "crucible_required_channels", "crucible_channels_verified", "post_recovery_until"},
+					data: [][]driver.Value{{"post_recovery", "channels_verified", "{primary_email}", "{primary_email}", testNow.Add(24 * time.Hour)}},
+				}, nil
+			},
+		}
+		h := NewPortalHandler(PortalHandlerDeps{DB: newFakeDB(t, state)})
+		req := httptest.NewRequest(http.MethodGet, "/x", nil)
+		req.Header.Set(PortalSessionHeaderName, "tok")
+		rec := httptest.NewRecorder()
+		h.PortalStatus(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", rec.Code)
+		}
+		m := decodeMap(t, rec)
+		if _, ok := m["post_recovery_until"].(string); !ok {
+			t.Fatalf("expected post_recovery_until, got %+v", m)
+		}
+	})
+}
+
+func TestPortalHandler_CrucibleReverify_EdgeCases(t *testing.T) {
+	baseQuery := func(q string, _ []driver.NamedValue) (driver.Rows, error) {
+		switch {
+		case strings.Contains(q, "FROM recovery_portal_sessions"):
+			return testPortalSessionRows(nil, nil), nil
+		case strings.Contains(q, "account_recovery_attempt_budgets"):
+			return testBudgetRow(true), nil
+		case strings.Contains(q, "FROM account_recovery_snapshots"):
+			return testSnapshotRows(), nil
+		default:
+			return &fakeRows{}, nil
+		}
+	}
+
+	t.Run("missing_hmac_503", func(t *testing.T) {
+		h := NewPortalHandler(PortalHandlerDeps{DB: newFakeDB(t, &fakeDBState{queryFn: baseQuery})})
+		req := newJSONReq(t, http.MethodPost, "/x", map[string]any{"mfa_method": "totp", "mfa_code": "123456"})
+		req.Header.Set(PortalSessionHeaderName, "tok")
+		rec := httptest.NewRecorder()
+		h.CrucibleReverify(rec, req)
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("status = %d, want 503", rec.Code)
+		}
+	})
+
+	t.Run("missing_fields_401", func(t *testing.T) {
+		h := NewPortalHandler(PortalHandlerDeps{DB: newFakeDB(t, &fakeDBState{queryFn: baseQuery}), HMACKey: testHMACKey()})
+		req := newJSONReq(t, http.MethodPost, "/x", map[string]any{})
+		req.Header.Set(PortalSessionHeaderName, "tok")
+		rec := httptest.NewRecorder()
+		h.CrucibleReverify(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("status = %d, want 401", rec.Code)
+		}
+	})
+
+	t.Run("credential_fail_401", func(t *testing.T) {
+		h := NewPortalHandler(PortalHandlerDeps{
+			DB:                newFakeDB(t, &fakeDBState{queryFn: baseQuery}),
+			HMACKey:           testHMACKey(),
+			VerifyOldPassword: func(context.Context, SnapshotData, string) bool { return false },
+		})
+		req := newJSONReq(t, http.MethodPost, "/x", map[string]any{"old_password": "bad", "mfa_method": "totp", "mfa_code": "123456"})
+		req.Header.Set(PortalSessionHeaderName, "tok")
+		req.Header.Set(DeviceCredentialHeaderName, "dev-2")
+		rec := httptest.NewRecorder()
+		h.CrucibleReverify(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("status = %d, want 401", rec.Code)
+		}
+	})
+
+	t.Run("nil_mfa_verifier_401", func(t *testing.T) {
+		h := NewPortalHandler(PortalHandlerDeps{
+			DB:                newFakeDB(t, &fakeDBState{queryFn: baseQuery}),
+			HMACKey:           testHMACKey(),
+			VerifyOldPassword: func(context.Context, SnapshotData, string) bool { return true },
+		})
+		req := newJSONReq(t, http.MethodPost, "/x", map[string]any{"old_password": "pw", "mfa_method": "totp", "mfa_code": "123456"})
+		req.Header.Set(PortalSessionHeaderName, "tok")
+		req.Header.Set(DeviceCredentialHeaderName, "dev-2")
+		rec := httptest.NewRecorder()
+		h.CrucibleReverify(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("status = %d, want 401", rec.Code)
+		}
+	})
+
+	t.Run("update_exec_error_500", func(t *testing.T) {
+		state := &fakeDBState{
+			queryFn: baseQuery,
+			execFn:  func(string, []driver.NamedValue) (driver.Result, error) { return nil, testErrBoom() },
+		}
+		h := NewPortalHandler(PortalHandlerDeps{
+			DB:                newFakeDB(t, state),
+			HMACKey:           testHMACKey(),
+			VerifyOldPassword: func(context.Context, SnapshotData, string) bool { return true },
+			VerifyPreChangeMFA: func(context.Context, *sql.Tx, SnapshotRow, string, string) (bool, error) {
+				return true, nil
+			},
+		})
+		req := newJSONReq(t, http.MethodPost, "/x", map[string]any{"old_password": "pw", "mfa_method": "totp", "mfa_code": "123456"})
+		req.Header.Set(PortalSessionHeaderName, "tok")
+		req.Header.Set(DeviceCredentialHeaderName, "dev-2")
+		rec := httptest.NewRecorder()
+		h.CrucibleReverify(rec, req)
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("status = %d, want 500", rec.Code)
+		}
+	})
+}
+
+func TestPortalHandler_CrucibleSendCode_EdgeCases(t *testing.T) {
+	t.Run("nil_sender_503", func(t *testing.T) {
+		state := &fakeDBState{
+			queryFn: func(string, []driver.NamedValue) (driver.Rows, error) {
+				return testPortalSessionRows(nil, nil), nil
+			},
+		}
+		h := NewPortalHandler(PortalHandlerDeps{DB: newFakeDB(t, state)})
+		req := newJSONReq(t, http.MethodPost, "/x", map[string]any{"channel": "primary_email"})
+		req.Header.Set(PortalSessionHeaderName, "tok")
+		req.Header.Set(DeviceCredentialHeaderName, "device-1")
+		rec := httptest.NewRecorder()
+		h.CrucibleSendCode(rec, req)
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("status = %d, want 503", rec.Code)
+		}
+	})
+
+	t.Run("cooldown_429", func(t *testing.T) {
+		state := &fakeDBState{
+			queryFn: func(q string, _ []driver.NamedValue) (driver.Rows, error) {
+				switch {
+				case strings.Contains(q, "FROM recovery_portal_sessions"):
+					return testPortalSessionRows(nil, nil), nil
+				case strings.Contains(q, "FROM account_recovery_snapshots"):
+					return testSnapshotRows(), nil
+				case strings.Contains(q, "FROM account_recovery_crucible_challenges"):
+					return &fakeRows{
+						cols: []string{"id", "user_id", "portal_session_id", "snapshot_id", "channel", "destination_digest", "send_count", "failed_attempts", "verified_at", "consumed_at", "expires_at", "created_at", "updated_at", "expired", "cooldown_active"},
+						data: [][]driver.Value{{"ch-1", "user-1", "ps-1", "snap-1", "primary_email", nil, int64(1), int64(0), nil, nil, testNow.Add(10 * time.Minute), testNow, testNow, false, true}},
+					}, nil
+				default:
+					return &fakeRows{}, nil
+				}
+			},
+		}
+		h := NewPortalHandler(PortalHandlerDeps{
+			DB:              newFakeDB(t, state),
+			SendChannelCode: func(context.Context, CrucibleChannel, SnapshotData, string) error { return nil },
+		})
+		req := newJSONReq(t, http.MethodPost, "/x", map[string]any{"channel": "primary_email"})
+		req.Header.Set(PortalSessionHeaderName, "tok")
+		req.Header.Set(DeviceCredentialHeaderName, "device-1")
+		rec := httptest.NewRecorder()
+		h.CrucibleSendCode(rec, req)
+		if rec.Code != http.StatusTooManyRequests {
+			t.Fatalf("status = %d, want 429; body=%s", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("send_error_503", func(t *testing.T) {
+		state := &fakeDBState{
+			queryFn: func(q string, _ []driver.NamedValue) (driver.Rows, error) {
+				switch {
+				case strings.Contains(q, "FROM recovery_portal_sessions"):
+					return testPortalSessionRows(nil, nil), nil
+				case strings.Contains(q, "FROM account_recovery_snapshots"):
+					return testSnapshotRows(), nil
+				case strings.Contains(q, "INSERT INTO account_recovery_crucible_challenges"):
+					return &fakeRows{
+						cols: []string{"id", "user_id", "portal_session_id", "snapshot_id", "channel", "destination_digest", "send_count", "failed_attempts", "verified_at", "consumed_at", "expires_at", "created_at", "updated_at"},
+						data: [][]driver.Value{{"ch-1", "user-1", "ps-1", "snap-1", "primary_email", nil, int64(1), int64(0), nil, nil, testNow.Add(10 * time.Minute), testNow, testNow}},
+					}, nil
+				default:
+					return &fakeRows{}, nil
+				}
+			},
+		}
+		h := NewPortalHandler(PortalHandlerDeps{
+			DB:              newFakeDB(t, state),
+			SendChannelCode: func(context.Context, CrucibleChannel, SnapshotData, string) error { return testErrBoom() },
+		})
+		req := newJSONReq(t, http.MethodPost, "/x", map[string]any{"channel": "primary_email"})
+		req.Header.Set(PortalSessionHeaderName, "tok")
+		req.Header.Set(DeviceCredentialHeaderName, "device-1")
+		rec := httptest.NewRecorder()
+		h.CrucibleSendCode(rec, req)
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("status = %d, want 503", rec.Code)
+		}
+	})
+
+	t.Run("snapshot_missing_409", func(t *testing.T) {
+		state := &fakeDBState{
+			queryFn: func(q string, _ []driver.NamedValue) (driver.Rows, error) {
+				if strings.Contains(q, "FROM recovery_portal_sessions") {
+					return testPortalSessionRows(nil, nil), nil
+				}
+				return &fakeRows{}, nil
+			},
+		}
+		h := NewPortalHandler(PortalHandlerDeps{
+			DB:              newFakeDB(t, state),
+			SendChannelCode: func(context.Context, CrucibleChannel, SnapshotData, string) error { return nil },
+		})
+		req := newJSONReq(t, http.MethodPost, "/x", map[string]any{"channel": "primary_email"})
+		req.Header.Set(PortalSessionHeaderName, "tok")
+		req.Header.Set(DeviceCredentialHeaderName, "device-1")
+		rec := httptest.NewRecorder()
+		h.CrucibleSendCode(rec, req)
+		if rec.Code != http.StatusConflict {
+			t.Fatalf("status = %d, want 409", rec.Code)
+		}
+	})
+}
+
+func TestPortalHandler_CrucibleVerify_Factors(t *testing.T) {
+	codeHash := sha256.Sum256([]byte("654321"))
+
+	makeState := func(failedAttempts int, verifiedChannels string) *fakeDBState {
+		return &fakeDBState{
+			queryFn: func(q string, _ []driver.NamedValue) (driver.Rows, error) {
+				switch {
+				case strings.Contains(q, "FROM recovery_portal_sessions"):
+					return testPortalSessionRows(nil, nil), nil
+				case strings.Contains(q, "account_recovery_attempt_budgets"):
+					return testBudgetRow(true), nil
+				case strings.Contains(q, "FROM account_recovery_snapshots"):
+					return testSnapshotRows(), nil
+				case strings.Contains(q, "FROM account_recovery_crucible_challenges"):
+					return &fakeRows{
+						cols: []string{"id", "code_hash", "failed_attempts", "consumed_at", "expired"},
+						data: [][]driver.Value{{"ch-1", codeHash[:], int64(failedAttempts), nil, false}},
+					}, nil
+				case strings.Contains(q, "crucible_channels_verified"):
+					return &fakeRows{
+						cols: []string{"crucible_channels_verified"},
+						data: [][]driver.Value{{verifiedChannels}},
+					}, nil
+				default:
+					return &fakeRows{}, nil
+				}
+			},
+		}
+	}
+
+	t.Run("invalid_channel_400", func(t *testing.T) {
+		h := NewPortalHandler(PortalHandlerDeps{DB: newFakeDB(t, makeState(0, "{}")), HMACKey: testHMACKey()})
+		req := newJSONReq(t, http.MethodPost, "/x", map[string]any{"channel": "invalid_ch"})
+		req.Header.Set(PortalSessionHeaderName, "tok")
+		req.Header.Set(DeviceCredentialHeaderName, "device-1")
+		rec := httptest.NewRecorder()
+		h.CrucibleVerify(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("status = %d, want 400", rec.Code)
+		}
+	})
+
+	t.Run("missing_hmac_503", func(t *testing.T) {
+		h := NewPortalHandler(PortalHandlerDeps{DB: newFakeDB(t, makeState(0, "{}"))})
+		req := newJSONReq(t, http.MethodPost, "/x", map[string]any{"channel": "primary_email", "code": "654321"})
+		req.Header.Set(PortalSessionHeaderName, "tok")
+		req.Header.Set(DeviceCredentialHeaderName, "device-1")
+		rec := httptest.NewRecorder()
+		h.CrucibleVerify(rec, req)
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("status = %d, want 503", rec.Code)
+		}
+	})
+
+	t.Run("otp_success", func(t *testing.T) {
+		h := NewPortalHandler(PortalHandlerDeps{DB: newFakeDB(t, makeState(0, "{primary_email}")), HMACKey: testHMACKey()})
+		req := newJSONReq(t, http.MethodPost, "/x", map[string]any{"channel": "primary_email", "code": "654321"})
+		req.Header.Set(PortalSessionHeaderName, "tok")
+		req.Header.Set(DeviceCredentialHeaderName, "device-1")
+		rec := httptest.NewRecorder()
+		h.CrucibleVerify(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("otp_wrong_code_401", func(t *testing.T) {
+		h := NewPortalHandler(PortalHandlerDeps{DB: newFakeDB(t, makeState(0, "{}")), HMACKey: testHMACKey()})
+		req := newJSONReq(t, http.MethodPost, "/x", map[string]any{"channel": "primary_email", "code": "000000"})
+		req.Header.Set(PortalSessionHeaderName, "tok")
+		req.Header.Set(DeviceCredentialHeaderName, "device-1")
+		rec := httptest.NewRecorder()
+		h.CrucibleVerify(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("status = %d, want 401", rec.Code)
+		}
+	})
+
+	t.Run("otp_exhausted_429", func(t *testing.T) {
+		h := NewPortalHandler(PortalHandlerDeps{DB: newFakeDB(t, makeState(MaxChallengeFailedAttempts-1, "{}")), HMACKey: testHMACKey()})
+		req := newJSONReq(t, http.MethodPost, "/x", map[string]any{"channel": "primary_email", "code": "000000"})
+		req.Header.Set(PortalSessionHeaderName, "tok")
+		req.Header.Set(DeviceCredentialHeaderName, "device-1")
+		rec := httptest.NewRecorder()
+		h.CrucibleVerify(rec, req)
+		if rec.Code != http.StatusTooManyRequests {
+			t.Fatalf("status = %d, want 429; body=%s", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("mfa_factor_nil_and_success", func(t *testing.T) {
+		hNil := NewPortalHandler(PortalHandlerDeps{DB: newFakeDB(t, makeState(0, "{}")), HMACKey: testHMACKey()})
+		req := newJSONReq(t, http.MethodPost, "/x", map[string]any{"channel": "totp", "code": "123456"})
+		req.Header.Set(PortalSessionHeaderName, "tok")
+		req.Header.Set(DeviceCredentialHeaderName, "device-1")
+		recNil := httptest.NewRecorder()
+		hNil.CrucibleVerify(recNil, req)
+		if recNil.Code != http.StatusUnauthorized {
+			t.Fatalf("nil MFA verifier status = %d, want 401", recNil.Code)
+		}
+
+		hOK := NewPortalHandler(PortalHandlerDeps{
+			DB:      newFakeDB(t, makeState(0, "{totp}")),
+			HMACKey: testHMACKey(),
+			VerifyPreChangeMFA: func(context.Context, *sql.Tx, SnapshotRow, string, string) (bool, error) {
+				return true, nil
+			},
+		})
+		req2 := newJSONReq(t, http.MethodPost, "/x", map[string]any{"channel": "totp", "code": "123456"})
+		req2.Header.Set(PortalSessionHeaderName, "tok")
+		req2.Header.Set(DeviceCredentialHeaderName, "device-1")
+		recOK := httptest.NewRecorder()
+		hOK.CrucibleVerify(recOK, req2)
+		if recOK.Code != http.StatusOK {
+			t.Fatalf("MFA success status = %d, want 200; body=%s", recOK.Code, recOK.Body.String())
+		}
+	})
+}
+
+func TestPortalHandler_RemediationSummary_AndAdapters(t *testing.T) {
+	inRecoveryQuery := func(q string, _ []driver.NamedValue) (driver.Rows, error) {
+		switch {
+		case strings.Contains(q, "FROM recovery_portal_sessions"):
+			return testPortalSessionRows(testNow, nil), nil
+		case strings.Contains(q, "account_recovery_states") && strings.Contains(q, "in_recovery"):
+			return testInRecoveryExistsRow(true), nil
+		case strings.Contains(q, "FROM account_recovery_snapshots"):
+			return testSnapshotRows(), nil
+		default:
+			return &fakeRows{}, nil
+		}
+	}
+
+	t.Run("summary_db_error_500", func(t *testing.T) {
+		state := &fakeDBState{
+			queryFn: func(q string, _ []driver.NamedValue) (driver.Rows, error) {
+				if strings.Contains(q, "FROM recovery_portal_sessions") {
+					return testPortalSessionRows(testNow, nil), nil
+				}
+				return nil, testErrBoom()
+			},
+		}
+		h := NewPortalHandler(PortalHandlerDeps{DB: newFakeDB(t, state)})
+		req := httptest.NewRequest(http.MethodGet, "/x", nil)
+		req.Header.Set(PortalSessionHeaderName, "tok")
+		req.Header.Set(DeviceCredentialHeaderName, "device-1")
+		rec := httptest.NewRecorder()
+		h.RemediationSummary(rec, req)
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("status = %d, want 500", rec.Code)
+		}
+	})
+
+	t.Run("summary_success", func(t *testing.T) {
+		state := &fakeDBState{
+			queryFn: func(q string, _ []driver.NamedValue) (driver.Rows, error) {
+				switch {
+				case strings.Contains(q, "FROM recovery_portal_sessions"):
+					return testPortalSessionRows(testNow, nil), nil
+				case strings.Contains(q, "FROM account_recovery_snapshots"):
+					return &fakeRows{
+						cols: []string{"id", "old_primary_email", "new_primary_email", "backup_emails_snapshot", "mfa_methods_snapshot", "has_phone", "has_old_key", "old_key_derivation_salt", "old_key_derivation_alg", "old_public_key"},
+						data: [][]driver.Value{{"snap-1", "alice@example.com", "evil@example.com", []byte("[]"), "{totp}", false, false, nil, nil, nil}},
+					}, nil
+				case strings.Contains(q, "FROM users"):
+					return &fakeRows{
+						cols: []string{"mfa_methods"},
+						data: [][]driver.Value{{"{totp}"}},
+					}, nil
+				default:
+					return &fakeRows{}, nil
+				}
+			},
+		}
+		h := NewPortalHandler(PortalHandlerDeps{DB: newFakeDB(t, state)})
+		req := httptest.NewRequest(http.MethodGet, "/x", nil)
+		req.Header.Set(PortalSessionHeaderName, "tok")
+		req.Header.Set(DeviceCredentialHeaderName, "device-1")
+		rec := httptest.NewRecorder()
+		h.RemediationSummary(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("email_nil_adapter_and_success", func(t *testing.T) {
+		hNil := NewPortalHandler(PortalHandlerDeps{DB: newFakeDB(t, &fakeDBState{queryFn: inRecoveryQuery})})
+		reqNil := newJSONReq(t, http.MethodPost, "/x", map[string]any{"restore_primary": true})
+		reqNil.Header.Set(PortalSessionHeaderName, "tok")
+		reqNil.Header.Set(DeviceCredentialHeaderName, "device-1")
+		recNil := httptest.NewRecorder()
+		hNil.RemediationEmail(recNil, reqNil)
+		if recNil.Code != http.StatusServiceUnavailable {
+			t.Fatalf("nil email adapter status = %d, want 503", recNil.Code)
+		}
+
+		hOK := NewPortalHandler(PortalHandlerDeps{
+			DB: newFakeDB(t, &fakeDBState{queryFn: inRecoveryQuery}),
+			RemediateEmail: func(context.Context, *sql.Tx, string, SnapshotData, bool, bool) error {
+				return nil
+			},
+		})
+		reqOK := newJSONReq(t, http.MethodPost, "/x", map[string]any{"restore_primary": true, "restore_backup": true})
+		reqOK.Header.Set(PortalSessionHeaderName, "tok")
+		reqOK.Header.Set(DeviceCredentialHeaderName, "device-1")
+		recOK := httptest.NewRecorder()
+		hOK.RemediationEmail(recOK, reqOK)
+		if recOK.Code != http.StatusOK {
+			t.Fatalf("email success status = %d, want 200; body=%s", recOK.Code, recOK.Body.String())
+		}
+	})
+
+	t.Run("phone_nil_adapter_and_success", func(t *testing.T) {
+		hNil := NewPortalHandler(PortalHandlerDeps{DB: newFakeDB(t, &fakeDBState{queryFn: inRecoveryQuery})})
+		reqNil := newJSONReq(t, http.MethodPost, "/x", map[string]any{"restore": true})
+		reqNil.Header.Set(PortalSessionHeaderName, "tok")
+		reqNil.Header.Set(DeviceCredentialHeaderName, "device-1")
+		recNil := httptest.NewRecorder()
+		hNil.RemediationPhone(recNil, reqNil)
+		if recNil.Code != http.StatusServiceUnavailable {
+			t.Fatalf("nil phone adapter status = %d, want 503", recNil.Code)
+		}
+
+		hOK := NewPortalHandler(PortalHandlerDeps{
+			DB: newFakeDB(t, &fakeDBState{queryFn: inRecoveryQuery}),
+			RemediatePhone: func(context.Context, *sql.Tx, string, SnapshotData, bool) error {
+				return nil
+			},
+		})
+		reqOK := newJSONReq(t, http.MethodPost, "/x", map[string]any{"restore": true})
+		reqOK.Header.Set(PortalSessionHeaderName, "tok")
+		reqOK.Header.Set(DeviceCredentialHeaderName, "device-1")
+		recOK := httptest.NewRecorder()
+		hOK.RemediationPhone(recOK, reqOK)
+		if recOK.Code != http.StatusOK {
+			t.Fatalf("phone success status = %d, want 200; body=%s", recOK.Code, recOK.Body.String())
+		}
+	})
+
+	t.Run("password_edges_and_reset_e2ee", func(t *testing.T) {
+		h := NewPortalHandler(PortalHandlerDeps{
+			DB: newFakeDB(t, &fakeDBState{queryFn: inRecoveryQuery}),
+			RemediatePassword: func(context.Context, *sql.Tx, RemediatePasswordInput) (string, error) {
+				return "00000000000000000000000000000003", nil
+			},
+		})
+
+		// Empty password -> 400
+		reqEmpty := newJSONReq(t, http.MethodPost, "/x", map[string]any{"new_password": "   "})
+		reqEmpty.Header.Set(PortalSessionHeaderName, "tok")
+		reqEmpty.Header.Set(DeviceCredentialHeaderName, "device-1")
+		recEmpty := httptest.NewRecorder()
+		h.RemediationPassword(recEmpty, reqEmpty)
+		if recEmpty.Code != http.StatusBadRequest {
+			t.Fatalf("empty password status = %d, want 400", recEmpty.Code)
+		}
+
+		// Bad base64 -> 400
+		for _, field := range []string{"wrapped_private_key", "key_derivation_salt", "public_key"} {
+			reqBad := newJSONReq(t, http.MethodPost, "/x", map[string]any{"new_password": "pw", field: "!!!not-b64!!!"})
+			reqBad.Header.Set(PortalSessionHeaderName, "tok")
+			reqBad.Header.Set(DeviceCredentialHeaderName, "device-1")
+			recBad := httptest.NewRecorder()
+			h.RemediationPassword(recBad, reqBad)
+			if recBad.Code != http.StatusBadRequest {
+				t.Fatalf("bad %s status = %d, want 400", field, recBad.Code)
+			}
+		}
+
+		// reset_e2ee: true -> 200
+		reqReset := newJSONReq(t, http.MethodPost, "/x", map[string]any{"new_password": "StrongNewPass!123", "reset_e2ee": true})
+		reqReset.Header.Set(PortalSessionHeaderName, "tok")
+		reqReset.Header.Set(DeviceCredentialHeaderName, "device-1")
+		recReset := httptest.NewRecorder()
+		h.RemediationPassword(recReset, reqReset)
+		if recReset.Code != http.StatusOK {
+			t.Fatalf("reset_e2ee status = %d, want 200; body=%s", recReset.Code, recReset.Body.String())
+		}
+
+		// Nil adapter -> 503
+		hNil := NewPortalHandler(PortalHandlerDeps{DB: newFakeDB(t, &fakeDBState{queryFn: inRecoveryQuery})})
+		reqNil := newJSONReq(t, http.MethodPost, "/x", map[string]any{"new_password": "StrongNewPass!123"})
+		reqNil.Header.Set(PortalSessionHeaderName, "tok")
+		reqNil.Header.Set(DeviceCredentialHeaderName, "device-1")
+		recNil := httptest.NewRecorder()
+		hNil.RemediationPassword(recNil, reqNil)
+		if recNil.Code != http.StatusServiceUnavailable {
+			t.Fatalf("nil password adapter status = %d, want 503", recNil.Code)
+		}
+	})
+
+	t.Run("mfa_actions_and_nil_adapter", func(t *testing.T) {
+		hNil := NewPortalHandler(PortalHandlerDeps{DB: newFakeDB(t, &fakeDBState{queryFn: inRecoveryQuery})})
+		reqNil := newJSONReq(t, http.MethodPost, "/x", map[string]any{"action": "add", "method": "totp"})
+		reqNil.Header.Set(PortalSessionHeaderName, "tok")
+		reqNil.Header.Set(DeviceCredentialHeaderName, "device-1")
+		recNil := httptest.NewRecorder()
+		hNil.RemediationMFA(recNil, reqNil)
+		if recNil.Code != http.StatusServiceUnavailable {
+			t.Fatalf("nil MFA adapter status = %d, want 503", recNil.Code)
+		}
+
+		hOK := NewPortalHandler(PortalHandlerDeps{
+			DB:           newFakeDB(t, &fakeDBState{queryFn: inRecoveryQuery}),
+			RemediateMFA: func(context.Context, *sql.Tx, string, RemediateMFAInput) error { return nil },
+		})
+		for _, tc := range []struct {
+			action string
+			want   int
+		}{
+			{"add", http.StatusOK},
+			{"update", http.StatusOK},
+			{"remove", http.StatusOK},
+			{"bogus", http.StatusBadRequest},
+		} {
+			req := newJSONReq(t, http.MethodPost, "/x", map[string]any{"action": tc.action, "method": "totp"})
+			req.Header.Set(PortalSessionHeaderName, "tok")
+			req.Header.Set(DeviceCredentialHeaderName, "device-1")
+			rec := httptest.NewRecorder()
+			hOK.RemediationMFA(rec, req)
+			if rec.Code != tc.want {
+				t.Fatalf("mfa action %q status = %d, want %d", tc.action, rec.Code, tc.want)
+			}
+		}
+	})
+
+	t.Run("ioc_edge_cases", func(t *testing.T) {
+		hNoKey := NewPortalHandler(PortalHandlerDeps{DB: newFakeDB(t, &fakeDBState{queryFn: inRecoveryQuery})})
+		reqNoKey := newJSONReq(t, http.MethodPost, "/x", map[string]any{"kind": "email_change", "value": "v"})
+		reqNoKey.Header.Set(PortalSessionHeaderName, "tok")
+		reqNoKey.Header.Set(DeviceCredentialHeaderName, "device-1")
+		recNoKey := httptest.NewRecorder()
+		hNoKey.RemediationIOC(recNoKey, reqNoKey)
+		if recNoKey.Code != http.StatusServiceUnavailable {
+			t.Fatalf("nil HMACKey IOC status = %d, want 503", recNoKey.Code)
+		}
+
+		h := NewPortalHandler(PortalHandlerDeps{DB: newFakeDB(t, &fakeDBState{queryFn: inRecoveryQuery}), HMACKey: testHMACKey()})
+		reqBadKind := newJSONReq(t, http.MethodPost, "/x", map[string]any{"kind": "not_a_kind", "value": "v"})
+		reqBadKind.Header.Set(PortalSessionHeaderName, "tok")
+		reqBadKind.Header.Set(DeviceCredentialHeaderName, "device-1")
+		recBadKind := httptest.NewRecorder()
+		h.RemediationIOC(recBadKind, reqBadKind)
+		if recBadKind.Code != http.StatusBadRequest {
+			t.Fatalf("bad kind status = %d, want 400", recBadKind.Code)
+		}
+
+		reqBadTime := newJSONReq(t, http.MethodPost, "/x", map[string]any{"kind": "email_change", "value": "v", "observed_at": "not-rfc3339"})
+		reqBadTime.Header.Set(PortalSessionHeaderName, "tok")
+		reqBadTime.Header.Set(DeviceCredentialHeaderName, "device-1")
+		recBadTime := httptest.NewRecorder()
+		h.RemediationIOC(recBadTime, reqBadTime)
+		if recBadTime.Code != http.StatusBadRequest {
+			t.Fatalf("bad observed_at status = %d, want 400", recBadTime.Code)
+		}
+	})
+}
+
+func TestPortalHandler_CompleteAndLogout_Errors(t *testing.T) {
+	t.Run("complete_db_error_500", func(t *testing.T) {
+		state := &fakeDBState{
+			queryFn: func(q string, _ []driver.NamedValue) (driver.Rows, error) {
+				if strings.Contains(q, "FROM recovery_portal_sessions") {
+					return testPortalSessionRows(testNow, testNow), nil
+				}
+				return nil, testErrBoom()
+			},
+		}
+		h := NewPortalHandler(PortalHandlerDeps{DB: newFakeDB(t, state)})
+		req := newJSONReq(t, http.MethodPost, "/x", map[string]any{"affirm_reviewed_items": true, "affirm_sessions_reviewed": true})
+		req.Header.Set(PortalSessionHeaderName, "tok")
+		req.Header.Set(DeviceCredentialHeaderName, "device-1")
+		rec := httptest.NewRecorder()
+		h.CompleteRecovery(rec, req)
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("status = %d, want 500", rec.Code)
+		}
+	})
+
+	t.Run("logout_exec_error_500", func(t *testing.T) {
+		state := &fakeDBState{
+			queryFn: func(string, []driver.NamedValue) (driver.Rows, error) {
+				return testPortalSessionRows(testNow, nil), nil
+			},
+			execFn: func(string, []driver.NamedValue) (driver.Result, error) {
+				return nil, testErrBoom()
+			},
+		}
+		h := NewPortalHandler(PortalHandlerDeps{DB: newFakeDB(t, state)})
+		req := newJSONReq(t, http.MethodPost, "/x", map[string]any{})
+		req.Header.Set(PortalSessionHeaderName, "tok")
+		rec := httptest.NewRecorder()
+		h.PortalLogout(rec, req)
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("status = %d, want 500", rec.Code)
+		}
+	})
+}
+
+func TestPortalHandler_AdapterAndLockErrors(t *testing.T) {
+	inRecoveryQuery := func(q string, _ []driver.NamedValue) (driver.Rows, error) {
+		switch {
+		case strings.Contains(q, "FROM recovery_portal_sessions"):
+			return testPortalSessionRows(testNow, nil), nil
+		case strings.Contains(q, "account_recovery_states") && strings.Contains(q, "in_recovery"):
+			return testInRecoveryExistsRow(true), nil
+		case strings.Contains(q, "FROM account_recovery_snapshots"):
+			return testSnapshotRows(), nil
+		default:
+			return &fakeRows{}, nil
+		}
+	}
+
+	t.Run("invalid_json_on_endpoints", func(t *testing.T) {
+		h := NewPortalHandler(PortalHandlerDeps{DB: newFakeDB(t, &fakeDBState{queryFn: inRecoveryQuery}), HMACKey: testHMACKey()})
+		handlers := []struct {
+			name string
+			fn   http.HandlerFunc
+		}{
+			{"crucible_reverify", h.CrucibleReverify},
+			{"crucible_send", h.CrucibleSendCode},
+			{"crucible_verify", h.CrucibleVerify},
+			{"remediation_email", h.RemediationEmail},
+			{"remediation_phone", h.RemediationPhone},
+			{"remediation_mfa", h.RemediationMFA},
+			{"remediation_ioc", h.RemediationIOC},
+			{"complete", h.CompleteRecovery},
+		}
+		for _, tc := range handlers {
+			req := httptest.NewRequest(http.MethodPost, "/x", strings.NewReader("{bad"))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set(PortalSessionHeaderName, "tok")
+			req.Header.Set(DeviceCredentialHeaderName, "device-1")
+			rec := httptest.NewRecorder()
+			tc.fn(rec, req)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("%s status = %d, want 400", tc.name, rec.Code)
+			}
+		}
+	})
+
+	t.Run("unauthenticated_portal_endpoints", func(t *testing.T) {
+		h := NewPortalHandler(PortalHandlerDeps{DB: newFakeDB(t, &fakeDBState{}), HMACKey: testHMACKey()})
+		for _, tc := range []struct {
+			name string
+			fn   http.HandlerFunc
+			body map[string]any
+		}{
+			{"crucible_reverify", h.CrucibleReverify, map[string]any{}},
+			{"crucible_send", h.CrucibleSendCode, map[string]any{"channel": "primary_email"}},
+			{"crucible_verify", h.CrucibleVerify, map[string]any{"channel": "old_password"}},
+			{"logout", h.PortalLogout, map[string]any{}},
+		} {
+			rec := httptest.NewRecorder()
+			tc.fn(rec, newJSONReq(t, http.MethodPost, "/x", tc.body))
+			if rec.Code != http.StatusUnauthorized {
+				t.Fatalf("%s status = %d, want 401", tc.name, rec.Code)
+			}
+		}
+	})
+
+	t.Run("adapter_errors_500", func(t *testing.T) {
+		h := NewPortalHandler(PortalHandlerDeps{
+			DB:      newFakeDB(t, &fakeDBState{queryFn: inRecoveryQuery}),
+			HMACKey: testHMACKey(),
+			RemediateEmail: func(context.Context, *sql.Tx, string, SnapshotData, bool, bool) error {
+				return testErrBoom()
+			},
+			RemediatePhone: func(context.Context, *sql.Tx, string, SnapshotData, bool) error {
+				return testErrBoom()
+			},
+			RemediatePassword: func(context.Context, *sql.Tx, RemediatePasswordInput) (string, error) {
+				return "", testErrBoom()
+			},
+			RemediateMFA: func(context.Context, *sql.Tx, string, RemediateMFAInput) error {
+				return testErrBoom()
+			},
+		})
+		for _, tc := range []struct {
+			name string
+			fn   http.HandlerFunc
+			body map[string]any
+		}{
+			{"email", h.RemediationEmail, map[string]any{"restore_primary": true}},
+			{"phone", h.RemediationPhone, map[string]any{"restore": true}},
+			{"password", h.RemediationPassword, map[string]any{"new_password": "StrongNewPass!123"}},
+			{"mfa", h.RemediationMFA, map[string]any{"action": "add", "method": "totp"}},
+		} {
+			req := newJSONReq(t, http.MethodPost, "/x", tc.body)
+			req.Header.Set(PortalSessionHeaderName, "tok")
+			req.Header.Set(DeviceCredentialHeaderName, "device-1")
+			rec := httptest.NewRecorder()
+			tc.fn(rec, req)
+			if rec.Code != http.StatusInternalServerError {
+				t.Fatalf("%s status = %d, want 500; body=%s", tc.name, rec.Code, rec.Body.String())
+			}
+		}
+	})
+
+	t.Run("ioc_bad_metadata_400", func(t *testing.T) {
+		h := NewPortalHandler(PortalHandlerDeps{DB: newFakeDB(t, &fakeDBState{queryFn: inRecoveryQuery}), HMACKey: testHMACKey()})
+		req := newJSONReq(t, http.MethodPost, "/x", map[string]any{
+			"kind":     "email_change",
+			"value":    "attacker@example.com",
+			"metadata": map[string]any{"ip_prefix": 12345},
+		})
+		req.Header.Set(PortalSessionHeaderName, "tok")
+		req.Header.Set(DeviceCredentialHeaderName, "device-1")
+		rec := httptest.NewRecorder()
+		h.RemediationIOC(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("bad IOC metadata status = %d, want 400; body=%s", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("crucible_verify_no_channel_409", func(t *testing.T) {
+		state := &fakeDBState{
+			queryFn: func(q string, _ []driver.NamedValue) (driver.Rows, error) {
+				switch {
+				case strings.Contains(q, "FROM recovery_portal_sessions"):
+					return testPortalSessionRows(nil, nil), nil
+				case strings.Contains(q, "account_recovery_attempt_budgets"):
+					return testBudgetRow(true), nil
+				case strings.Contains(q, "FROM account_recovery_snapshots"):
+					return testSnapshotRowsWithOptions(func(row []driver.Value) {
+						row[4] = ""
+						row[6] = ""
+					}), nil
+				default:
+					return &fakeRows{}, nil
+				}
+			},
+		}
+		h := NewPortalHandler(PortalHandlerDeps{DB: newFakeDB(t, state), HMACKey: testHMACKey()})
+		req := newJSONReq(t, http.MethodPost, "/x", map[string]any{"channel": "old_password", "old_password": "pw"})
+		req.Header.Set(PortalSessionHeaderName, "tok")
+		req.Header.Set(DeviceCredentialHeaderName, "device-1")
+		rec := httptest.NewRecorder()
+		h.CrucibleVerify(rec, req)
+		if rec.Code != http.StatusConflict {
+			t.Fatalf("status = %d, want 409; body=%s", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("remediation_lock_db_error_500", func(t *testing.T) {
+		state := &fakeDBState{
+			queryFn: func(q string, _ []driver.NamedValue) (driver.Rows, error) {
+				if strings.Contains(q, "FROM recovery_portal_sessions") && strings.Contains(q, "FOR UPDATE") {
+					return nil, testErrBoom()
+				}
+				if strings.Contains(q, "FROM recovery_portal_sessions") {
+					return testPortalSessionRows(testNow, nil), nil
+				}
+				return &fakeRows{}, nil
+			},
+		}
+		h := NewPortalHandler(PortalHandlerDeps{
+			DB:      newFakeDB(t, state),
+			HMACKey: testHMACKey(),
+			RemediateEmail: func(context.Context, *sql.Tx, string, SnapshotData, bool, bool) error {
+				return nil
+			},
+		})
+		req := newJSONReq(t, http.MethodPost, "/x", map[string]any{"restore_primary": true})
+		req.Header.Set(PortalSessionHeaderName, "tok")
+		req.Header.Set(DeviceCredentialHeaderName, "device-1")
+		rec := httptest.NewRecorder()
+		h.RemediationEmail(rec, req)
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("status = %d, want 500; body=%s", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("remediation_snapshot_missing_500", func(t *testing.T) {
+		state := &fakeDBState{
+			queryFn: func(q string, _ []driver.NamedValue) (driver.Rows, error) {
+				switch {
+				case strings.Contains(q, "FROM recovery_portal_sessions"):
+					return testPortalSessionRows(testNow, nil), nil
+				case strings.Contains(q, "account_recovery_states") && strings.Contains(q, "in_recovery"):
+					return testInRecoveryExistsRow(true), nil
+				default:
+					return &fakeRows{}, nil
+				}
+			},
+		}
+		h := NewPortalHandler(PortalHandlerDeps{
+			DB: newFakeDB(t, state),
+			RemediateEmail: func(context.Context, *sql.Tx, string, SnapshotData, bool, bool) error {
+				return nil
+			},
+			RemediatePhone: func(context.Context, *sql.Tx, string, SnapshotData, bool) error {
+				return nil
+			},
+		})
+		for _, tc := range []struct {
+			name string
+			fn   http.HandlerFunc
+			body map[string]any
+		}{
+			{"email", h.RemediationEmail, map[string]any{"restore_primary": true}},
+			{"phone", h.RemediationPhone, map[string]any{"restore": true}},
+		} {
+			req := newJSONReq(t, http.MethodPost, "/x", tc.body)
+			req.Header.Set(PortalSessionHeaderName, "tok")
+			req.Header.Set(DeviceCredentialHeaderName, "device-1")
+			rec := httptest.NewRecorder()
+			tc.fn(rec, req)
+			if rec.Code != http.StatusInternalServerError {
+				t.Fatalf("%s status = %d, want 500", tc.name, rec.Code)
+			}
+		}
+	})
+}
+
+func TestPortalHandler_BeginTxAndCommitErrors(t *testing.T) {
+	failCommitDB := func(t *testing.T, queryFn func(string, []driver.NamedValue) (driver.Rows, error)) *sql.DB {
+		t.Helper()
+		db := sql.OpenDB(&failCommitConnector{state: &fakeDBState{queryFn: queryFn}})
+		t.Cleanup(func() { _ = db.Close() })
+		return db
+	}
+
+	inRecoveryQuery := func(q string, _ []driver.NamedValue) (driver.Rows, error) {
+		switch {
+		case strings.Contains(q, "FROM recovery_portal_sessions"):
+			return testPortalSessionRows(testNow, testNow), nil
+		case strings.Contains(q, "account_recovery_states") && strings.Contains(q, "in_recovery"):
+			return testInRecoveryExistsRow(true), nil
+		case strings.Contains(q, "FROM account_recovery_snapshots"):
+			return testSnapshotRows(), nil
+		case strings.Contains(q, "UPDATE account_recovery_states"):
+			return &fakeRows{
+				cols: []string{"post_recovery_until"},
+				data: [][]driver.Value{{testNow.Add(PostRecoveryCooldownDuration)}},
+			}, nil
+		default:
+			return &fakeRows{}, nil
+		}
+	}
+
+	h := NewPortalHandler(PortalHandlerDeps{
+		DB:      failCommitDB(t, inRecoveryQuery),
+		HMACKey: testHMACKey(),
+		RemediateEmail: func(context.Context, *sql.Tx, string, SnapshotData, bool, bool) error {
+			return nil
+		},
+		RemediatePhone: func(context.Context, *sql.Tx, string, SnapshotData, bool) error {
+			return nil
+		},
+		RemediatePassword: func(context.Context, *sql.Tx, RemediatePasswordInput) (string, error) {
+			return "00000000000000000000000000000003", nil
+		},
+		RemediateMFA: func(context.Context, *sql.Tx, string, RemediateMFAInput) error {
+			return nil
+		},
+	})
+
+	for _, tc := range []struct {
+		name string
+		fn   http.HandlerFunc
+		body map[string]any
+	}{
+		{"email", h.RemediationEmail, map[string]any{"restore_primary": true}},
+		{"phone", h.RemediationPhone, map[string]any{"restore": true}},
+		{"password", h.RemediationPassword, map[string]any{"new_password": "StrongNewPass!123"}},
+		{"mfa", h.RemediationMFA, map[string]any{"action": "add", "method": "totp"}},
+		{"complete", h.CompleteRecovery, map[string]any{"affirm_reviewed_items": true, "affirm_sessions_reviewed": true}},
+		{"logout", h.PortalLogout, map[string]any{}},
+	} {
+		req := newJSONReq(t, http.MethodPost, "/x", tc.body)
+		req.Header.Set(PortalSessionHeaderName, "tok")
+		req.Header.Set(DeviceCredentialHeaderName, "device-1")
+		rec := httptest.NewRecorder()
+		tc.fn(rec, req)
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("%s commit error status = %d, want 500; body=%s", tc.name, rec.Code, rec.Body.String())
+		}
+	}
+}
+
+type failCommitConnector struct {
+	state *fakeDBState
+}
+
+func (c *failCommitConnector) Connect(context.Context) (driver.Conn, error) {
+	return &failCommitConn{fakeConn: fakeConn{state: c.state}}, nil
+}
+func (c *failCommitConnector) Driver() driver.Driver { return nil }
+
+type failCommitConn struct {
+	fakeConn
+}
+
+func (c *failCommitConn) Begin() (driver.Tx, error) { return failCommitTx{}, nil }
+func (c *failCommitConn) BeginTx(context.Context, driver.TxOptions) (driver.Tx, error) {
+	return failCommitTx{}, nil
+}
+
+type failCommitTx struct{}
+
+func (failCommitTx) Commit() error   { return testErrBoom() }
+func (failCommitTx) Rollback() error { return nil }
+
+func TestPortalHandler_BeginTxErrors(t *testing.T) {
+	state := &fakeDBState{
+		queryFn: func(q string, _ []driver.NamedValue) (driver.Rows, error) {
+			if strings.Contains(q, "FROM recovery_portal_sessions") {
+				return testPortalSessionRows(testNow, testNow), nil
+			}
+			return &fakeRows{}, nil
+		},
+	}
+	db := sql.OpenDB(&failBeginConnector{state: state})
+	t.Cleanup(func() { _ = db.Close() })
+
+	h := NewPortalHandler(PortalHandlerDeps{
+		DB:      db,
+		HMACKey: testHMACKey(),
+		DescriptorLookup: func(context.Context, string, *SnapshotRow) (any, error) {
+			return map[string]any{}, nil
+		},
+		SendChannelCode: func(context.Context, CrucibleChannel, SnapshotData, string) error { return nil },
+		RemediateEmail:  func(context.Context, *sql.Tx, string, SnapshotData, bool, bool) error { return nil },
+		RemediatePhone:  func(context.Context, *sql.Tx, string, SnapshotData, bool) error { return nil },
+		RemediatePassword: func(context.Context, *sql.Tx, RemediatePasswordInput) (string, error) {
+			return "00000000000000000000000000000003", nil
+		},
+		RemediateMFA: func(context.Context, *sql.Tx, string, RemediateMFAInput) error { return nil },
+	})
+
+	cases := []struct {
+		name string
+		fn   http.HandlerFunc
+		body map[string]any
+		want int
+	}{
+		{"descriptor", h.ContainmentDescriptor, map[string]any{"email": "a@b.com"}, http.StatusInternalServerError},
+		{"confirm", h.ContainmentConfirm, map[string]any{"email": "a@b.com", "old_password": "pw", "mfa_method": "totp", "mfa_code": "123456"}, http.StatusUnauthorized},
+		{"reverify", h.CrucibleReverify, map[string]any{"old_password": "pw", "mfa_method": "totp", "mfa_code": "123456"}, http.StatusInternalServerError},
+		{"send_code", h.CrucibleSendCode, map[string]any{"channel": "primary_email"}, http.StatusInternalServerError},
+		{"verify", h.CrucibleVerify, map[string]any{"channel": "old_password", "old_password": "pw"}, http.StatusInternalServerError},
+		{"email", h.RemediationEmail, map[string]any{"restore_primary": true}, http.StatusInternalServerError},
+		{"phone", h.RemediationPhone, map[string]any{"restore": true}, http.StatusInternalServerError},
+		{"password", h.RemediationPassword, map[string]any{"new_password": "StrongNewPass!123"}, http.StatusInternalServerError},
+		{"mfa", h.RemediationMFA, map[string]any{"action": "add", "method": "totp"}, http.StatusInternalServerError},
+		{"ioc", h.RemediationIOC, map[string]any{"kind": "email_change", "value": "v"}, http.StatusInternalServerError},
+		{"complete", h.CompleteRecovery, map[string]any{"affirm_reviewed_items": true, "affirm_sessions_reviewed": true}, http.StatusInternalServerError},
+		{"logout", h.PortalLogout, map[string]any{}, http.StatusInternalServerError},
+	}
+
+	for _, tc := range cases {
+		req := newJSONReq(t, http.MethodPost, "/x", tc.body)
+		req.Header.Set(PortalSessionHeaderName, "tok")
+		req.Header.Set(DeviceCredentialHeaderName, "device-1")
+		rec := httptest.NewRecorder()
+		tc.fn(rec, req)
+		if rec.Code != tc.want {
+			t.Fatalf("%s BeginTx error status = %d, want %d; body=%s", tc.name, rec.Code, tc.want, rec.Body.String())
+		}
+	}
+}
+
+type failBeginConnector struct {
+	state *fakeDBState
+}
+
+func (c *failBeginConnector) Connect(context.Context) (driver.Conn, error) {
+	return &failBeginConn{fakeConn: fakeConn{state: c.state}}, nil
+}
+func (c *failBeginConnector) Driver() driver.Driver { return nil }
+
+type failBeginConn struct {
+	fakeConn
+}
+
+func (c *failBeginConn) Begin() (driver.Tx, error) { return nil, testErrBoom() }
+func (c *failBeginConn) BeginTx(context.Context, driver.TxOptions) (driver.Tx, error) {
+	return nil, testErrBoom()
 }

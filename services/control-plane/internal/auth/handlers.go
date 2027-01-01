@@ -828,30 +828,8 @@ type confirmSessionTokens struct {
 // and emailing a verification code. The user is NOT promoted to the users table
 // until ConfirmRegistration succeeds. See #621.
 func (h *Handler) Register(c *gin.Context) {
-	var req RegisterRequest
-	if err := bindRegisterRequest(c, &req); err != nil {
-		if errors.Is(err, errRegisterBodyTooLarge) {
-			c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "Registration request is too large"})
-			return
-		}
-		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgInvalidRequestBody})
-		return
-	}
-
-	normalizedEmail, errCode, err := h.validateRegistrationPolicy(&req)
-	if err != nil {
-		if WriteCredentialError(c, err) {
-			return
-		}
-		resp := gin.H{"error": err.Error()}
-		if errCode != "" {
-			resp["code"] = errCode
-		}
-		c.JSON(http.StatusBadRequest, resp)
-		return
-	}
-
-	if !h.validateRegisterServiceInvite(c, req.ServiceInviteCode) {
+	req, normalizedEmail, ok := h.parseAndValidateRegisterRequest(c)
+	if !ok {
 		return
 	}
 
@@ -875,7 +853,7 @@ func (h *Handler) Register(c *gin.Context) {
 
 	normalizedUsername := NormalizeUsername(req.Username)
 	if normalizedEmail == "" {
-		h.registerDirectNoEmail(c, &req, normalizedUsername, publicKey, wrappedKey, salt)
+		h.registerDirectNoEmail(c, req, normalizedUsername, publicKey, wrappedKey, salt)
 		return
 	}
 	if h.effectiveEmailPolicy() == config.EmailPolicyOptional && h.emailSvc == nil {
@@ -920,18 +898,56 @@ func (h *Handler) Register(c *gin.Context) {
 		takeoverProof,
 	)
 	if err != nil {
-		refundIssuance()
-		if errors.Is(err, serviceinvites.ErrInvalidInvite) || errors.Is(err, serviceinvites.ErrInviteRequired) {
-			middleware.RecordAuthFailure(c, h.redis, middleware.DefaultAuthBanConfig())
-			c.Header("Cache-Control", "no-store")
-			c.Header("Referrer-Policy", "no-referrer")
-			c.JSON(http.StatusForbidden, gin.H{"error": errMsgServiceInviteRequired, "error_code": "service_invite_invalid"})
-			return
-		}
-		h.respondPendingError(c, err)
+		h.handleRegisterInsertError(c, err, refundIssuance)
 		return
 	}
 
+	h.finalizePendingRegistration(c, pendingID, normalizedEmail, normalizedUsername, expiresAt, takenOverID, refundIssuance)
+}
+
+func (h *Handler) parseAndValidateRegisterRequest(c *gin.Context) (*RegisterRequest, string, bool) {
+	var req RegisterRequest
+	if err := bindRegisterRequest(c, &req); err != nil {
+		if errors.Is(err, errRegisterBodyTooLarge) {
+			c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "Registration request is too large"})
+			return nil, "", false
+		}
+		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgInvalidRequestBody})
+		return nil, "", false
+	}
+
+	normalizedEmail, errCode, err := h.validateRegistrationPolicy(&req)
+	if err != nil {
+		if WriteCredentialError(c, err) {
+			return nil, "", false
+		}
+		resp := gin.H{"error": err.Error()}
+		if errCode != "" {
+			resp["code"] = errCode
+		}
+		c.JSON(http.StatusBadRequest, resp)
+		return nil, "", false
+	}
+
+	if !h.validateRegisterServiceInvite(c, req.ServiceInviteCode) {
+		return nil, "", false
+	}
+	return &req, normalizedEmail, true
+}
+
+func (h *Handler) handleRegisterInsertError(c *gin.Context, err error, refundIssuance func()) {
+	refundIssuance()
+	if errors.Is(err, serviceinvites.ErrInvalidInvite) || errors.Is(err, serviceinvites.ErrInviteRequired) {
+		middleware.RecordAuthFailure(c, h.redis, middleware.DefaultAuthBanConfig())
+		c.Header("Cache-Control", "no-store")
+		c.Header("Referrer-Policy", "no-referrer")
+		c.JSON(http.StatusForbidden, gin.H{"error": errMsgServiceInviteRequired, "error_code": "service_invite_invalid"})
+		return
+	}
+	h.respondPendingError(c, err)
+}
+
+func (h *Handler) finalizePendingRegistration(c *gin.Context, pendingID, normalizedEmail, normalizedUsername string, expiresAt time.Time, takenOverID string, refundIssuance func()) {
 	// Every Redis key for this registration is built from the parsed UUID, so
 	// a malformed server-issued ID never opens a second key namespace.
 	pendingUUID, err := uuid.Parse(pendingID)
@@ -3376,40 +3392,7 @@ func (h *Handler) rotateAndRespond(c *gin.Context, token models.RefreshToken, re
 		return
 	}
 
-	var revokedID string
-	// Lock before checking the current clock: an UPDATE predicate can be
-	// evaluated before waiting for a row lock held without a tuple change.
-	err = tx.QueryRowContext(ctx,
-		`SELECT id FROM refresh_tokens WHERE id = $1 AND revoked_at IS NULL FOR UPDATE`,
-		token.ID,
-	).Scan(&revokedID)
-	if err == nil {
-		err = tx.QueryRowContext(ctx,
-			`UPDATE refresh_tokens SET revoked_at = NOW(), last_used_at = NOW()
-			 WHERE id = $1 AND revoked_at IS NULL AND expires_at > clock_timestamp() RETURNING id`,
-			token.ID,
-		).Scan(&revokedID)
-	}
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			// The source was revoked or expired before locked consumption.
-			c.JSON(http.StatusUnauthorized, gin.H{"error": errMsgRefreshFailed})
-			return
-		}
-		h.log.Error("Refresh token revocation failed")
-		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgRefreshFailed})
-		return
-	}
-
-	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO refresh_tokens (id, user_id, token_hash, device_name, ip_address, user_agent, expires_at, remember_me, machine_id, predecessor_id)
-		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
-		newTokenID, token.UserID, newTokenHash, token.DeviceName,
-		c.ClientIP(), truncateUserAgent(c.GetHeader(headerUserAgent)),
-		newExpiry, token.RememberMe, nilIfEmpty(propagatedMachineID), token.ID,
-	); err != nil {
-		h.log.Error("Refresh token storage failed")
-		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgRefreshFailed})
+	if !h.revokeAndInsertRotatedTokenTx(ctx, tx, c, token, newTokenID, newTokenHash, newExpiry, propagatedMachineID) {
 		return
 	}
 
@@ -3433,6 +3416,54 @@ func (h *Handler) rotateAndRespond(c *gin.Context, token models.RefreshToken, re
 		"previous_session_id": token.ID,
 		"expires_in":          900,
 	})
+}
+
+func (h *Handler) revokeAndInsertRotatedTokenTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	c *gin.Context,
+	token models.RefreshToken,
+	newTokenID, newTokenHash string,
+	newExpiry time.Time,
+	propagatedMachineID string,
+) bool {
+	var revokedID string
+	// Lock before checking the current clock: an UPDATE predicate can be
+	// evaluated before waiting for a row lock held without a tuple change.
+	err := tx.QueryRowContext(ctx,
+		`SELECT id FROM refresh_tokens WHERE id = $1 AND revoked_at IS NULL FOR UPDATE`,
+		token.ID,
+	).Scan(&revokedID)
+	if err == nil {
+		err = tx.QueryRowContext(ctx,
+			`UPDATE refresh_tokens SET revoked_at = NOW(), last_used_at = NOW()
+			 WHERE id = $1 AND revoked_at IS NULL AND expires_at > clock_timestamp() RETURNING id`,
+			token.ID,
+		).Scan(&revokedID)
+	}
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			// The source was revoked or expired before locked consumption.
+			c.JSON(http.StatusUnauthorized, gin.H{"error": errMsgRefreshFailed})
+			return false
+		}
+		h.log.Error("Refresh token revocation failed")
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgRefreshFailed})
+		return false
+	}
+
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO refresh_tokens (id, user_id, token_hash, device_name, ip_address, user_agent, expires_at, remember_me, machine_id, predecessor_id)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+		newTokenID, token.UserID, newTokenHash, token.DeviceName,
+		c.ClientIP(), truncateUserAgent(c.GetHeader(headerUserAgent)),
+		newExpiry, token.RememberMe, nilIfEmpty(propagatedMachineID), token.ID,
+	); err != nil {
+		h.log.Error("Refresh token storage failed")
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgRefreshFailed})
+		return false
+	}
+	return true
 }
 
 // handleGracePeriodRefresh recovers a session when a recently-revoked refresh token

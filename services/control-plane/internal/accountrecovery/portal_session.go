@@ -173,12 +173,6 @@ func scanPortalSession(row interface{ Scan(dest ...any) error }) (PortalSession,
 	return s, nil
 }
 
-const portalSessionSelectColumns = `
-	id, user_id, snapshot_id, device_credential_hash, credential_epoch,
-	purpose, crucible_verified_at, password_remediated_at,
-	COALESCE(host(origin_ip), ''), COALESCE(user_agent, ''),
-	last_seen_at, revoked_at, expires_at, created_at`
-
 // CreatePortalSessionTx inserts a new opaque recovery portal session and returns
 // both the persisted session record and the raw bearer token.
 func CreatePortalSessionTx(ctx context.Context, tx *sql.Tx, in CreatePortalSessionInput) (PortalSession, string, error) {
@@ -206,7 +200,11 @@ func CreatePortalSessionTx(ctx context.Context, tx *sql.Tx, in CreatePortalSessi
 			$5, $6, $7::inet, $8,
 			clock_timestamp(), clock_timestamp() + $9 * interval '1 second', clock_timestamp()
 		)
-		RETURNING `+portalSessionSelectColumns,
+		RETURNING
+			id, user_id, snapshot_id, device_credential_hash, credential_epoch,
+			purpose, crucible_verified_at, password_remediated_at,
+			COALESCE(host(origin_ip), ''), COALESCE(user_agent, ''),
+			last_seen_at, revoked_at, expires_at, created_at`,
 		tokenHash, in.UserID, in.SnapshotID, in.DeviceCredentialHash,
 		in.CredentialEpoch, string(in.Purpose),
 		nullableOriginIP(in.OriginIP), truncatePortalUserAgent(in.UserAgent),
@@ -231,7 +229,11 @@ func LoadPortalSessionByToken(ctx context.Context, db *sql.DB, rawToken string) 
 
 	tokenHash := HashOpaqueToken(rawToken)
 	row := db.QueryRowContext(ctx, `
-		SELECT `+portalSessionSelectColumns+`
+		SELECT
+			id, user_id, snapshot_id, device_credential_hash, credential_epoch,
+			purpose, crucible_verified_at, password_remediated_at,
+			COALESCE(host(origin_ip), ''), COALESCE(user_agent, ''),
+			last_seen_at, revoked_at, expires_at, created_at
 		FROM recovery_portal_sessions
 		WHERE token_hash = $1
 		  AND revoked_at IS NULL
@@ -260,7 +262,11 @@ func LoadPortalSessionForUpdateTx(ctx context.Context, tx *sql.Tx, rawToken stri
 
 	tokenHash := HashOpaqueToken(rawToken)
 	row := tx.QueryRowContext(ctx, `
-		SELECT `+portalSessionSelectColumns+`
+		SELECT
+			id, user_id, snapshot_id, device_credential_hash, credential_epoch,
+			purpose, crucible_verified_at, password_remediated_at,
+			COALESCE(host(origin_ip), ''), COALESCE(user_agent, ''),
+			last_seen_at, revoked_at, expires_at, created_at
 		FROM recovery_portal_sessions
 		WHERE token_hash = $1
 		  AND revoked_at IS NULL
@@ -342,7 +348,7 @@ func MarkPortalSessionCrucibleVerifiedTx(ctx context.Context, tx *sql.Tx, sessio
 
 // MarkPortalSessionPasswordRemediatedTx records password remediation and updates
 // the session's bound credential_epoch.
-func MarkPortalSessionPasswordRemediatedTx(ctx context.Context, tx *sql.Tx, sessionID string, newEpoch string) error {
+func MarkPortalSessionPasswordRemediatedTx(ctx context.Context, tx *sql.Tx, sessionID, newEpoch string) error {
 	if tx == nil || strings.TrimSpace(sessionID) == "" || !isValidCredentialEpoch(newEpoch) {
 		return ErrInvalidInput
 	}

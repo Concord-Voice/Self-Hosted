@@ -3,8 +3,10 @@ package accountrecovery
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql/driver"
 	"errors"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -215,4 +217,472 @@ func TestIntegrationCrucibleChallengeAndCompletion(t *testing.T) {
 		t.Fatal("expected passed=true after required channel + old_password")
 	}
 	mustCommit(t, tx)
+}
+
+func fakeCrucibleChallengeRows(id string, ch CrucibleChannel, sendCount, failed int, expired, cooldown bool) driver.Rows {
+	return &fakeRows{
+		cols: []string{
+			"id", "user_id", "portal_session_id", "snapshot_id", "channel", "destination_digest",
+			"send_count", "failed_attempts", "verified_at", "consumed_at",
+			"expires_at", "created_at", "updated_at", "expired", "cooldown_active",
+		},
+		data: [][]driver.Value{{
+			id, "u1", "ps1", "snap1", string(ch), "sha256:dest",
+			int64(sendCount), int64(failed), nil, nil,
+			testNow.Add(10 * time.Minute), testNow, testNow, expired, cooldown,
+		}},
+	}
+}
+
+func fakeCrucibleChallengeReturningRows(id string, ch CrucibleChannel, sendCount int) driver.Rows {
+	return &fakeRows{
+		cols: []string{
+			"id", "user_id", "portal_session_id", "snapshot_id", "channel", "destination_digest",
+			"send_count", "failed_attempts", "verified_at", "consumed_at",
+			"expires_at", "created_at", "updated_at",
+		},
+		data: [][]driver.Value{{
+			id, "u1", "ps1", "snap1", string(ch), "sha256:dest",
+			int64(sendCount), int64(0), nil, nil,
+			testNow.Add(10 * time.Minute), testNow, testNow,
+		}},
+	}
+}
+
+func TestCreateCrucibleChannelChallengeTxUnit(t *testing.T) {
+	ctx := context.Background()
+
+	if _, _, err := CreateCrucibleChannelChallengeTx(ctx, nil, CreateCrucibleChallengeInput{}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("nil tx: got %v, want ErrInvalidInput", err)
+	}
+
+	t.Run("send limit reached", func(t *testing.T) {
+		db := newFakeDB(t, &fakeDBState{
+			queryFn: func(q string, _ []driver.NamedValue) (driver.Rows, error) {
+				if strings.Contains(q, "cooldown_active") {
+					return fakeCrucibleChallengeRows("c1", CrucibleChannelPrimaryEmail, MaxChallengeSends, 0, false, false), nil
+				}
+				return &fakeRows{}, nil
+			},
+		})
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = tx.Rollback() }()
+
+		if _, _, err := CreateCrucibleChannelChallengeTx(ctx, tx, CreateCrucibleChallengeInput{
+			UserID: "u1", PortalSessionID: "ps1", SnapshotID: "snap1", Channel: CrucibleChannelPrimaryEmail,
+		}); !errors.Is(err, ErrChallengeSendLimit) {
+			t.Fatalf("got %v, want ErrChallengeSendLimit", err)
+		}
+	})
+
+	t.Run("cooldown active", func(t *testing.T) {
+		db := newFakeDB(t, &fakeDBState{
+			queryFn: func(q string, _ []driver.NamedValue) (driver.Rows, error) {
+				if strings.Contains(q, "cooldown_active") {
+					return fakeCrucibleChallengeRows("c1", CrucibleChannelPrimaryEmail, 1, 0, false, true), nil
+				}
+				return &fakeRows{}, nil
+			},
+		})
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = tx.Rollback() }()
+
+		if _, _, err := CreateCrucibleChannelChallengeTx(ctx, tx, CreateCrucibleChallengeInput{
+			UserID: "u1", PortalSessionID: "ps1", SnapshotID: "snap1", Channel: CrucibleChannelPrimaryEmail,
+		}); !errors.Is(err, ErrChallengeSendCooldown) {
+			t.Fatalf("got %v, want ErrChallengeSendCooldown", err)
+		}
+	})
+
+	t.Run("resend updates existing challenge", func(t *testing.T) {
+		db := newFakeDB(t, &fakeDBState{
+			queryFn: func(q string, _ []driver.NamedValue) (driver.Rows, error) {
+				if strings.Contains(q, "cooldown_active") {
+					return fakeCrucibleChallengeRows("c1", CrucibleChannelPrimaryEmail, 1, 0, false, false), nil
+				}
+				if strings.Contains(q, "UPDATE account_recovery_crucible_challenges") {
+					return fakeCrucibleChallengeReturningRows("c1", CrucibleChannelPrimaryEmail, 2), nil
+				}
+				return &fakeRows{}, nil
+			},
+		})
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = tx.Rollback() }()
+
+		ch, code, err := CreateCrucibleChannelChallengeTx(ctx, tx, CreateCrucibleChallengeInput{
+			UserID: "u1", PortalSessionID: "ps1", SnapshotID: "snap1",
+			Channel: CrucibleChannelPrimaryEmail, DestinationDigest: "sha256:dest",
+		})
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if ch.SendCount != 2 || len(code) != 6 {
+			t.Fatalf("unexpected resend result: sendCount=%d codeLen=%d", ch.SendCount, len(code))
+		}
+	})
+
+	t.Run("lock query error", func(t *testing.T) {
+		db := newFakeDB(t, &fakeDBState{
+			queryFn: func(string, []driver.NamedValue) (driver.Rows, error) {
+				return nil, errors.New("boom")
+			},
+		})
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = tx.Rollback() }()
+
+		if _, _, err := CreateCrucibleChannelChallengeTx(ctx, tx, CreateCrucibleChallengeInput{
+			UserID: "u1", PortalSessionID: "ps1", SnapshotID: "snap1", Channel: CrucibleChannelPrimaryEmail,
+		}); err == nil {
+			t.Fatal("expected error from lock query")
+		}
+	})
+
+	t.Run("update error on resend", func(t *testing.T) {
+		db := newFakeDB(t, &fakeDBState{
+			queryFn: func(q string, _ []driver.NamedValue) (driver.Rows, error) {
+				if strings.Contains(q, "cooldown_active") {
+					return fakeCrucibleChallengeRows("c1", CrucibleChannelPrimaryEmail, 1, 0, false, false), nil
+				}
+				return nil, errors.New("update boom")
+			},
+		})
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = tx.Rollback() }()
+
+		if _, _, err := CreateCrucibleChannelChallengeTx(ctx, tx, CreateCrucibleChallengeInput{
+			UserID: "u1", PortalSessionID: "ps1", SnapshotID: "snap1", Channel: CrucibleChannelPrimaryEmail,
+		}); err == nil {
+			t.Fatal("expected error from update query")
+		}
+	})
+
+	t.Run("insert error when no existing challenge", func(t *testing.T) {
+		db := newFakeDB(t, &fakeDBState{
+			queryFn: func(q string, _ []driver.NamedValue) (driver.Rows, error) {
+				if strings.Contains(q, "cooldown_active") {
+					return &fakeRows{}, nil
+				}
+				return nil, errors.New("insert boom")
+			},
+		})
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = tx.Rollback() }()
+
+		if _, _, err := CreateCrucibleChannelChallengeTx(ctx, tx, CreateCrucibleChallengeInput{
+			UserID: "u1", PortalSessionID: "ps1", SnapshotID: "snap1", Channel: CrucibleChannelPrimaryEmail,
+		}); err == nil {
+			t.Fatal("expected error from insert query")
+		}
+	})
+}
+
+func TestVerifyCrucibleChannelCodeTxUnit(t *testing.T) {
+	ctx := context.Background()
+	goodCode := "123456"
+	goodHash := sha256.Sum256([]byte(goodCode))
+
+	if err := VerifyCrucibleChannelCodeTx(ctx, nil, "ps1", CrucibleChannelPrimaryEmail, goodCode); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("nil tx: got %v, want ErrInvalidInput", err)
+	}
+
+	tests := []struct {
+		name      string
+		queryRows driver.Rows
+		queryErr  error
+		execErr   error
+		code      string
+		wantErr   error
+	}{
+		{
+			name:      "not found",
+			queryRows: &fakeRows{},
+			code:      goodCode,
+			wantErr:   ErrChallengeNotFound,
+		},
+		{
+			name:     "query error",
+			queryErr: errors.New("db down"),
+			code:     goodCode,
+		},
+		{
+			name: "expired",
+			queryRows: &fakeRows{
+				cols: []string{"id", "code_hash", "failed_attempts", "consumed_at", "expired"},
+				data: [][]driver.Value{{"c1", goodHash[:], int64(0), nil, true}},
+			},
+			code:    goodCode,
+			wantErr: ErrChallengeExpired,
+		},
+		{
+			name: "short hash",
+			queryRows: &fakeRows{
+				cols: []string{"id", "code_hash", "failed_attempts", "consumed_at", "expired"},
+				data: [][]driver.Value{{"c1", []byte("short"), int64(0), nil, false}},
+			},
+			code:    goodCode,
+			wantErr: ErrChallengeInvalidCode,
+		},
+		{
+			name: "wrong code increments",
+			queryRows: &fakeRows{
+				cols: []string{"id", "code_hash", "failed_attempts", "consumed_at", "expired"},
+				data: [][]driver.Value{{"c1", goodHash[:], int64(0), nil, false}},
+			},
+			code:    "000000",
+			wantErr: ErrChallengeInvalidCode,
+		},
+		{
+			name: "wrong code exhausts",
+			queryRows: &fakeRows{
+				cols: []string{"id", "code_hash", "failed_attempts", "consumed_at", "expired"},
+				data: [][]driver.Value{{"c1", goodHash[:], int64(MaxChallengeFailedAttempts - 1), nil, false}},
+			},
+			code:    "000000",
+			wantErr: ErrChallengeExhausted,
+		},
+		{
+			name: "wrong code exec error",
+			queryRows: &fakeRows{
+				cols: []string{"id", "code_hash", "failed_attempts", "consumed_at", "expired"},
+				data: [][]driver.Value{{"c1", goodHash[:], int64(0), nil, false}},
+			},
+			execErr: errors.New("inc fail"),
+			code:    "000000",
+		},
+		{
+			name: "right code consumes",
+			queryRows: &fakeRows{
+				cols: []string{"id", "code_hash", "failed_attempts", "consumed_at", "expired"},
+				data: [][]driver.Value{{"c1", goodHash[:], int64(0), nil, false}},
+			},
+			code: goodCode,
+		},
+		{
+			name: "right code consume error",
+			queryRows: &fakeRows{
+				cols: []string{"id", "code_hash", "failed_attempts", "consumed_at", "expired"},
+				data: [][]driver.Value{{"c1", goodHash[:], int64(0), nil, false}},
+			},
+			execErr: errors.New("consume fail"),
+			code:    goodCode,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			db := newFakeDB(t, &fakeDBState{
+				queryFn: func(string, []driver.NamedValue) (driver.Rows, error) {
+					if tc.queryErr != nil {
+						return nil, tc.queryErr
+					}
+					return tc.queryRows, nil
+				},
+				execFn: func(string, []driver.NamedValue) (driver.Result, error) {
+					if tc.execErr != nil {
+						return nil, tc.execErr
+					}
+					return fakeResult{affected: 1}, nil
+				},
+			})
+			tx, err := db.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = tx.Rollback() }()
+
+			err = VerifyCrucibleChannelCodeTx(ctx, tx, "ps1", CrucibleChannelPrimaryEmail, tc.code)
+			if tc.queryErr != nil || tc.execErr != nil {
+				if err == nil {
+					t.Fatal("expected error, got nil")
+				}
+				return
+			}
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("got %v, want %v", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestRecordCrucibleFactorVerifiedTxUnit(t *testing.T) {
+	ctx := context.Background()
+
+	if _, err := RecordCrucibleFactorVerifiedTx(ctx, nil, "u1", "ps1", CrucibleChannelPrimaryEmail, nil, 0); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("nil tx: got %v, want ErrInvalidInput", err)
+	}
+
+	t.Run("not passed updates verified array", func(t *testing.T) {
+		db := newFakeDB(t, &fakeDBState{
+			queryFn: func(string, []driver.NamedValue) (driver.Rows, error) {
+				return &fakeRows{
+					cols: []string{"verified"},
+					data: [][]driver.Value{{"{primary_email}"}},
+				}, nil
+			},
+			execFn: func(string, []driver.NamedValue) (driver.Result, error) {
+				return fakeResult{affected: 1}, nil
+			},
+		})
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = tx.Rollback() }()
+
+		passed, err := RecordCrucibleFactorVerifiedTx(ctx, tx, "u1", "ps1", CrucibleChannelOldPassword, []CrucibleChannel{CrucibleChannelPrimaryEmail}, 1)
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if passed {
+			t.Fatal("expected passed=false when required MFA family not yet verified")
+		}
+	})
+
+	t.Run("passed with MFA family completes", func(t *testing.T) {
+		db := newFakeDB(t, &fakeDBState{
+			queryFn: func(string, []driver.NamedValue) (driver.Rows, error) {
+				return &fakeRows{
+					cols: []string{"verified"},
+					data: [][]driver.Value{{"{primary_email,old_password}"}},
+				}, nil
+			},
+			execFn: func(string, []driver.NamedValue) (driver.Result, error) {
+				return fakeResult{affected: 1}, nil
+			},
+		})
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = tx.Rollback() }()
+
+		passed, err := RecordCrucibleFactorVerifiedTx(ctx, tx, "u1", "ps1", CrucibleChannelTOTP, []CrucibleChannel{CrucibleChannelPrimaryEmail}, 1)
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if !passed {
+			t.Fatal("expected passed=true when all channels, old_password, and MFA satisfied")
+		}
+	})
+
+	t.Run("lock state error", func(t *testing.T) {
+		db := newFakeDB(t, &fakeDBState{
+			queryFn: func(string, []driver.NamedValue) (driver.Rows, error) {
+				return nil, errors.New("lock fail")
+			},
+		})
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = tx.Rollback() }()
+
+		if _, err := RecordCrucibleFactorVerifiedTx(ctx, tx, "u1", "ps1", CrucibleChannelPrimaryEmail, nil, 0); err == nil {
+			t.Fatal("expected error")
+		}
+	})
+
+	t.Run("update error on not-passed", func(t *testing.T) {
+		db := newFakeDB(t, &fakeDBState{
+			queryFn: func(string, []driver.NamedValue) (driver.Rows, error) {
+				return &fakeRows{
+					cols: []string{"verified"},
+					data: [][]driver.Value{{"{}"}},
+				}, nil
+			},
+			execFn: func(string, []driver.NamedValue) (driver.Result, error) {
+				return nil, errors.New("update fail")
+			},
+		})
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = tx.Rollback() }()
+
+		if _, err := RecordCrucibleFactorVerifiedTx(ctx, tx, "u1", "ps1", CrucibleChannelPrimaryEmail, []CrucibleChannel{CrucibleChannelPrimaryEmail}, 0); err == nil {
+			t.Fatal("expected error")
+		}
+	})
+
+	t.Run("mark passed exec error", func(t *testing.T) {
+		db := newFakeDB(t, &fakeDBState{
+			queryFn: func(string, []driver.NamedValue) (driver.Rows, error) {
+				return &fakeRows{
+					cols: []string{"verified"},
+					data: [][]driver.Value{{"{primary_email}"}},
+				}, nil
+			},
+			execFn: func(string, []driver.NamedValue) (driver.Result, error) {
+				return nil, errors.New("mark fail")
+			},
+		})
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = tx.Rollback() }()
+
+		if _, err := RecordCrucibleFactorVerifiedTx(ctx, tx, "u1", "ps1", CrucibleChannelOldPassword, []CrucibleChannel{CrucibleChannelPrimaryEmail}, 0); err == nil {
+			t.Fatal("expected error")
+		}
+	})
+
+	t.Run("mark portal session error", func(t *testing.T) {
+		calls := 0
+		db := newFakeDB(t, &fakeDBState{
+			queryFn: func(string, []driver.NamedValue) (driver.Rows, error) {
+				return &fakeRows{
+					cols: []string{"verified"},
+					data: [][]driver.Value{{"{primary_email}"}},
+				}, nil
+			},
+			execFn: func(string, []driver.NamedValue) (driver.Result, error) {
+				calls++
+				if calls == 2 {
+					return fakeResult{affected: 0}, nil
+				}
+				return fakeResult{affected: 1}, nil
+			},
+		})
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = tx.Rollback() }()
+
+		if _, err := RecordCrucibleFactorVerifiedTx(ctx, tx, "u1", "ps1", CrucibleChannelOldPassword, []CrucibleChannel{CrucibleChannelPrimaryEmail}, 0); err == nil {
+			t.Fatal("expected error when portal session update affects 0 rows")
+		}
+	})
+}
+
+func TestIsCrucibleCompleteBranches(t *testing.T) {
+	if isCrucibleComplete([]string{"old_password"}, []CrucibleChannel{CrucibleChannelPrimaryEmail}, 0) {
+		t.Fatal("expected false when required channel missing")
+	}
+	if isCrucibleComplete([]string{"primary_email", "old_password", "totp", "backup_code"}, []CrucibleChannel{CrucibleChannelPrimaryEmail}, 2) {
+		t.Fatal("expected false when backup_code collides with totp family")
+	}
+	if !isCrucibleComplete([]string{"primary_email", "old_password", "totp", "webauthn"}, []CrucibleChannel{CrucibleChannelPrimaryEmail}, 2) {
+		t.Fatal("expected true when totp + webauthn satisfy requiredMFACount=2")
+	}
 }
