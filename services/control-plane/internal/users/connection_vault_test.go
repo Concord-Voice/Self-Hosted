@@ -37,14 +37,6 @@ func TestConnectionVaultCiphertextValidation(t *testing.T) {
 		{"wrong prefix", "m1:" + base64.StdEncoding.EncodeToString(make([]byte, 32))},
 		{"newline inside payload", valid + "\n"},
 		{"invalid base64", "b1:!!!not-base64!!!"},
-		{"non-canonical base64", func() string {
-			raw := make([]byte, 29)
-			enc := []byte(base64.StdEncoding.EncodeToString(raw))
-			// Flip an unused trailing bit before '=' padding so DecodeString accepts it
-			// while canonical EncodeToString differs.
-			enc[len(enc)-2] = 'B'
-			return connectionVaultEnvelopePrefix + string(enc)
-		}()},
 		{"too short ciphertext", "b1:" + base64.StdEncoding.EncodeToString(make([]byte, 27))},
 		{"oversize", "b1:" + strings.Repeat("A", connectionVaultMaxEncryptedDataBytes)},
 	}
@@ -53,6 +45,19 @@ func TestConnectionVaultCiphertextValidation(t *testing.T) {
 			assert.Error(t, validateConnectionVaultCiphertext(tc.data))
 		})
 	}
+
+	t.Run("non-canonical base64", func(t *testing.T) {
+		raw := make([]byte, 29)
+		enc := []byte(base64.StdEncoding.EncodeToString(raw))
+		// Flip an unused trailing bit before '=' padding so DecodeString accepts it
+		// while canonical EncodeToString differs.
+		enc[len(enc)-2] = 'B'
+		payload := string(enc)
+		decoded, err := base64.StdEncoding.DecodeString(payload)
+		require.NoError(t, err)
+		require.NotEqual(t, payload, base64.StdEncoding.EncodeToString(decoded))
+		assert.Error(t, validateConnectionVaultCiphertext(connectionVaultEnvelopePrefix+payload))
+	})
 }
 
 func TestConnectionVaultRequestDecodeAndValidate(t *testing.T) {

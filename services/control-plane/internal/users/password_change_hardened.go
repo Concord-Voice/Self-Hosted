@@ -1253,6 +1253,11 @@ func (h *Handler) applyForgotPasswordRewrapTx(
 		h.respondChangePasswordError(in.c, err)
 		return nil, 0, false
 	}
+	if err := rotateConnectionVault(ctx, tx, in.parsedUID, in.req.SyncDomains, domainVersions); err != nil {
+		fenceOp.Rollback(ctx)
+		h.respondChangePasswordError(in.c, err)
+		return nil, 0, false
+	}
 	if _, err := tx.ExecContext(ctx,
 		`UPDATE user_keys SET wrapped_private_key = $1, key_derivation_salt = $2,
 		 key_derivation_alg = $3, updated_at = NOW() WHERE user_id = $4`,

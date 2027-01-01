@@ -17,7 +17,7 @@ overwrites or accidental upload to third-party servers.
 ## Decision
 
 1. **CVNet-only dedicated storage (`connection_vaults`, migration `000310`):**
-   - One opaque encrypted row per CVNet user: `(user_id, encrypted_data, version, updated_at)`.
+   - One opaque encrypted row per CVNet user: `(user_id, encrypted_data, version, updated_at)`. `encrypted_data` uses `TEXT` (an explicit exception matching `link_preview_policies`) rather than `BYTEA` because it stores the ADR-0051 `b1:` text envelope verbatim.
    - `user_id` cascades on account deletion.
    - No plaintext connection indexes, hostnames, labels, or connection counts are stored.
    - Advertised via `capabilities.connectionVaultSync` and `features.connectionVaultSync` (`true` on `saas`, `false` on `self-hosted`).
@@ -38,9 +38,9 @@ overwrites or accidental upload to third-party servers.
    - *Forget locally*, *remove cloud backup*, *revoke device session*, and *delete service account* remain distinct operations.
 
 5. **Password-change, recovery, and destructive key-reset lifecycle:**
-   - `changePasswordSyncDomains` accepts optional `connection_vault` (fifth sync domain, locked after `link_preview_policies` to preserve migration-age lock order).
+   - `changePasswordSyncDomains` accepts optional `connection_vault` (fifth sync domain, locked after `link_preview_policies` to preserve migration-age lock order). It is rotated atomically in both ordinary password change and non-destructive forgot-password rewrap, and guarded against silent orphaning during legacy credential upgrade (`409 client_update_required`).
    - Once a `connection_vaults` row exists, a password change omitting `sync_domains.connection_vault` returns `409 client_update_required` so the vault is never silently orphaned under the old key.
-   - Destructive key resets (`replaceKeyMaterialTx`, `RecoveryResetAccount`, and forgot-password reset) delete `connection_vaults` inside the same transaction because the prior password-derived preferences key is destroyed.
+   - Both destructive key resets (`replaceKeyMaterialTx`, `RecoveryResetAccount`, and forgot-password reset) and key-preserving `RecoveryResetPassword` forced security clear delete `connection_vaults` inside the same transaction (alongside `presence_override_preferences`) because ciphertext encrypted under the pre-recovery password-derived key is discarded.
    - Account deletion cascades via `ON DELETE CASCADE`.
 
 ## Privacy Notes
