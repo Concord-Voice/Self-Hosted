@@ -118,7 +118,7 @@ func (e *Engine) RedeemConfirmed(ctx context.Context, userID uuid.UUID, rawInput
 	if err := lockUser(ctx, tx, userID); err != nil {
 		return RedeemOutcome{}, err
 	}
-	claim, err := e.claimCode(ctx, tx, codeHash)
+	claim, err := e.claimCode(ctx, tx, codeHash, userID)
 	if err != nil {
 		return RedeemOutcome{}, err
 	}
@@ -213,7 +213,7 @@ type claimResult struct {
 // slot. A zero-row match (not found / revoked / expired / not-yet-valid /
 // exhausted) collapses to the generic ErrCodeNotValid (no oracle); nothing was
 // mutated, so the caller's rollback is clean.
-func (e *Engine) claimCode(ctx context.Context, tx *sql.Tx, codeHash string) (claimResult, error) {
+func (e *Engine) claimCode(ctx context.Context, tx *sql.Tx, codeHash string, userID uuid.UUID) (claimResult, error) {
 	var claim claimResult
 	err := tx.QueryRowContext(ctx, `
 		UPDATE redemption_codes
@@ -224,8 +224,9 @@ func (e *Engine) claimCode(ctx context.Context, tx *sql.Tx, codeHash string) (cl
 		   AND (expires_at IS NULL OR expires_at > NOW())
 		   AND (max_redemptions IS NULL OR redemption_count < max_redemptions)
 		   AND (NOT single_use OR redemption_count = 0)
+		   AND (target_user_id IS NULL OR target_user_id = $2)
 		RETURNING id, grant_kind, grant_params`,
-		codeHash).Scan(&claim.codeID, &claim.grantKind, &claim.grantBytes)
+		codeHash, userID).Scan(&claim.codeID, &claim.grantKind, &claim.grantBytes)
 	if errors.Is(err, sql.ErrNoRows) {
 		return claimResult{}, ErrCodeNotValid
 	}

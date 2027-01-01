@@ -1,0 +1,138 @@
+package redemption_test
+
+import (
+	"context"
+	"database/sql"
+	"testing"
+	"time"
+
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/redemption"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
+	"github.com/google/uuid"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func TestGrantHypersonicMach1_60DaysAndStackingInvariants(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	ctx := context.Background()
+	user := ts.CreateTestUser(t, "hypersonic_user")
+	userID := uuid.MustParse(user.ID)
+	serverID := uuid.MustParse(ts.CreateTestServer(t, user.ID, "Boosted"))
+
+	issuer := redemption.NewIssuer(ts.DB, redemption.NewCatalog(), redemption.NewDBAuditSink())
+	engine := redemption.NewEngine(ts.DB, redemption.NewCatalog(), nil)
+
+	// Mint & redeem 60-day hypersonic_mach1 code.
+	hypCodes, err := issuer.Issue(ctx, redemption.IssueSpec{
+		GrantKind:   redemption.GrantPremiumSubscription,
+		GrantParams: map[string]any{"plan": redemption.PlanHypersonicMach1, "days": 60},
+		Count:       1,
+		SingleUse:   true,
+		Context:     redemption.IssuerContextCLI,
+	})
+	require.NoError(t, err)
+	before := time.Now()
+	out, err := engine.Redeem(ctx, userID, hypCodes[0].Plaintext)
+	require.NoError(t, err)
+	assert.Equal(t, "Hypersonic (Mach 1) unlocked for 60 days", out.Description)
+
+	var subID, slotID uuid.UUID
+	var plan string
+	var periodEnd time.Time
+	require.NoError(t, ts.DB.QueryRow(`
+		SELECT id, plan, current_period_end FROM subscriptions
+		WHERE user_id = $1 AND source = 'code' AND status = 'active'`, userID).Scan(&subID, &plan, &periodEnd))
+	assert.Equal(t, redemption.PlanHypersonicMach1, plan)
+	assert.WithinDuration(t, before.AddDate(0, 0, 60), periodEnd, 15*time.Second)
+
+	var tier string
+	require.NoError(t, ts.DB.QueryRow(`
+		SELECT id, tier FROM bundle_boost_slots WHERE subscription_id = $1`, subID).Scan(&slotID, &tier))
+	assert.Equal(t, "mach1", tier)
+
+	// Assign the slot to a server so stacking must extend server_subscriptions too.
+	_, err = ts.DB.Exec(`UPDATE bundle_boost_slots SET assigned_server_id = $1, assigned_at = NOW() WHERE id = $2`, serverID, slotID)
+	require.NoError(t, err)
+	_, err = ts.DB.Exec(`
+		INSERT INTO server_subscriptions (server_id, payer_user_id, tier, status, source, bundle_slot_id, current_period_start, current_period_end)
+		VALUES ($1, $2, 'mach1', 'active', 'bundle_slot', $3, NOW(), $4)`, serverID, userID, slotID, periodEnd)
+	require.NoError(t, err)
+
+	// Stack a legacy supersonic 1-month code: plan stays hypersonic_mach1 and server sub extends.
+	supCodes, err := issuer.Issue(ctx, redemption.IssueSpec{
+		GrantKind:   redemption.GrantPremiumSubscription,
+		GrantParams: map[string]any{"months": 1},
+		Count:       1,
+		SingleUse:   true,
+		Context:     redemption.IssuerContextCLI,
+	})
+	require.NoError(t, err)
+	_, err = engine.Redeem(ctx, userID, supCodes[0].Plaintext)
+	require.NoError(t, err)
+
+	var afterPlan string
+	var afterEnd, srvEnd time.Time
+	require.NoError(t, ts.DB.QueryRow(`SELECT plan, current_period_end FROM subscriptions WHERE id = $1`, subID).Scan(&afterPlan, &afterEnd))
+	assert.Equal(t, redemption.PlanHypersonicMach1, afterPlan)
+	assert.True(t, afterEnd.After(periodEnd.AddDate(0, 0, 27)))
+	require.NoError(t, ts.DB.QueryRow(`
+		SELECT current_period_end FROM server_subscriptions
+		WHERE bundle_slot_id = $1 AND source = 'bundle_slot' AND status = 'active'`, slotID).Scan(&srvEnd))
+	assert.WithinDuration(t, afterEnd, srvEnd, time.Second)
+
+	// Stacking hypersonic_mach1 onto an existing supersonic code upgrades plan & creates boost slot.
+	user2 := ts.CreateTestUser(t, "upgrade_user")
+	user2ID := uuid.MustParse(user2.ID)
+	supOnly, err := issuer.Issue(ctx, redemption.IssueSpec{
+		GrantKind:   redemption.GrantPremiumSubscription,
+		GrantParams: map[string]any{"plan": redemption.PlanSupersonic, "months": 1},
+		Count:       1,
+		SingleUse:   true,
+		Context:     redemption.IssuerContextCLI,
+	})
+	require.NoError(t, err)
+	_, err = engine.Redeem(ctx, user2ID, supOnly[0].Plaintext)
+	require.NoError(t, err)
+
+	upgCode, err := issuer.Issue(ctx, redemption.IssueSpec{
+		GrantKind:   redemption.GrantPremiumSubscription,
+		GrantParams: map[string]any{"plan": redemption.PlanHypersonicMach1, "days": 60},
+		Count:       1,
+		SingleUse:   true,
+		Context:     redemption.IssuerContextCLI,
+	})
+	require.NoError(t, err)
+	_, err = engine.Redeem(ctx, user2ID, upgCode[0].Plaintext)
+	require.NoError(t, err)
+
+	var upgPlan string
+	var upgSubID uuid.UUID
+	require.NoError(t, ts.DB.QueryRow(`SELECT id, plan FROM subscriptions WHERE user_id = $1 AND source = 'code'`, user2ID).Scan(&upgSubID, &upgPlan))
+	assert.Equal(t, redemption.PlanHypersonicMach1, upgPlan)
+	var gotTier sql.NullString
+	require.NoError(t, ts.DB.QueryRow(`SELECT tier FROM bundle_boost_slots WHERE subscription_id = $1`, upgSubID).Scan(&gotTier))
+	assert.Equal(t, "mach1", gotTier.String)
+}
+
+func TestIssueDurationValidation(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	issuer := redemption.NewIssuer(ts.DB, redemption.NewCatalog(), redemption.NewDBAuditSink())
+	_, err := issuer.Issue(context.Background(), redemption.IssueSpec{
+		GrantKind:   redemption.GrantPremiumSubscription,
+		GrantParams: map[string]any{"days": 60, "months": 2},
+		Count:       1,
+		SingleUse:   true,
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "mutually exclusive")
+
+	_, err = issuer.Issue(context.Background(), redemption.IssueSpec{
+		GrantKind:   redemption.GrantPremiumSubscription,
+		GrantParams: map[string]any{"days": 0},
+		Count:       1,
+		SingleUse:   true,
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "mutually exclusive")
+}
