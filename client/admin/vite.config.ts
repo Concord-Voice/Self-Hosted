@@ -26,8 +26,15 @@ export default defineConfig({
     coverage: {
       provider: "istanbul",
       reporter: ["text", "lcov"],
-      include: ["src/**/*.{ts,tsx}"],
-      exclude: ["src/**/*.test.{ts,tsx}", "src/test/**", "src/main.tsx"],
+      include: ["src/**/*.{ts,tsx}", "recovery/**/*.{ts,tsx}"],
+      exclude: [
+        "src/**/*.test.{ts,tsx}",
+        "src/test/**",
+        "src/main.tsx",
+        "recovery/**/*.test.{ts,tsx}",
+        "recovery/test/**",
+        "recovery/main.tsx",
+      ],
       thresholds: {
         statements: 80,
         branches: 80,
