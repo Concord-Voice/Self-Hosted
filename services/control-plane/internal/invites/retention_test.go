@@ -95,7 +95,7 @@ func TestEndedCommunityRecordsGoAndLiveOnesStay(t *testing.T) {
 		require.NoError(t, rows.Err())
 		return names
 	}
-	// Nobody can take a deleted invite code as a vanity name for a week.
+	// Nobody can take a deleted invite code as a vanity name for 45 days.
 	require.Equal(t, []string{"gone-exp", "gone-rev", "gone-use"}, left(`SELECT slug FROM server_vanity_invite_holdbacks
 		WHERE slug LIKE 'gone-%' AND held_until BETWEEN now() + interval '1079 hours' AND now() + interval '1080 hours' ORDER BY slug`))
 	tx, err := db.Begin()
