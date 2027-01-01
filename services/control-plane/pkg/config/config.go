@@ -535,6 +535,12 @@ type Config struct {
 	// missing fields at once rather than failing on the first.
 	AppleSSO AppleSSOConfig
 
+	// CVNetOIDCIssuer configures the SaaS-only CVNet OIDC identity provider (Self-Hosted#117).
+	CVNetOIDCIssuer CVNetOIDCIssuerConfig
+
+	// CVNetSSO configures the self-hosted-only CVNet SSO relying party (Self-Hosted#117).
+	CVNetSSO CVNetSSOConfig
+
 	// CloudflareKVBridge holds the Workers KV write credentials for the
 	// apple-sso-bridge state→port mapping (#973). Disabled by default;
 	// Load() returns an error if Enabled=true but any required field is
@@ -897,6 +903,14 @@ func Load() (*Config, error) {
 	// accumulates ALL missing fields rather than failing on the first, so
 	// operators see every problem in one error.
 	if err := loadAppleSSOConfig(cfg); err != nil {
+		return nil, err
+	}
+
+	if err := loadCVNetOIDCIssuerConfig(cfg); err != nil {
+		return nil, err
+	}
+
+	if err := loadCVNetSSOConfig(cfg); err != nil {
 		return nil, err
 	}
 

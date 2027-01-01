@@ -119,3 +119,46 @@ func TestGetDescriptor_NilServiceIDFailsClosed(t *testing.T) {
 	require.Equal(t, http.StatusServiceUnavailable, w.Code)
 	assert.Equal(t, "no-store, no-cache, must-revalidate, max-age=0", w.Header().Get("Cache-Control"))
 }
+
+func TestGetDescriptor_CVNetSSODeploymentIsolation(t *testing.T) {
+	serviceID := uuid.New()
+	for _, tc := range []struct {
+		name string
+		cfg  *config.Config
+		want []string
+	}{
+		{
+			name: "self-hosted cvnet disabled",
+			cfg:  &config.Config{InstanceType: config.InstanceTypeSelfHosted, CVNetSSO: config.CVNetSSOConfig{Enabled: false}},
+			want: []string{},
+		},
+		{
+			name: "self-hosted cvnet enabled suppresses google and apple",
+			cfg: &config.Config{
+				InstanceType: config.InstanceTypeSelfHosted,
+				CVNetSSO:     config.CVNetSSOConfig{Enabled: true, ClientID: "cvrp_secret_id"},
+				GoogleSSO:    config.GoogleSSOConfig{Enabled: true, ClientID: "google_cid"},
+				AppleSSO:     config.AppleSSOConfig{Enabled: true, ClientID: "apple_cid"},
+			},
+			want: []string{"cvnet"},
+		},
+		{
+			name: "saas never advertises cvnet",
+			cfg: &config.Config{
+				InstanceType: config.InstanceTypeSaaS,
+				CVNetSSO:     config.CVNetSSOConfig{Enabled: true, ClientID: "cvrp_secret_id"},
+				GoogleSSO:    config.GoogleSSOConfig{Enabled: true, ClientID: "google_cid"},
+			},
+			want: []string{"google"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := performGet(servicedescriptor.NewHandler(tc.cfg, serviceID))
+			require.Equal(t, http.StatusOK, w.Code)
+			var resp servicedescriptor.Response
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+			assert.Equal(t, tc.want, resp.Auth.OAuthProviders)
+			assert.NotContains(t, w.Body.String(), "cvrp_secret_id")
+		})
+	}
+}
