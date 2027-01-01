@@ -4,9 +4,10 @@
 The harness output stays private. This runner writes one line for each failed
 check and, for an `up` that ended with an error, its number, duration and exit
 status (one `up` must be refused when the previous release lacks the database
-roles), the last
-messages that appear word for word in the release's own controller script, what
-Compose reported, in fixed words, and the state of the media containers. Nothing else from the output is kept.
+roles), the last messages that appear word for word in the release's own
+controller script, known causes from Compose, the image build and the media
+stop, in fixed words, and the state of the media containers. Nothing else from
+the output is kept.
 """
 
 from contextlib import suppress
@@ -20,13 +21,18 @@ import time
 _CONTROLLER = "infrastructure/deploy/concord-ctl.sh"
 _PREFIXES = ("voice-enforcement-rollout: ", "rebuild: ")
 _SERVICES = "control-plane|media-plane|ops-agent|coturn|postgres|redis|nats|minio"
-_COMPOSE = {
+_CAUSES = {
     rf"container \S*?({_SERVICES})\S* is unhealthy": "unhealthy",
     rf"container \S*?({_SERVICES})\S* exited \([0-9]+\)": "exited",
     rf"container \S*?({_SERVICES})\S* has no healthcheck": "no health check",
     r"context deadline exceeded|application not healthy after": "wait limit reached",
     r"port is already allocated|address already in use": "port in use",
     r"is already in use by container": "container name in use",
+    r"cannot self-retire \(no live protocol-4 transport\)": "media plane not connected to the control plane",
+    r"reports no protocol-4 boot identity": "media plane without a boot identity",
+    r"voice lifecycle: observation refused": "media plane observation refused",
+    r"failed to solve|failed to resolve source metadata": "image build failed",
+    r"toomanyrequests|429 Too Many Requests": "registry limit reached",
 }
 
 _STATE = ("{{.State.Status}}, exit {{.State.ExitCode}}, out of memory {{.State.OOMKilled}}, "
@@ -42,16 +48,16 @@ _MEDIA_LOG = {
 
 
 def describe(stdout: str, stderr: str, controller: str) -> list[str]:
-    """Keep controller messages that are source text, and Compose causes as fixed words."""
+    """Keep controller messages that are source text, and known causes as fixed words."""
     lines = []
     for name, output in (("step", stdout), ("error", stderr)):
         known = [line for line in output.splitlines() if line.startswith(_PREFIXES)
                  and (line in controller or line.replace("media-plane", "$slot", 1) in controller)]
         lines += [f"{name}: {line}" for line in known[-3:]]
-    for pattern, cause in _COMPOSE.items():
+    for pattern, cause in _CAUSES.items():
         match = re.search(pattern, stdout + "\n" + stderr)
         if match:
-            lines.append("compose: " + " ".join(filter(None, (*match.groups(), cause))))
+            lines.append("cause: " + " ".join(filter(None, (*match.groups(), cause))))
     return lines
 
 
