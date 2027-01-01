@@ -199,24 +199,29 @@ func (h *Handler) persistSSOStateAndBuildURL(
 	req initiateBodyRequest,
 	rec *ssoStateRecord,
 ) (string, map[string]any, bool) {
-	if cvnetProvider, ok := provider.(*CVNetProvider); ok {
-		endpoints, err := cvnetProvider.Endpoints(ctx)
+	cvnetProvider, isCVNet := provider.(*CVNetProvider)
+	var endpoints CVNetEndpoints
+	if isCVNet {
+		var err error
+		endpoints, err = cvnetProvider.Endpoints(ctx)
 		if err != nil {
 			h.releaseStateReservation(ctx, rec)
 			c.JSON(http.StatusServiceUnavailable, gin.H{ssoKeyErrorCode: "cvnet_sso_unavailable"})
 			return "", nil, false
 		}
-		raw, err := json.Marshal(rec)
-		if err != nil {
-			h.releaseStateReservation(ctx, rec)
-			c.JSON(http.StatusInternalServerError, gin.H{ssoKeyErrorCode: errCodeInternalError})
-			return "", nil, false
-		}
-		if err := h.deps.Redis.Set(ctx, stateKeyPrefix+rec.State, raw, stateTTL).Err(); err != nil {
-			h.releaseStateReservation(ctx, rec)
-			c.JSON(http.StatusInternalServerError, gin.H{ssoKeyErrorCode: errCodeInternalError})
-			return "", nil, false
-		}
+	}
+	raw, err := json.Marshal(rec)
+	if err != nil {
+		h.releaseStateReservation(ctx, rec)
+		c.JSON(http.StatusInternalServerError, gin.H{ssoKeyErrorCode: errCodeInternalError})
+		return "", nil, false
+	}
+	if err := h.deps.Redis.Set(ctx, stateKeyPrefix+rec.State, raw, stateTTL).Err(); err != nil {
+		h.releaseStateReservation(ctx, rec)
+		c.JSON(http.StatusInternalServerError, gin.H{ssoKeyErrorCode: errCodeInternalError})
+		return "", nil, false
+	}
+	if isCVNet {
 		scope := "openid email"
 		if h.effectiveEmailPolicy() == config.EmailPolicyDisabled {
 			scope = "openid"
@@ -229,17 +234,6 @@ func (h *Handler) persistSSOStateAndBuildURL(
 			"scope":          scope,
 		}
 		return authURL, extra, true
-	}
-	raw, err := json.Marshal(rec)
-	if err != nil {
-		h.releaseStateReservation(ctx, rec)
-		c.JSON(http.StatusInternalServerError, gin.H{ssoKeyErrorCode: errCodeInternalError})
-		return "", nil, false
-	}
-	if err := h.deps.Redis.Set(ctx, stateKeyPrefix+rec.State, raw, stateTTL).Err(); err != nil {
-		h.releaseStateReservation(ctx, rec)
-		c.JSON(http.StatusInternalServerError, gin.H{ssoKeyErrorCode: errCodeInternalError})
-		return "", nil, false
 	}
 	if providerName == "apple" {
 		if !h.publishAppleBridgeMapping(c, rec.State, bridgePort) {

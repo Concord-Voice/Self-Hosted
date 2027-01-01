@@ -115,7 +115,7 @@ func NewCVNetProvider(cfg CVNetConfig) (*CVNetProvider, error) {
 	}
 	client := cfg.HTTPClient
 	if client == nil {
-		client = buildSSRFProtectedHTTPClient(cfg.AllowLoopbackInTest, cooldown)
+		client = buildSSRFProtectedHTTPClient(cfg.AllowLoopbackInTest)
 	}
 	return &CVNetProvider{
 		cfg:        cfg,
@@ -233,46 +233,7 @@ func (p *CVNetProvider) ensureDiscovered(ctx context.Context) (*oidc.IDTokenVeri
 	p.mu.RUnlock()
 
 	_, err, _ := p.flight.Do("discover", func() (any, error) {
-		p.mu.Lock()
-		if p.verifier != nil && p.provider != nil {
-			p.mu.Unlock()
-			return nil, nil
-		}
-		now := time.Now()
-		if !p.lastAttempt.IsZero() && now.Before(p.lastAttempt.Add(p.cooldown)) {
-			p.mu.Unlock()
-			return nil, ErrCVNetSSOUnavailable
-		}
-		p.lastAttempt = now
-		p.mu.Unlock()
-
-		discoverCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		defer cancel()
-		prov, err := oidc.NewProvider(oidc.ClientContext(discoverCtx, p.httpClient), p.cfg.Issuer)
-		if err != nil {
-			return nil, fmt.Errorf("%w: %v", ErrCVNetSSOUnavailable, err)
-		}
-		var doc struct {
-			AuthorizationEndpoint string `json:"authorization_endpoint"`
-			TokenEndpoint         string `json:"token_endpoint"`
-		}
-		if err := prov.Claims(&doc); err != nil || doc.AuthorizationEndpoint == "" || doc.TokenEndpoint == "" {
-			return nil, ErrCVNetSSOUnavailable
-		}
-		verifier := prov.VerifierContext(oidc.ClientContext(context.Background(), p.httpClient), &oidc.Config{
-			ClientID:             p.cfg.ClientID,
-			SupportedSigningAlgs: []string{oidc.ES384},
-		})
-		p.mu.Lock()
-		p.provider = prov
-		p.verifier = verifier
-		p.endpoints = CVNetEndpoints{
-			Issuer:                p.cfg.Issuer,
-			AuthorizationEndpoint: doc.AuthorizationEndpoint,
-			TokenEndpoint:         doc.TokenEndpoint,
-		}
-		p.mu.Unlock()
-		return nil, nil
+		return nil, p.discoverOnce(context.WithoutCancel(ctx))
 	})
 	if err != nil {
 		return nil, nil, err
@@ -285,12 +246,55 @@ func (p *CVNetProvider) ensureDiscovered(ctx context.Context) (*oidc.IDTokenVeri
 	return p.verifier, p.provider, nil
 }
 
+func (p *CVNetProvider) discoverOnce(ctx context.Context) error {
+	p.mu.Lock()
+	if p.verifier != nil && p.provider != nil {
+		p.mu.Unlock()
+		return nil
+	}
+	now := time.Now()
+	if !p.lastAttempt.IsZero() && now.Before(p.lastAttempt.Add(p.cooldown)) {
+		p.mu.Unlock()
+		return ErrCVNetSSOUnavailable
+	}
+	p.lastAttempt = now
+	p.mu.Unlock()
+
+	discoverCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	prov, err := oidc.NewProvider(oidc.ClientContext(discoverCtx, p.httpClient), p.cfg.Issuer)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrCVNetSSOUnavailable, err)
+	}
+	var doc struct {
+		AuthorizationEndpoint string `json:"authorization_endpoint"`
+		TokenEndpoint         string `json:"token_endpoint"`
+	}
+	if err := prov.Claims(&doc); err != nil || doc.AuthorizationEndpoint == "" || doc.TokenEndpoint == "" {
+		return ErrCVNetSSOUnavailable
+	}
+	verifier := prov.VerifierContext(oidc.ClientContext(context.Background(), p.httpClient), &oidc.Config{
+		ClientID:             p.cfg.ClientID,
+		SupportedSigningAlgs: []string{oidc.ES384},
+	})
+	p.mu.Lock()
+	p.provider = prov
+	p.verifier = verifier
+	p.endpoints = CVNetEndpoints{
+		Issuer:                p.cfg.Issuer,
+		AuthorizationEndpoint: doc.AuthorizationEndpoint,
+		TokenEndpoint:         doc.TokenEndpoint,
+	}
+	p.mu.Unlock()
+	return nil
+}
+
 // buildSSRFProtectedHTTPClient creates an HTTP client that:
 //   - Resolves DNS once and validates every IP against private/loopback/link-local/CGNAT/ULA/multicast ranges.
 //   - Dials the validated IP literal directly (defeating DNS rebinding).
 //   - Disables HTTP redirects.
 //   - Caps response bodies at 256 KiB and enforces TLS 1.2+.
-func buildSSRFProtectedHTTPClient(allowLoopback bool, cooldown time.Duration) *http.Client {
+func buildSSRFProtectedHTTPClient(allowLoopback bool) *http.Client {
 	dialer := &net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}
 	base := &http.Transport{
 		Proxy:               nil, // Never allow proxy env vars to bypass SSRF checks.
@@ -323,17 +327,22 @@ func buildSSRFProtectedHTTPClient(allowLoopback bool, cooldown time.Duration) *h
 		Transport: &boundedTransport{
 			base:     base,
 			maxBytes: cvnetMaxResponseBytes,
-			cooldown: cooldown,
 		},
 	}
 }
 
-var cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
+var (
+	cgnatPrefix      = netip.MustParsePrefix("100.64.0.0/10")
+	benchmarkPrefix  = netip.MustParsePrefix("198.18.0.0/15")
+	nat64WellKnown   = netip.MustParsePrefix("64:ff9b::/96")
+	nat64LocalUse    = netip.MustParsePrefix("64:ff9b:1::/48")
+)
 
 func isAllowedRemoteIP(ip netip.Addr, allowLoopback bool) bool {
 	if !ip.IsValid() || ip.IsUnspecified() || ip.IsMulticast() ||
 		ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsPrivate() ||
-		cgnatPrefix.Contains(ip) {
+		cgnatPrefix.Contains(ip) || benchmarkPrefix.Contains(ip) ||
+		nat64WellKnown.Contains(ip) || nat64LocalUse.Contains(ip) {
 		return false
 	}
 	if ip.IsLoopback() {
@@ -345,7 +354,6 @@ func isAllowedRemoteIP(ip netip.Addr, allowLoopback bool) bool {
 type boundedTransport struct {
 	base     http.RoundTripper
 	maxBytes int64
-	cooldown time.Duration
 }
 
 func (t *boundedTransport) RoundTrip(req *http.Request) (*http.Response, error) {

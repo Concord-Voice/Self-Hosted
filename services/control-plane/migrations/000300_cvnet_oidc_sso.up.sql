@@ -127,8 +127,14 @@ BEGIN
         END IF;
         IF NEW.enrolled_at IS NOT DISTINCT FROM OLD.enrolled_at THEN
             NEW.enrolled_at := now();
+            IF NEW.enrol_class IS NOT DISTINCT FROM OLD.enrol_class THEN
+                NEW.enrol_class := NULL;
+            END IF;
         END IF;
+    ELSE
+        NEW.material_version := OLD.material_version;
     END IF;
+
     RETURN NEW;
 END
 $$;

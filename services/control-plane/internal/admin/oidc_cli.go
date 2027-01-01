@@ -7,6 +7,8 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"os"
+	"strconv"
 	"strings"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/cvnetoidc"
@@ -136,6 +138,7 @@ func runOIDCClientUpdate(ctx context.Context, deps adminCtlDeps, args []string) 
 		return err
 	}
 	in := cvnetoidc.UpdateClientInput{ClientID: *clientID}
+	var parseErr error
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
 		case "display-name":
@@ -151,10 +154,17 @@ func runOIDCClientUpdate(ctx context.Context, deps adminCtlDeps, args []string) 
 			in.ReplaceRedirects = true
 			in.AllowedRedirectURIs = redirectURIs
 		case "allow-email-claim":
-			v := strings.EqualFold(strings.TrimSpace(*allowEmail), "true")
+			v, err := strconv.ParseBool(strings.TrimSpace(*allowEmail))
+			if err != nil {
+				parseErr = fmt.Errorf("invalid --allow-email-claim value %q (want true or false)", *allowEmail)
+				return
+			}
 			in.AllowEmailClaim = &v
 		}
 	})
+	if parseErr != nil {
+		return parseErr
+	}
 	updated, err := deps.oidcStore.UpdateClient(ctx, in)
 	if err != nil {
 		return err
@@ -267,11 +277,14 @@ func buildAdminOIDCStore(cfg *config.Config, db *sql.DB) *cvnetoidc.Store {
 	}
 	var keyring *cvnetoidc.Keyring
 	if cfg.CVNetOIDCIssuer.Enabled && cfg.CVNetOIDCIssuer.KeyEncryptionKey != "" {
-		if parsed, err := cvnetoidc.ParseKeyring(
+		parsed, err := cvnetoidc.ParseKeyring(
 			cfg.CVNetOIDCIssuer.KeyEncryptionKey,
 			cfg.CVNetOIDCIssuer.KeyEncryptionKeyVersion,
 			cfg.CVNetOIDCIssuer.KeyEncryptionKeysRetired,
-		); err == nil {
+		)
+		if err != nil {
+			outf(os.Stderr, "admin: warn: invalid CVNet OIDC keyring configuration: %v\n", err)
+		} else {
 			keyring = parsed
 		}
 	}

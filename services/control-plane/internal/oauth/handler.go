@@ -727,7 +727,7 @@ func (h *Handler) classifyCallback(ctx context.Context, info *UserInfo) callback
 
 	// Email match (case-insensitive, verified-on-both-sides, non-relay)?
 	// Relay emails (Apple privaterelay) MUST NOT auto-link to existing accounts.
-	if !info.IsRelayEmail {
+	if !info.IsRelayEmail && strings.TrimSpace(info.Email) != "" {
 		err = h.deps.DB.QueryRowContext(ctx,
 			`SELECT id::text FROM users WHERE LOWER(email) = LOWER($1) AND email_verified = TRUE`,
 			info.Email,
@@ -746,6 +746,7 @@ func (h *Handler) respondNewUser(c *gin.Context, info *UserInfo) {
 	ssoToken := randomString(32)
 	payload, err := json.Marshal(map[string]any{
 		"provider":         info.Provider,
+		"provider_issuer":  info.ProviderIssuer,
 		"provider_user_id": info.ProviderUserID,
 		"provider_email":   info.Email,
 		"is_relay_email":   info.IsRelayEmail,
@@ -769,8 +770,10 @@ func (h *Handler) respondNewUser(c *gin.Context, info *UserInfo) {
 	// the user can complete SSO registration without a uniqueness conflict.
 	// Errcheck-suppressed via _, _ — the worst case is a duplicate-email
 	// constraint violation downstream that the user can self-resolve.
-	_, _ = h.deps.DB.ExecContext(c.Request.Context(),
-		`DELETE FROM pending_registrations WHERE LOWER(email) = LOWER($1)`, info.Email)
+	if strings.TrimSpace(info.Email) != "" {
+		_, _ = h.deps.DB.ExecContext(c.Request.Context(),
+			`DELETE FROM pending_registrations WHERE LOWER(email) = LOWER($1)`, info.Email)
+	}
 
 	c.JSON(http.StatusOK, gin.H{
 		"sso_registration_required": true,
@@ -1055,6 +1058,10 @@ func (h *Handler) CompleteRegistration(c *gin.Context) {
 	// targeted user's name.
 	info, err := h.consumeSSOToken(ctx, req.SSOToken, ssoBranchNewUser)
 	if err != nil {
+		c.JSON(http.StatusUnauthorized, gin.H{"error_code": "sso_token_invalid"})
+		return
+	}
+	if providerParam := c.Param("provider"); providerParam != "" && info.Provider != providerParam {
 		c.JSON(http.StatusUnauthorized, gin.H{"error_code": "sso_token_invalid"})
 		return
 	}

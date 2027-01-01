@@ -73,6 +73,6 @@ sub = "cvp1_" + base64url(HKDF-SHA256(
 
 ## Consequences
 
-- Zero new external Go dependencies; small auditable surface (~800 LOC).
+- Zero new external Go dependencies; compact auditable surface (~2,000 LOC across OP and RP).
 - CVNet participates in authentication and sees which registered relying service requested sign-in; consent disclosures explicitly state this boundary and do not claim absolute unlinkability.
 - Desktop client journeys (consent UI, loopback listener, PKCE controller) live in the separate companion issue `Concord-Voice/Desktop#90`.

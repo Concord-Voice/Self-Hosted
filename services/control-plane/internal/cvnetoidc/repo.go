@@ -296,6 +296,7 @@ func (s *Store) SetClientStatus(ctx context.Context, clientID, status, reason st
 		       revoked_reason = $4,
 		       updated_at = NOW()
 		 WHERE client_id = $1
+		   AND ($2 = 'revoked' OR status <> 'revoked')
 		RETURNING id, client_id, public_service_id, display_name, service_origin,
 		          redirect_policy, allowed_redirect_uris, pairwise_sector_salt,
 		          allow_email_claim, status, revoked_at, revoked_reason,
@@ -307,6 +308,9 @@ func (s *Store) SetClientStatus(ctx context.Context, clientID, status, reason st
 		&updated.AllowEmailClaim, &updated.Status, &updated.RevokedAt, &updated.RevokedReason,
 		&updated.CreatedBy, &updated.CreatedAt, &updated.UpdatedAt,
 	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, fmt.Errorf("revoked client cannot be reactivated")
+	}
 	if err != nil {
 		return nil, fmt.Errorf("update cvnet oidc client status: %w", err)
 	}

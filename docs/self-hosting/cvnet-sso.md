@@ -12,7 +12,8 @@ See [ADR 0053](../adr/0053-cvnet-oidc-sso.md) for architectural rationale.
 CVNet SSO is **disabled by default**. To enable it on a self-hosted service:
 
 1. Ask a CVNet operator to register your service using your immutable
-   `public_service_id` (from `GET /api/v1/service/descriptor` or
+   `public_service_id` (returned as `.service.id` from
+   `GET /api/v1/service/descriptor`, or stored in
    `server_identity.public_service_id`). They will return a `client_id`
    (`cvrp_...`) and the canonical issuer URL.
 2. Configure the self-hosted control plane:

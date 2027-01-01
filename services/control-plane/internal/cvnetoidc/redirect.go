@@ -72,7 +72,8 @@ func ValidateExplicitRedirectURI(raw string) error {
 	if u.Scheme != "https" {
 		return fmt.Errorf("explicit redirect_uri must use https scheme")
 	}
-	if u.User != nil || u.Fragment != "" || strings.Contains(u.Path, "..") {
+	if u.User != nil || u.Fragment != "" || u.RawPath != "" ||
+		strings.Contains(u.Path, "..") || strings.Contains(strings.ToLower(raw), "%2e") {
 		return fmt.Errorf("explicit redirect_uri must not contain userinfo, fragment, or dot segments")
 	}
 	return nil

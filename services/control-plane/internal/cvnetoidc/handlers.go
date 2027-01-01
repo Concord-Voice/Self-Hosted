@@ -183,6 +183,10 @@ func (h *Handler) AuthorizePreview(c *gin.Context) {
 
 	ctx := c.Request.Context()
 	user, err := h.loadUserState(ctx, userID)
+	if errors.Is(err, sql.ErrNoRows) {
+		c.JSON(http.StatusUnauthorized, gin.H{"error_code": "authentication_required"})
+		return
+	}
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error_code": "user_lookup_failed"})
 		return
@@ -332,23 +336,8 @@ func (h *Handler) Authorize(c *gin.Context) {
 	}
 
 	ctx := c.Request.Context()
-	raw, err := h.deps.Redis.GetDel(ctx, consentKeyPrefix+tokenDigestHex(req.ConsentTicket)).Bytes()
-	if err != nil {
-		if errors.Is(err, redis.Nil) {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_request", "error_description": "invalid or expired consent ticket"})
-			return
-		}
-		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "temporarily_unavailable"})
-		return
-	}
-	var ticket consentTicketRecord
-	if err := json.Unmarshal(raw, &ticket); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_request"})
-		return
-	}
-	if subtle.ConstantTimeCompare([]byte(ticket.UserID), []byte(userID)) != 1 ||
-		subtle.ConstantTimeCompare([]byte(ticket.SessionID), []byte(sessionID)) != 1 {
-		c.JSON(http.StatusForbidden, gin.H{"error": "access_denied"})
+	ticket, ok := h.consumeConsentTicket(ctx, c, req.ConsentTicket, userID, sessionID)
+	if !ok {
 		return
 	}
 	if !req.Approved {
@@ -367,7 +356,15 @@ func (h *Handler) Authorize(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_client"})
 		return
 	}
+	if err := ValidateClientRedirect(client, ticket.RedirectURI); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_request", "error_description": "redirect_uri not permitted"})
+		return
+	}
 	user, err := h.loadUserState(ctx, userID)
+	if errors.Is(err, sql.ErrNoRows) {
+		c.JSON(http.StatusUnauthorized, gin.H{"error_code": "authentication_required"})
+		return
+	}
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "server_error"})
 		return
@@ -406,6 +403,29 @@ func (h *Handler) Authorize(c *gin.Context) {
 	})
 }
 
+func (h *Handler) consumeConsentTicket(ctx context.Context, c *gin.Context, rawTicket, userID, sessionID string) (consentTicketRecord, bool) {
+	var ticket consentTicketRecord
+	raw, err := h.deps.Redis.GetDel(ctx, consentKeyPrefix+tokenDigestHex(rawTicket)).Bytes()
+	if errors.Is(err, redis.Nil) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_request", "error_description": "invalid or expired consent ticket"})
+		return ticket, false
+	}
+	if err != nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "temporarily_unavailable"})
+		return ticket, false
+	}
+	if err := json.Unmarshal(raw, &ticket); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_request"})
+		return ticket, false
+	}
+	if subtle.ConstantTimeCompare([]byte(ticket.UserID), []byte(userID)) != 1 ||
+		subtle.ConstantTimeCompare([]byte(ticket.SessionID), []byte(sessionID)) != 1 {
+		c.JSON(http.StatusForbidden, gin.H{"error": "access_denied"})
+		return ticket, false
+	}
+	return ticket, true
+}
+
 // Token serves POST /api/v1/oidc/token (RFC 6749 §4.1.3, public client + PKCE S256).
 // Returns an inert, non-JWT opaque access_token with zero CVNet API privilege
 // alongside the signed ES384 id_token.
@@ -442,24 +462,8 @@ func (h *Handler) Token(c *gin.Context) {
 	}
 
 	ctx := c.Request.Context()
-	raw, err := h.deps.Redis.GetDel(ctx, codeKeyPrefix+tokenDigestHex(code)).Bytes()
-	if err != nil {
-		if errors.Is(err, redis.Nil) {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_grant"})
-			return
-		}
-		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "temporarily_unavailable"})
-		return
-	}
-	var rec authCodeRecord
-	if err := json.Unmarshal(raw, &rec); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_grant"})
-		return
-	}
-	if subtle.ConstantTimeCompare([]byte(rec.ClientID), []byte(clientID)) != 1 ||
-		subtle.ConstantTimeCompare([]byte(rec.RedirectURI), []byte(redirectURI)) != 1 ||
-		!VerifyPKCEVerifier(verifier, rec.CodeChallenge) {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_grant"})
+	rec, ok := h.consumeAuthCode(ctx, c, code, clientID, redirectURI, verifier)
+	if !ok {
 		return
 	}
 
@@ -474,6 +478,30 @@ func (h *Handler) Token(c *gin.Context) {
 		"scope":        strings.Join(rec.GrantedScopes, " "),
 		"id_token":     idToken,
 	})
+}
+
+func (h *Handler) consumeAuthCode(ctx context.Context, c *gin.Context, code, clientID, redirectURI, verifier string) (authCodeRecord, bool) {
+	var rec authCodeRecord
+	raw, err := h.deps.Redis.GetDel(ctx, codeKeyPrefix+tokenDigestHex(code)).Bytes()
+	if errors.Is(err, redis.Nil) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_grant"})
+		return rec, false
+	}
+	if err != nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "temporarily_unavailable"})
+		return rec, false
+	}
+	if err := json.Unmarshal(raw, &rec); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_grant"})
+		return rec, false
+	}
+	if subtle.ConstantTimeCompare([]byte(rec.ClientID), []byte(clientID)) != 1 ||
+		subtle.ConstantTimeCompare([]byte(rec.RedirectURI), []byte(redirectURI)) != 1 ||
+		!VerifyPKCEVerifier(verifier, rec.CodeChallenge) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_grant"})
+		return rec, false
+	}
+	return rec, true
 }
 
 func (h *Handler) mintTokenResponseIDToken(ctx context.Context, c *gin.Context, rec *authCodeRecord) (string, bool) {
