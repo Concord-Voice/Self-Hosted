@@ -11,6 +11,7 @@ import {
 } from "lucide-react";
 
 import {
+  RecoveryApiError,
   fetchRemediationSummary,
   remediateEmail,
   remediatePassword,
@@ -26,6 +27,7 @@ export interface RemediationStepProps {
   summary?: RemediationSummaryResponse | null;
   passwordRemediated: boolean;
   onPasswordRemediated: () => void;
+  onDeviceReverifyRequired?: () => void;
   onContinue: () => void;
   onActionRecorded?: (action: string) => void;
   onIocReported?: (response: RemediationIOCResponse) => void;
@@ -54,6 +56,7 @@ export function RemediationStep({
   summary: externalSummary,
   passwordRemediated,
   onPasswordRemediated,
+  onDeviceReverifyRequired,
   onContinue,
   onActionRecorded,
   onIocReported,
@@ -100,8 +103,17 @@ export function RemediationStep({
         if (controller.signal.aborted) return;
         setLoadedSummary(res);
       })
-      .catch(() => {
+      .catch((err: unknown) => {
         if (controller.signal.aborted) return;
+        if (
+          err instanceof RecoveryApiError &&
+          err.status === 403 &&
+          err.code === "device_reverify_required" &&
+          onDeviceReverifyRequired !== undefined
+        ) {
+          onDeviceReverifyRequired();
+          return;
+        }
         setLoadError(
           "Unable to load your recovery summary right now. Please retry.",
         );
@@ -110,7 +122,7 @@ export function RemediationStep({
     return () => {
       controller.abort();
     };
-  }, [externalSummary, reloadTick]);
+  }, [externalSummary, reloadTick, onDeviceReverifyRequired]);
 
   useEffect(() => {
     return () => {
@@ -376,12 +388,10 @@ export function RemediationStep({
                     Keep current phone
                   </button>
                 </div>
-                <IocToggle
-                  idPrefix="phone-original"
-                  kind="phone"
-                  value="original_phone"
-                  onReported={onIocReported}
-                />
+                <p className="field-hint">
+                  Flagging a phone number directly as suspicious is not yet
+                  available in the browser portal.
+                </p>
               </div>
             ) : null}
 
@@ -542,7 +552,13 @@ export function RemediationStep({
         <button
           type="button"
           className="btn btn--primary"
-          disabled={!passwordRemediated}
+          disabled={
+            !passwordRemediated ||
+            loading ||
+            summary === null ||
+            loadError !== null ||
+            busyAction !== null
+          }
           onClick={onContinue}
         >
           Continue to final review
@@ -550,6 +566,10 @@ export function RemediationStep({
         {!passwordRemediated ? (
           <p className="field-hint">
             Set a new sign-in password above to continue.
+          </p>
+        ) : summary === null || loadError !== null ? (
+          <p className="field-hint">
+            Wait for your recovery summary to finish loading before continuing.
           </p>
         ) : null}
       </div>

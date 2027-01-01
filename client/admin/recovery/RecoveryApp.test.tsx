@@ -286,9 +286,11 @@ describe("RecoveryApp", () => {
         name: /review & remediate account changes/i,
       }),
     ).toBeInTheDocument();
-    expect(
-      screen.getByRole("button", { name: /continue to final review/i }),
-    ).toBeEnabled();
+    await waitFor(() => {
+      expect(
+        screen.getByRole("button", { name: /continue to final review/i }),
+      ).toBeEnabled();
+    });
   });
 
   it("hydrates directly into complete step on boot 200 when post_recovery", async () => {

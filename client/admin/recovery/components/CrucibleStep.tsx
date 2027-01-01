@@ -728,7 +728,14 @@ export function CrucibleStep({
                   : "Verify pre-change MFA"}
               </button>
             </form>
-          ) : null}
+          ) : (
+            <p className="field-hint">
+              If your account had two or more MFA families enrolled prior to the
+              change (for example, TOTP and WebAuthn), note that WebAuthn /
+              passkey verification is currently unavailable in this browser
+              recovery portal.
+            </p>
+          )}
         </div>
       </div>
     </section>

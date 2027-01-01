@@ -5,6 +5,7 @@ import {
   RecoveryApiError,
   fetchPortalStatus,
   logoutRecoveryPortal,
+  setOnPortalSessionInvalid,
 } from "./api";
 import type {
   CompleteRecoveryResponse,
@@ -51,6 +52,7 @@ function wizardStepForView(view: RecoveryStepView): RecoveryWizardStep | null {
 
 export function RecoveryApp() {
   const statusHeadingRef = useRef<HTMLHeadingElement>(null);
+  const bootAbortRef = useRef<AbortController | null>(null);
   const logoutAbortRef = useRef<AbortController | null>(null);
 
   const [step, setStep] = useState<RecoveryStepView>("loading");
@@ -121,6 +123,7 @@ export function RecoveryApp() {
 
   useEffect(() => {
     const controller = new AbortController();
+    bootAbortRef.current = controller;
 
     fetchPortalStatus({ signal: controller.signal })
       .then((status) => {
@@ -143,8 +146,24 @@ export function RecoveryApp() {
 
     return () => {
       controller.abort();
+      if (bootAbortRef.current === controller) {
+        bootAbortRef.current = null;
+      }
     };
   }, [bootAttempt, applyHydratedStatus]);
+
+  useEffect(() => {
+    setOnPortalSessionInvalid(() => {
+      clearSensitiveState();
+      setBootError(
+        "Your recovery portal session expired or was revoked. Start again to continue.",
+      );
+      setStep("warning");
+    });
+    return () => {
+      setOnPortalSessionInvalid(null);
+    };
+  }, [clearSensitiveState]);
 
   useEffect(() => {
     if (step === "error" || step === "exited") {
@@ -154,6 +173,7 @@ export function RecoveryApp() {
 
   useEffect(() => {
     const handlePageHide = () => {
+      bootAbortRef.current?.abort();
       clearSensitiveState();
       setStep("exited");
     };
@@ -363,6 +383,7 @@ export function RecoveryApp() {
             <RemediationStep
               passwordRemediated={passwordRemediated}
               onPasswordRemediated={handlePasswordRemediated}
+              onDeviceReverifyRequired={() => setStep("crucible")}
               onContinue={() => setStep("affirm")}
               onActionRecorded={handleActionRecorded}
               onIocReported={handleIocReported}

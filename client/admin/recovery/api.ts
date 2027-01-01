@@ -91,6 +91,21 @@ async function readErrorCode(response: Response): Promise<string | null> {
   }
 }
 
+type PortalSessionInvalidHandler = () => void;
+
+let onPortalSessionInvalid: PortalSessionInvalidHandler | null = null;
+
+/**
+ * Registers a callback invoked when any portal request fails with
+ * `401 portal_session_invalid`, allowing the app shell to wipe sensitive
+ * in-memory state immediately. Ordinary incorrect-factor 401s do not trigger it.
+ */
+export function setOnPortalSessionInvalid(
+  handler: PortalSessionInvalidHandler | null,
+): void {
+  onPortalSessionInvalid = handler;
+}
+
 async function recoveryRequest<T>(
   path: string,
   parser: (value: unknown) => T,
@@ -117,7 +132,15 @@ async function recoveryRequest<T>(
   }
 
   if (!response.ok) {
-    throw new RecoveryApiError(response.status, await readErrorCode(response));
+    const code = await readErrorCode(response);
+    if (
+      response.status === 401 &&
+      code === "portal_session_invalid" &&
+      path !== "/status"
+    ) {
+      onPortalSessionInvalid?.();
+    }
+    throw new RecoveryApiError(response.status, code);
   }
 
   let data: unknown;
