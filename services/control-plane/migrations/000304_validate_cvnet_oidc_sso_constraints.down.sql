@@ -17,3 +17,8 @@ ALTER TABLE user_sso_identities
 
 ALTER TABLE user_sso_identities
     DROP CONSTRAINT IF EXISTS user_sso_identities_provider_issuer_user_id_key;
+
+-- Recreate the standalone unique index expected at version 000303 so
+-- reapplying 000304 succeeds without a missing-index error.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_user_sso_identities_provider_issuer_user_id
+    ON user_sso_identities (provider, provider_issuer, provider_user_id);

@@ -145,9 +145,14 @@ func (p *CVNetProvider) AuthorizationURL(state, nonce, codeChallenge string) str
 	return BuildCVNetAuthURL(base, p.cfg.ClientID, "", "openid", state, nonce, codeChallenge)
 }
 
-// BuildCVNetAuthURL constructs a standards-based OIDC authorization URL.
+// BuildCVNetAuthURL constructs a standards-based OIDC authorization URL,
+// preserving any query parameters already present on authEndpoint.
 func BuildCVNetAuthURL(authEndpoint, clientID, redirectURI, scope, state, nonce, codeChallenge string) string {
-	q := url.Values{}
+	u, err := url.Parse(authEndpoint)
+	if err != nil {
+		return authEndpoint
+	}
+	q := u.Query()
 	q.Set("response_type", "code")
 	q.Set("client_id", clientID)
 	if redirectURI != "" {
@@ -160,7 +165,8 @@ func BuildCVNetAuthURL(authEndpoint, clientID, redirectURI, scope, state, nonce,
 	q.Set("nonce", nonce)
 	q.Set("code_challenge", codeChallenge)
 	q.Set("code_challenge_method", "S256")
-	return authEndpoint + "?" + q.Encode()
+	u.RawQuery = q.Encode()
+	return u.String()
 }
 
 // Endpoints ensures OIDC discovery has completed and returns the issuer's
@@ -277,9 +283,15 @@ func (p *CVNetProvider) discoverOnce(ctx context.Context) error {
 	var doc struct {
 		AuthorizationEndpoint string `json:"authorization_endpoint"`
 		TokenEndpoint         string `json:"token_endpoint"`
+		JWKSURI               string `json:"jwks_uri"`
 	}
-	if err := prov.Claims(&doc); err != nil || doc.AuthorizationEndpoint == "" || doc.TokenEndpoint == "" {
+	if err := prov.Claims(&doc); err != nil {
 		return ErrCVNetSSOUnavailable
+	}
+	for _, rawEndpoint := range []string{doc.AuthorizationEndpoint, doc.TokenEndpoint, doc.JWKSURI} {
+		if !validDiscoveredEndpoint(rawEndpoint, p.cfg.AllowInsecureHTTPInDev) {
+			return ErrCVNetSSOUnavailable
+		}
 	}
 	verifier := prov.VerifierContext(oidc.ClientContext(context.Background(), p.httpClient), &oidc.Config{
 		ClientID:             p.cfg.ClientID,
@@ -339,6 +351,17 @@ func buildSSRFProtectedHTTPClient(allowLoopback bool) *http.Client {
 			maxBytes: cvnetMaxResponseBytes,
 		},
 	}
+}
+
+func validDiscoveredEndpoint(raw string, allowInsecureHTTP bool) bool {
+	if strings.TrimSpace(raw) == "" {
+		return false
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" || u.User != nil || u.Fragment != "" {
+		return false
+	}
+	return u.Scheme == "https" || (u.Scheme == "http" && allowInsecureHTTP)
 }
 
 var (
