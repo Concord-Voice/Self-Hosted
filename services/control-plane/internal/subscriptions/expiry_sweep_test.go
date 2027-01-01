@@ -390,3 +390,91 @@ func TestSweep_QueryErrorPropagates(t *testing.T) {
 	_, err := sweeper.SweepExpired(context.Background())
 	require.Error(t, err, "a select failure must propagate, not be swallowed")
 }
+
+type recordingServerTierChange struct {
+	mu    sync.Mutex
+	calls [][3]string
+}
+
+func (r *recordingServerTierChange) OnServerTierChange(_ context.Context, serverID uuid.UUID, oldTier, newTier string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.calls = append(r.calls, [3]string{serverID.String(), oldTier, newTier})
+	return nil
+}
+
+func TestExpirySweeper_DetachesCodeBoostSlotOnExpiry(t *testing.T) {
+	db, cleanup := testhelpers.SetupTestDB(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	user := testhelpers.CreateUser(t, db)
+	var serverID uuid.UUID
+	require.NoError(t, db.QueryRow(`
+		INSERT INTO servers (name, owner_id)
+		VALUES ('Expiry Boost Server', $1)
+		RETURNING id`, user).Scan(&serverID))
+
+	expiredAt := time.Now().Add(-time.Hour)
+	var subID, slotID uuid.UUID
+	require.NoError(t, db.QueryRow(`
+		INSERT INTO subscriptions (user_id, tier, plan, status, source, current_period_end)
+		VALUES ($1, 'premium', 'hypersonic_mach1', 'active', 'code', $2)
+		RETURNING id`, user, expiredAt).Scan(&subID))
+	require.NoError(t, db.QueryRow(`
+		INSERT INTO bundle_boost_slots (subscription_id, owner_user_id, tier, assigned_server_id, assigned_at)
+		VALUES ($1, $2, 'mach1', $3, NOW())
+		RETURNING id`, subID, user, serverID).Scan(&slotID))
+	var srvSubID uuid.UUID
+	require.NoError(t, db.QueryRow(`
+		INSERT INTO server_subscriptions (server_id, payer_user_id, tier, status, source, bundle_slot_id, current_period_start, current_period_end)
+		VALUES ($1, $2, 'mach1', 'active', 'bundle_slot', $3, NOW() - INTERVAL '60 days', $4)
+		RETURNING id`, serverID, user, slotID, expiredAt).Scan(&srvSubID))
+
+	rec := &recordingTierChange{}
+	srvRec := &recordingServerTierChange{}
+	sweeper := newTestSweeper(db, rec)
+	sweeper.SetServerTierChanger(srvRec)
+
+	n, err := sweeper.SweepExpired(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, 1, n)
+	assert.Equal(t, "expired", statusOf(t, db, subID))
+
+	var assigned sql.NullString
+	require.NoError(t, db.QueryRow(`SELECT assigned_server_id FROM bundle_boost_slots WHERE id = $1`, slotID).Scan(&assigned))
+	assert.False(t, assigned.Valid)
+
+	var srvSubStatus string
+	var srvSubServer sql.NullString
+	require.NoError(t, db.QueryRow(`SELECT status, server_id FROM server_subscriptions WHERE id = $1`, srvSubID).Scan(&srvSubStatus, &srvSubServer))
+	assert.Equal(t, "canceled", srvSubStatus)
+	assert.False(t, srvSubServer.Valid)
+
+	require.Len(t, srvRec.calls, 1)
+	assert.Equal(t, [3]string{serverID.String(), "mach1", "groundspeed"}, srvRec.calls[0])
+
+	// Negative control: a live extended code subscription keeps its assigned slot untouched.
+	user2 := testhelpers.CreateUser(t, db)
+	var serverID2, subID2, slotID2 uuid.UUID
+	require.NoError(t, db.QueryRow(`
+		INSERT INTO servers (name, owner_id)
+		VALUES ('Live Boost Server', $1)
+		RETURNING id`, user2).Scan(&serverID2))
+	require.NoError(t, db.QueryRow(`
+		INSERT INTO subscriptions (user_id, tier, plan, status, source, current_period_end)
+		VALUES ($1, 'premium', 'hypersonic_mach1', 'active', 'code', $2)
+		RETURNING id`, user2, time.Now().Add(30*24*time.Hour)).Scan(&subID2))
+	require.NoError(t, db.QueryRow(`
+		INSERT INTO bundle_boost_slots (subscription_id, owner_user_id, tier, assigned_server_id, assigned_at)
+		VALUES ($1, $2, 'mach1', $3, NOW())
+		RETURNING id`, subID2, user2, serverID2).Scan(&slotID2))
+
+	n, err = sweeper.SweepExpired(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, 0, n)
+	var assigned2 sql.NullString
+	require.NoError(t, db.QueryRow(`SELECT assigned_server_id FROM bundle_boost_slots WHERE id = $1`, slotID2).Scan(&assigned2))
+	assert.True(t, assigned2.Valid)
+	assert.Equal(t, serverID2.String(), assigned2.String)
+}
