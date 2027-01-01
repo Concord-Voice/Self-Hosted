@@ -433,6 +433,7 @@ else:
         previous, unknown = "previous release, media plane exited", "unknown"
         for status, state, ended, where in (
                 (1, "exited", "harness exit status 1", previous),
+                (1, "running", "harness exit status 1", "candidate release, media plane running"),
                 (124, "exited", "time limit reached", previous),
                 (255, "exited", "connection to the guest lost", previous),
                 (1, "PRIVATE text", "harness exit status 1", unknown),
@@ -443,8 +444,11 @@ else:
                 remote.write_text('#!/bin/bash\n[[ $1 != "bash -se"* ]] || exit ' + str(status) + "\n"
                                   'docker() { printf "%s\\n" "' + state + '"; }; eval "$1"\n')
                 remote.chmod(0o700)
+                if where and where.startswith("candidate"):
+                    (Path(scratch) / "stage/prior-concord-selfhost-0.0.1").mkdir(parents=True)
+                local = block.replace("/home/qa/release-run", scratch)
                 result = subprocess.run(
-                    ["bash", "-c", "set -euo pipefail\n" + block + '\nprintf "failed=%s\\n" "$guest_failed"'],
+                    ["bash", "-c", "set -euo pipefail\n" + local + '\nprintf "failed=%s\\n" "$guest_failed"'],
                     env={"PATH": os.environ["PATH"], "scratch": scratch, "harness_timeout": "1m",
                          "remote": str(remote), "upgrade": "1", "previous_bundle": "concord-selfhost-0.0.1",
                          "guest_failed": "0", "workdir": "w", "acceptance_sha": "s", "acceptance_run_id": "1",
