@@ -1,6 +1,7 @@
 package users_test
 
 import (
+	"bytes"
 	"encoding/base64"
 	"net/http"
 	"strings"
@@ -14,11 +15,7 @@ import (
 const connectionVaultURL = "/api/v1/users/me/connection-vault"
 
 func testVaultCiphertext(seed byte, n int) string {
-	raw := make([]byte, n)
-	for i := range raw {
-		raw[i] = byte((int(seed) + i) % 251)
-	}
-	return "b1:" + base64.StdEncoding.EncodeToString(raw)
+	return "b1:" + base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{seed}, n))
 }
 
 func TestConnectionVaultCRUDAndCASConflicts(t *testing.T) {
