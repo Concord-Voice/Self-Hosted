@@ -13,7 +13,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/alicebob/miniredis/v2"
+	"github.com/gin-gonic/gin"
 	jose "github.com/go-jose/go-jose/v4"
+	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -191,4 +194,147 @@ func TestNewCVNetProvider_StaticValidationAndLazyBoot(t *testing.T) {
 	require.NoError(t, err)
 	_, err = p.Endpoints(context.Background())
 	require.ErrorIs(t, err, ErrCVNetSSOUnavailable)
+
+	// Missing issuer / client_id / userinfo / query rejected.
+	_, err = NewCVNetProvider(CVNetConfig{Issuer: "", ClientID: "c"})
+	require.Error(t, err)
+	_, err = NewCVNetProvider(CVNetConfig{Issuer: "https://example.com/api/v1/oidc", ClientID: ""})
+	require.Error(t, err)
+	_, err = NewCVNetProvider(CVNetConfig{Issuer: "https://userinfo@example.com/api/v1/oidc", ClientID: "c"})
+	require.Error(t, err)
+	_, err = NewCVNetProvider(CVNetConfig{Issuer: "https://example.com/api/v1/oidc?q=1", ClientID: "c"})
+	require.Error(t, err)
+}
+
+func TestCVNetProvider_AuthURLQueryMergeAndSessionUserInfo(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	priv, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	require.NoError(t, err)
+	pubJWK := jose.JSONWebKey{
+		Key:       &priv.PublicKey,
+		KeyID:     "cvk_sess_es384",
+		Algorithm: "ES384",
+		Use:       "sig",
+	}
+
+	var srv *httptest.Server
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/oidc/.well-known/openid-configuration", func(w http.ResponseWriter, _ *http.Request) {
+		issuer := srv.URL + "/api/v1/oidc"
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"issuer":                                issuer,
+			"authorization_endpoint":                srv.URL + "/oidc/authorize?tenant=cvnet",
+			"token_endpoint":                        issuer + "/token",
+			"jwks_uri":                              issuer + "/jwks",
+			"id_token_signing_alg_values_supported": []string{"ES384"},
+		})
+	})
+	mux.HandleFunc("/api/v1/oidc/jwks", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{pubJWK}})
+	})
+	srv = httptest.NewServer(mux)
+	defer srv.Close()
+
+	issuer := srv.URL + "/api/v1/oidc"
+	p, err := NewCVNetProvider(CVNetConfig{
+		Issuer:                 issuer,
+		ClientID:               "cvrp_sess",
+		AllowInsecureHTTPInDev: true,
+		AllowLoopbackInTest:    true,
+		HTTPClient:             srv.Client(),
+	})
+	require.NoError(t, err)
+
+	eps, err := p.Endpoints(context.Background())
+	require.NoError(t, err)
+	authURL := BuildCVNetAuthURL(eps.AuthorizationEndpoint, "cvrp_sess", "http://127.0.0.1:43210/oauth/callback", "openid email", "state1", strings.Repeat("n", 43), "challenge1")
+	assert.Contains(t, authURL, "tenant=cvnet")
+	assert.Contains(t, authURL, "client_id=cvrp_sess")
+	assert.Contains(t, authURL, "email")
+	assert.NotContains(t, authURL, "tenant=cvnet?")
+
+	sign := func(claims map[string]any) string {
+		t.Helper()
+		b, mErr := json.Marshal(claims)
+		require.NoError(t, mErr)
+		signer, sErr := jose.NewSigner(jose.SigningKey{Algorithm: jose.ES384, Key: priv}, (&jose.SignerOptions{}).WithType("JWT").WithHeader("kid", "cvk_sess_es384"))
+		require.NoError(t, sErr)
+		sig, sigErr := signer.Sign(b)
+		require.NoError(t, sigErr)
+		tok, serErr := sig.CompactSerialize()
+		require.NoError(t, serErr)
+		return tok
+	}
+
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = rdb.Close() })
+
+	h := &Handler{
+		deps: HandlerDeps{
+			Redis:       rdb,
+			SelfHosted:  true,
+			EmailPolicy: config.EmailPolicyRequired,
+		},
+	}
+
+	nonce := strings.Repeat("n", 43)
+	now := time.Now().UTC()
+
+	// Unverified email under EMAIL_POLICY=required returns 403 AND consumes jti.
+	unvTok := sign(map[string]any{
+		"iss": issuer, "sub": "cvp1_u1", "aud": "cvrp_sess", "iat": now.Unix(),
+		"exp": now.Add(5 * time.Minute).Unix(), "nonce": nonce, "jti": "jti-unv-1",
+		"email": "u@example.test", "email_verified": false,
+	})
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	_, ok := h.cvnetSessionUserInfo(context.Background(), c, p, nonce, unvTok)
+	assert.False(t, ok)
+	assert.Equal(t, http.StatusForbidden, w.Code)
+
+	// Replaying the same jti returns 401 invalid_id_token.
+	w = httptest.NewRecorder()
+	c, _ = gin.CreateTestContext(w)
+	_, ok = h.cvnetSessionUserInfo(context.Background(), c, p, nonce, unvTok)
+	assert.False(t, ok)
+	assert.Equal(t, http.StatusUnauthorized, w.Code)
+
+	// Valid verified token succeeds.
+	okTok := sign(map[string]any{
+		"iss": issuer, "sub": "cvp1_u2", "aud": "cvrp_sess", "iat": now.Unix(),
+		"exp": now.Add(5 * time.Minute).Unix(), "nonce": nonce, "jti": "jti-ok-1",
+		"email": "ok@example.test", "email_verified": true,
+	})
+	w = httptest.NewRecorder()
+	c, _ = gin.CreateTestContext(w)
+	ui, ok := h.cvnetSessionUserInfo(context.Background(), c, p, nonce, okTok)
+	require.True(t, ok)
+	assert.Equal(t, CVNetProviderName, ui.Provider)
+	assert.Equal(t, issuer, ui.ProviderIssuer)
+	assert.Equal(t, "ok@example.test", ui.Email)
+
+	// Invalid token returns 401.
+	w = httptest.NewRecorder()
+	c, _ = gin.CreateTestContext(w)
+	_, ok = h.cvnetSessionUserInfo(context.Background(), c, p, nonce, "not-a-jwt")
+	assert.False(t, ok)
+	assert.Equal(t, http.StatusUnauthorized, w.Code)
+
+	// Discovered HTTP endpoint rejected when AllowInsecureHTTPInDev is false.
+	assert.False(t, validDiscoveredEndpoint("http://evil.example/jwks", false))
+	assert.True(t, validDiscoveredEndpoint("https://good.example/jwks", false))
+	assert.True(t, validDiscoveredEndpoint("http://127.0.0.1:8080/jwks", true))
+	assert.False(t, validDiscoveredEndpoint("ftp://evil.example/jwks", true))
+	assert.False(t, validDiscoveredEndpoint("", true))
+}
+
+func TestIsAllowedRemoteIP_ExtendedReservedRanges(t *testing.T) {
+	for _, raw := range []string{"64:ff9b::10.0.0.1", "64:ff9b:1::1", "2002:0a00:0001::", "198.18.0.1", "ff02::1"} {
+		ip := netip.MustParseAddr(raw).Unmap()
+		assert.False(t, isAllowedRemoteIP(ip, true), "must block %s", raw)
+	}
+	assert.True(t, isAllowedRemoteIP(netip.MustParseAddr("2606:2800:220:1:248:1893:25c8:1946"), false))
 }

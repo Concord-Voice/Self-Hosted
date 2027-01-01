@@ -25,8 +25,9 @@ import (
 )
 
 const (
-	consentKeyPrefix = "cvnet_oidc_consent:"
-	codeKeyPrefix    = "cvnet_oidc_code:"
+	consentKeyPrefix   = "cvnet_oidc_consent:"
+	codeKeyPrefix      = "cvnet_oidc_code:"
+	headerCacheControl = "Cache-Control"
 
 	consentTTL  = 5 * time.Minute
 	authCodeTTL = 60 * time.Second
@@ -115,7 +116,7 @@ func (h *Handler) ensureEnabled(c *gin.Context) bool {
 }
 
 func setNoStoreHeaders(c *gin.Context) {
-	c.Header("Cache-Control", "no-store")
+	c.Header(headerCacheControl, "no-store")
 	c.Header("Pragma", "no-cache")
 	c.Header("Referrer-Policy", "no-referrer")
 }
@@ -125,7 +126,7 @@ func (h *Handler) Discovery(c *gin.Context) {
 	if !h.ensureEnabled(c) {
 		return
 	}
-	c.Header("Cache-Control", "public, max-age=300")
+	c.Header(headerCacheControl, "public, max-age=300")
 	c.JSON(http.StatusOK, gin.H{
 		"issuer":                                     h.deps.Issuer,
 		"authorization_endpoint":                     h.deps.AuthorizationEndpoint,
@@ -153,7 +154,7 @@ func (h *Handler) JWKS(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error_code": "jwks_unavailable"})
 		return
 	}
-	c.Header("Cache-Control", "public, max-age=300")
+	c.Header(headerCacheControl, "public, max-age=300")
 	c.JSON(http.StatusOK, set)
 }
 

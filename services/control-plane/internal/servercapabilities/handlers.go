@@ -241,6 +241,23 @@ func customizedSettings(cfg *config.Config) []CustomizedSetting {
 	return out
 }
 
+func oauthProvidersForInstance(cfg *config.Config, selfHosted bool) []string {
+	if selfHosted {
+		if cfg.CVNetSSO.Enabled {
+			return []string{"cvnet"}
+		}
+		return []string{}
+	}
+	providers := []string{}
+	if cfg.GoogleSSO.Enabled {
+		providers = append(providers, "google")
+	}
+	if cfg.AppleSSO.Enabled {
+		providers = append(providers, "apple")
+	}
+	return providers
+}
+
 // GetCapabilities returns the capability descriptor. Public — no auth.
 func (h *Handler) GetCapabilities(c *gin.Context) {
 	instanceType := config.NormalizeInstanceType(h.cfg.InstanceType)
@@ -251,19 +268,7 @@ func (h *Handler) GetCapabilities(c *gin.Context) {
 	}
 
 	selfHosted := config.IsSelfHostedInstance(instanceType)
-	oauthProviders := []string{}
-	if selfHosted {
-		if h.cfg.CVNetSSO.Enabled {
-			oauthProviders = append(oauthProviders, "cvnet")
-		}
-	} else {
-		if h.cfg.GoogleSSO.Enabled {
-			oauthProviders = append(oauthProviders, "google")
-		}
-		if h.cfg.AppleSSO.Enabled {
-			oauthProviders = append(oauthProviders, "apple")
-		}
-	}
+	oauthProviders := oauthProvidersForInstance(h.cfg, selfHosted)
 
 	entitlementMode := config.InstanceTypeSaaS
 	if instanceType == config.InstanceTypeSelfHosted {

@@ -255,18 +255,11 @@ func (h *Handler) cvnetSessionUserInfo(ctx context.Context, c *gin.Context, p *C
 }
 
 func applyCVNetEmailPolicy(policy string, claims *CVNetIDClaims) (string, bool) {
-	switch policy {
-	case config.EmailPolicyDisabled:
-		return "", false
-	case config.EmailPolicyOptional:
-		if claims.Email != "" && claims.EmailVerified {
-			return claims.Email, true
-		}
-		return "", false
-	default:
-		if claims.Email != "" && claims.EmailVerified {
-			return claims.Email, true
-		}
+	if policy == config.EmailPolicyDisabled {
 		return "", false
 	}
+	if claims.Email != "" && claims.EmailVerified {
+		return claims.Email, true
+	}
+	return "", false
 }

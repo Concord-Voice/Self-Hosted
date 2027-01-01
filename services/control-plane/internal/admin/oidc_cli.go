@@ -19,6 +19,15 @@ import (
 const (
 	verbOIDCClient = "oidc-client"
 	verbOIDCKey    = "oidc-key"
+
+	flagDisplayName         = "display-name"
+	flagServiceOrigin       = "service-origin"
+	flagRedirectPolicy      = "redirect-policy"
+	flagRedirectURI         = "redirect-uri"
+	flagAllowEmailClaim     = "allow-email-claim"
+	flagClientID            = "client-id"
+	usageActorAuditLog      = "Operator actor label for audit log"
+	usageRegisteredClientID = "Registered client_id"
 )
 
 type multiStringFlag []string
@@ -62,13 +71,13 @@ func runOIDCClientRegister(ctx context.Context, deps adminCtlDeps, args []string
 	fs := flag.NewFlagSet("oidc-client register", flag.ContinueOnError)
 	fs.SetOutput(deps.stderr)
 	serviceIDRaw := fs.String("public-service-id", "", "UUID public_service_id of the relying service")
-	displayName := fs.String("display-name", "", "Human-readable service display name")
-	serviceOrigin := fs.String("service-origin", "", "Service origin URL metadata (never dialed by CVNet)")
-	redirectPolicy := fs.String("redirect-policy", cvnetoidc.RedirectPolicyLoopbackOnly, "loopback_only or explicit")
+	displayName := fs.String(flagDisplayName, "", "Human-readable service display name")
+	serviceOrigin := fs.String(flagServiceOrigin, "", "Service origin URL metadata (never dialed by CVNet)")
+	redirectPolicy := fs.String(flagRedirectPolicy, cvnetoidc.RedirectPolicyLoopbackOnly, "loopback_only or explicit")
 	var redirectURIs multiStringFlag
-	fs.Var(&redirectURIs, "redirect-uri", "Exact allowed redirect URI (repeatable; explicit policy only)")
-	allowEmail := fs.Bool("allow-email-claim", false, "Allow email claim when requested and verified")
-	actor := fs.String("actor", "cli", "Operator actor label for audit log")
+	fs.Var(&redirectURIs, flagRedirectURI, "Exact allowed redirect URI (repeatable; explicit policy only)")
+	allowEmail := fs.Bool(flagAllowEmailClaim, false, "Allow email claim when requested and verified")
+	actor := fs.String("actor", "cli", usageActorAuditLog)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -112,7 +121,7 @@ func runOIDCClientList(ctx context.Context, deps adminCtlDeps) error {
 func runOIDCClientShow(ctx context.Context, deps adminCtlDeps, args []string) error {
 	fs := flag.NewFlagSet("oidc-client show", flag.ContinueOnError)
 	fs.SetOutput(deps.stderr)
-	clientID := fs.String("client-id", "", "Registered client_id")
+	clientID := fs.String(flagClientID, "", usageRegisteredClientID)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -126,14 +135,14 @@ func runOIDCClientShow(ctx context.Context, deps adminCtlDeps, args []string) er
 func runOIDCClientUpdate(ctx context.Context, deps adminCtlDeps, args []string) error {
 	fs := flag.NewFlagSet("oidc-client update", flag.ContinueOnError)
 	fs.SetOutput(deps.stderr)
-	clientID := fs.String("client-id", "", "Registered client_id")
-	displayName := fs.String("display-name", "", "Updated display name")
-	serviceOrigin := fs.String("service-origin", "", "Updated service origin metadata")
-	redirectPolicy := fs.String("redirect-policy", "", "Updated redirect policy")
+	clientID := fs.String(flagClientID, "", usageRegisteredClientID)
+	displayName := fs.String(flagDisplayName, "", "Updated display name")
+	serviceOrigin := fs.String(flagServiceOrigin, "", "Updated service origin metadata")
+	redirectPolicy := fs.String(flagRedirectPolicy, "", "Updated redirect policy")
 	var redirectURIs multiStringFlag
-	fs.Var(&redirectURIs, "redirect-uri", "Replacement exact redirect URI (repeatable)")
-	allowEmail := fs.String("allow-email-claim", "", "true or false")
-	actor := fs.String("actor", "cli", "Operator actor label for audit log")
+	fs.Var(&redirectURIs, flagRedirectURI, "Replacement exact redirect URI (repeatable)")
+	allowEmail := fs.String(flagAllowEmailClaim, "", "true or false")
+	actor := fs.String("actor", "cli", usageActorAuditLog)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -141,19 +150,19 @@ func runOIDCClientUpdate(ctx context.Context, deps adminCtlDeps, args []string) 
 	var parseErr error
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
-		case "display-name":
+		case flagDisplayName:
 			v := *displayName
 			in.DisplayName = &v
-		case "service-origin":
+		case flagServiceOrigin:
 			v := *serviceOrigin
 			in.ServiceOrigin = &v
-		case "redirect-policy":
+		case flagRedirectPolicy:
 			v := *redirectPolicy
 			in.RedirectPolicy = &v
-		case "redirect-uri":
+		case flagRedirectURI:
 			in.ReplaceRedirects = true
 			in.AllowedRedirectURIs = redirectURIs
-		case "allow-email-claim":
+		case flagAllowEmailClaim:
 			v, err := strconv.ParseBool(strings.TrimSpace(*allowEmail))
 			if err != nil {
 				parseErr = fmt.Errorf("invalid --allow-email-claim value %q (want true or false)", *allowEmail)
@@ -179,9 +188,9 @@ func runOIDCClientUpdate(ctx context.Context, deps adminCtlDeps, args []string) 
 func runOIDCClientSetStatus(ctx context.Context, deps adminCtlDeps, args []string, status string) error {
 	fs := flag.NewFlagSet("oidc-client "+status, flag.ContinueOnError)
 	fs.SetOutput(deps.stderr)
-	clientID := fs.String("client-id", "", "Registered client_id")
+	clientID := fs.String(flagClientID, "", usageRegisteredClientID)
 	reason := fs.String("reason", "", "Optional reason for status transition")
-	actor := fs.String("actor", "cli", "Operator actor label for audit log")
+	actor := fs.String("actor", "cli", usageActorAuditLog)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}

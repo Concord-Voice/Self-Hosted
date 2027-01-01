@@ -120,4 +120,19 @@ func TestAdminOIDCClientAndKeyCLI_Lifecycle(t *testing.T) {
 	stdout.Reset()
 	require.NoError(t, runOIDCKeyCLI(ctx, deps, []string{"list"}))
 	assert.Contains(t, stdout.String(), rotatedKID)
+
+	// Force-revoke active key succeeds.
+	stdout.Reset()
+	require.NoError(t, runOIDCKeyCLI(ctx, deps, []string{"revoke", "--kid", rotatedKID, "--force"}))
+	assert.Contains(t, stdout.String(), "revoked")
+
+	// CLI error paths.
+	require.Error(t, runOIDCClientCLI(ctx, adminCtlDeps{}, []string{"list"}))
+	require.Error(t, runOIDCClientCLI(ctx, deps, nil))
+	require.Error(t, runOIDCClientCLI(ctx, deps, []string{"unknown"}))
+	require.Error(t, runOIDCClientCLI(ctx, deps, []string{"register", "--public-service-id", "bad"}))
+	require.Error(t, runOIDCClientCLI(ctx, deps, []string{"update", "--client-id", clientID, "--allow-email-claim=maybe"}))
+	require.Error(t, runOIDCKeyCLI(ctx, adminCtlDeps{}, []string{"list"}))
+	require.Error(t, runOIDCKeyCLI(ctx, deps, nil))
+	require.Error(t, runOIDCKeyCLI(ctx, deps, []string{"unknown"}))
 }

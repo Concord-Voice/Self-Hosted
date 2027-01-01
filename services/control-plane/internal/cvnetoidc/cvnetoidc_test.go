@@ -59,6 +59,29 @@ func TestKeyring_SealOpenAndAADBinding(t *testing.T) {
 	require.Error(t, err)
 	_, err = ParseKeyring(testKEK1, 1, "1:"+testKEK2)
 	require.Error(t, err)
+	_, err = ParseKeyring(testKEK1, 1, "invalid_entry")
+	require.Error(t, err)
+	_, err = ParseKeyring(testKEK1, 1, "0:"+testKEK2)
+	require.Error(t, err)
+	_, err = ParseKeyring(testKEK1, 1, "2:nothex")
+	require.Error(t, err)
+	// Short nonce rejected.
+	_, err = ring2.Open("cvk_111111111111", SigningAlgES384, ver, ct, []byte("short"))
+	require.Error(t, err)
+	// Tampered ciphertext rejected.
+	tampered := append([]byte(nil), ct...)
+	tampered[0] ^= 0xff
+	_, err = ring2.Open("cvk_111111111111", SigningAlgES384, ver, tampered, nonce)
+	require.Error(t, err)
+	// Wrong alg AAD rejected.
+	_, err = ring2.Open("cvk_111111111111", "RS256", ver, ct, nonce)
+	require.Error(t, err)
+	// Nil keyring rejected.
+	var nilRing *Keyring
+	_, _, _, err = nilRing.Seal("k", SigningAlgES384, []byte("x"))
+	require.Error(t, err)
+	_, err = nilRing.Open("k", SigningAlgES384, 1, ct, nonce)
+	require.Error(t, err)
 }
 
 func TestDerivePairwiseSubject_StableAndServiceScoped(t *testing.T) {

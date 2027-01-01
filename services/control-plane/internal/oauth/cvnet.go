@@ -293,7 +293,7 @@ func (p *CVNetProvider) discoverOnce(ctx context.Context) error {
 			return ErrCVNetSSOUnavailable
 		}
 	}
-	verifier := prov.VerifierContext(oidc.ClientContext(context.Background(), p.httpClient), &oidc.Config{
+	verifier := prov.VerifierContext(oidc.ClientContext(context.WithoutCancel(ctx), p.httpClient), &oidc.Config{
 		ClientID:             p.cfg.ClientID,
 		SupportedSigningAlgs: []string{oidc.ES384},
 	})
