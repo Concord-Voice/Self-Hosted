@@ -47,6 +47,7 @@ import (
 // epoch-bound session mint.
 type SSOIdentityLink struct {
 	Provider       string
+	ProviderIssuer string
 	ProviderUserID string
 	ProviderEmail  string
 	IsRelayEmail   bool
@@ -249,9 +250,9 @@ func (h *Handler) issueAccessAndRefresh(ctx context.Context, userID string, expe
 	}
 	if identity != nil {
 		if _, err := tx.ExecContext(ctx,
-			`INSERT INTO user_sso_identities (user_id, provider, provider_user_id, provider_email, is_relay_email)
-			 VALUES ($1, $2, $3, $4, $5)`,
-			userID, identity.Provider, identity.ProviderUserID, identity.ProviderEmail, identity.IsRelayEmail,
+			`INSERT INTO user_sso_identities (user_id, provider, provider_issuer, provider_user_id, provider_email, is_relay_email)
+			 VALUES ($1, $2, $3, $4, $5, $6)`,
+			userID, identity.Provider, identity.ProviderIssuer, identity.ProviderUserID, identity.ProviderEmail, identity.IsRelayEmail,
 		); err != nil {
 			return "", "", "", fmt.Errorf("%w: %w", ErrSSOIdentityInsert, err)
 		}

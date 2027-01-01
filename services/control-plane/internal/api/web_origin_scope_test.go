@@ -72,10 +72,13 @@ var webScopeRows = map[string]bool{
 	"/api/v1/voice/enforcement-sessions": false, // media plane
 	// Routes that no page calls, inside a group that the web client may call.
 	"/api/v1/auth/sso/:provider/sign-client-secret": false, // desktop app's main process
-	"/api/v1/billing/stripe":                        false, // payment webhook
-	"/api/v1/dm/conversations/:id/voice/authorize":  false, // media plane
-	"/api/v1/feedback/screenshots":                  false, // self-hosted; no client has a withdrawal control yet
-	"/api/v1/media/feedback-screenshots":            false, // GitHub's image proxy
+	"/api/v1/oidc":                                 false, // OIDC discovery/JWKS/token endpoints
+	"/api/v1/oidc/authorize/preview":               true,  // browser consent preview UI
+	"/api/v1/oidc/authorize":                       true,  // browser consent submit UI
+	"/api/v1/billing/stripe":                       false, // payment webhook
+	"/api/v1/dm/conversations/:id/voice/authorize": false, // media plane
+	"/api/v1/feedback/screenshots":                 false, // self-hosted; no client has a withdrawal control yet
+	"/api/v1/media/feedback-screenshots":           false, // GitHub's image proxy
 }
 
 // webScopeRow returns the longest row that covers a route template.

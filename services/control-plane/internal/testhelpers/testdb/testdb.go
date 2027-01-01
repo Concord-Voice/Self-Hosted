@@ -380,6 +380,8 @@ func truncateAllTablesOnce(db *sql.DB) error {
 		presence_override_preferences,
 		account_deletions,
 		age_verification_records,
+		cvnet_oidc_clients,
+		cvnet_oidc_signing_keys,
 		user_sso_identities,
 		tier1_erasure_delete_obligations,
 		dm_block_reconciliations,

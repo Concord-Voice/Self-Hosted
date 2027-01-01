@@ -25,6 +25,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/middleware"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/serviceinvites"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/splitcredential"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/config"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 )
 
@@ -56,6 +57,12 @@ type HandlerDeps struct {
 	// ServiceInvites enforces one-time admission invites on self-hosted SSO
 	// creation ceremonies (Self-Hosted#115). Nil on SaaS deployments.
 	ServiceInvites *serviceinvites.Service
+	// SelfHosted marks self-hosted deployments for CVNet SSO registration policy.
+	SelfHosted bool
+	// EmailPolicy is the effective EMAIL_POLICY ("required", "optional", "disabled").
+	EmailPolicy string
+	// AgePolicy is the effective AGE_POLICY ("enabled", "disabled").
+	AgePolicy string
 }
 
 // AuthAdapter is the subset of internal/auth.Handler methods this package needs.
@@ -236,6 +243,7 @@ func clientBindingDigest(c *gin.Context) ([32]byte, bool) {
 // into a new-user registration in the targeted user's name (and vice versa).
 type ssoTokenPayload struct {
 	Provider               string `json:"provider"`
+	ProviderIssuer         string `json:"provider_issuer,omitempty"`
 	ProviderUserID         string `json:"provider_user_id"`
 	ProviderEmail          string `json:"provider_email"`
 	IsRelayEmail           bool   `json:"is_relay_email"`
@@ -329,19 +337,32 @@ type createSSOUserParams struct {
 //   - "binding_insert_failed"       → 500
 //   - "sso_identity_insert_failed"  → 500
 func (h *Handler) createSSOUser(ctx context.Context, tx *sql.Tx, p *createSSOUserParams) (userID, errCode string, err error) {
-	if err = auth.AcquireEmailAddressLockTx(ctx, tx, p.Info.ProviderEmail); err != nil {
-		return "", "user_create_failed", err
+	emailPolicy := h.effectiveEmailPolicy()
+	email := strings.TrimSpace(p.Info.ProviderEmail)
+	if emailPolicy == config.EmailPolicyDisabled {
+		email = ""
 	}
-	if err = auth.CheckAddressAvailableTx(ctx, tx, p.Info.ProviderEmail, "", ""); err != nil {
-		if errors.Is(err, auth.ErrEmailAddressTaken) {
-			return "", "email_taken", err
+	if email != "" {
+		if err = auth.AcquireEmailAddressLockTx(ctx, tx, email); err != nil {
+			return "", "user_create_failed", err
 		}
-		return "", "user_create_failed", err
+		if err = auth.CheckAddressAvailableTx(ctx, tx, email, "", ""); err != nil {
+			if errors.Is(err, auth.ErrEmailAddressTaken) {
+				return "", "email_taken", err
+			}
+			return "", "user_create_failed", err
+		}
 	}
 	var setupCompletedAt any
 	if !h.deps.RequireMFAAtSignup {
 		setupCompletedAt = time.Now().UTC()
 	}
+	var ageAckAt any
+	if h.effectiveAgePolicy() == config.AgePolicyEnabled && h.deps.SelfHosted {
+		ageAckAt = time.Now().UTC()
+	}
+	emailVerified := email != ""
+	passwordLoginDisabled := !h.deps.SelfHosted
 	now := time.Now().UTC()
 	credential, alg := splitcredential.New(p.Descriptor), splitcredential.LegacyAlg
 	if p.Descriptor != "" {
@@ -351,11 +372,12 @@ func (h *Handler) createSSOUser(ctx context.Context, tx *sql.Tx, p *createSSOUse
 		`INSERT INTO users (email, username, password_hash, email_verified,
 		                    password_login_disabled, trust_sso_security,
 		                    setup_completed_at, terms_accepted_at, privacy_accepted_at,
+		                    age_acknowledged_at,
 		                    credential_protocol, credential_descriptor, credential_generation)
-		 VALUES ($1, $2, $3, TRUE, TRUE, FALSE, $4, $5, $5, $6, NULLIF($7, ''), $8)
+		 VALUES (NULLIF($1, ''), $2, $3, $4, $5, FALSE, $6, $7, $7, $8, $9, NULLIF($10, ''), $11)
 		 RETURNING id::text`,
-		p.Info.ProviderEmail, p.Username, p.Hash, setupCompletedAt, now,
-		credential.Protocol, p.Descriptor, credential.Generation,
+		email, p.Username, p.Hash, emailVerified, passwordLoginDisabled, setupCompletedAt, now,
+		ageAckAt, credential.Protocol, p.Descriptor, credential.Generation,
 	).Scan(&userID)
 	if err != nil {
 		// Translate UNIQUE violations to a stable error_code so the caller can
@@ -401,13 +423,27 @@ func (h *Handler) createSSOUser(ctx context.Context, tx *sql.Tx, p *createSSOUse
 		}
 	}
 	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO user_sso_identities (user_id, provider, provider_user_id, provider_email, is_relay_email)
-		 VALUES ($1, $2, $3, $4, $5)`,
-		userID, p.Info.Provider, p.Info.ProviderUserID, p.Info.ProviderEmail, p.Info.IsRelayEmail,
+		`INSERT INTO user_sso_identities (user_id, provider, provider_issuer, provider_user_id, provider_email, is_relay_email)
+		 VALUES ($1, $2, $3, $4, $5, $6)`,
+		userID, p.Info.Provider, p.Info.ProviderIssuer, p.Info.ProviderUserID, email, p.Info.IsRelayEmail,
 	); err != nil {
 		return "", "sso_identity_insert_failed", err
 	}
 	return userID, "", nil
+}
+
+func (h *Handler) effectiveEmailPolicy() string {
+	if !h.deps.SelfHosted {
+		return config.EmailPolicyRequired
+	}
+	return config.EffectiveEmailPolicy("self-hosted", h.deps.EmailPolicy)
+}
+
+func (h *Handler) effectiveAgePolicy() string {
+	if !h.deps.SelfHosted {
+		return config.AgePolicyEnabled
+	}
+	return config.EffectiveAgePolicy("self-hosted", h.deps.AgePolicy)
 }
 
 // Initiate handles GET /api/v1/auth/sso/:provider?redirect_uri=...
@@ -693,8 +729,8 @@ func (h *Handler) classifyCallback(ctx context.Context, info *UserInfo) callback
 	// Existing SSO identity?
 	var dummy string
 	err := h.deps.DB.QueryRowContext(ctx,
-		`SELECT user_id::text FROM user_sso_identities WHERE provider = $1 AND provider_user_id = $2`,
-		info.Provider, info.ProviderUserID,
+		`SELECT user_id::text FROM user_sso_identities WHERE provider = $1 AND provider_issuer = $2 AND provider_user_id = $3`,
+		info.Provider, info.ProviderIssuer, info.ProviderUserID,
 	).Scan(&dummy)
 	if err == nil {
 		return branchExistingSSO
@@ -702,7 +738,7 @@ func (h *Handler) classifyCallback(ctx context.Context, info *UserInfo) callback
 
 	// Email match (case-insensitive, verified-on-both-sides, non-relay)?
 	// Relay emails (Apple privaterelay) MUST NOT auto-link to existing accounts.
-	if !info.IsRelayEmail {
+	if !info.IsRelayEmail && strings.TrimSpace(info.Email) != "" {
 		err = h.deps.DB.QueryRowContext(ctx,
 			`SELECT id::text FROM users WHERE LOWER(email) = LOWER($1) AND email_verified = TRUE`,
 			info.Email,
@@ -721,6 +757,7 @@ func (h *Handler) respondNewUser(c *gin.Context, info *UserInfo) {
 	ssoToken := randomString(32)
 	payload, err := json.Marshal(map[string]any{
 		"provider":         info.Provider,
+		"provider_issuer":  info.ProviderIssuer,
 		"provider_user_id": info.ProviderUserID,
 		"provider_email":   info.Email,
 		"is_relay_email":   info.IsRelayEmail,
@@ -744,8 +781,12 @@ func (h *Handler) respondNewUser(c *gin.Context, info *UserInfo) {
 	// the user can complete SSO registration without a uniqueness conflict.
 	// Errcheck-suppressed via _, _ — the worst case is a duplicate-email
 	// constraint violation downstream that the user can self-resolve.
-	_, _ = h.deps.DB.ExecContext(c.Request.Context(),
-		`DELETE FROM pending_registrations WHERE LOWER(email) = LOWER($1)`, info.Email)
+	if strings.TrimSpace(info.Email) != "" {
+		if _, delErr := h.deps.DB.ExecContext(c.Request.Context(),
+			`DELETE FROM pending_registrations WHERE LOWER(email) = LOWER($1)`, info.Email); delErr != nil && h.deps.Log != nil {
+			h.deps.Log.Warn("oauth: best-effort pending_registrations cleanup failed", "error", delErr)
+		}
+	}
 
 	c.JSON(http.StatusOK, gin.H{
 		"sso_registration_required": true,
@@ -796,26 +837,30 @@ func handleSSOIssueError(c *gin.Context, err error) bool {
 func (h *Handler) respondExistingSSO(c *gin.Context, info *UserInfo) {
 	ctx := c.Request.Context()
 	var userID string
-	var trustSSO bool
+	var trustSSO, disabled bool
 	var mfaSeen sql.NullTime
 	err := h.deps.DB.QueryRowContext(ctx,
-		`SELECT u.id::text, u.trust_sso_security, u.mfa_enabled_at
+		`SELECT u.id::text, u.trust_sso_security, u.mfa_enabled_at, u.disabled
 		 FROM users u
 		 JOIN user_sso_identities s ON s.user_id = u.id
-		 WHERE s.provider = $1 AND s.provider_user_id = $2`,
-		info.Provider, info.ProviderUserID,
-	).Scan(&userID, &trustSSO, &mfaSeen)
+		 WHERE s.provider = $1 AND s.provider_issuer = $2 AND s.provider_user_id = $3`,
+		info.Provider, info.ProviderIssuer, info.ProviderUserID,
+	).Scan(&userID, &trustSSO, &mfaSeen, &disabled)
 	if err != nil {
 		// Race: the row was present at classify time but vanished by now.
 		// Generic error — do not echo SQL detail to the response.
 		c.JSON(http.StatusInternalServerError, gin.H{"error_code": "user_lookup_failed"})
 		return
 	}
+	if disabled {
+		c.JSON(http.StatusForbidden, gin.H{"error_code": "account_disabled"})
+		return
+	}
 
 	// Best-effort: stamp last_used_at for analytics + key-rotation hints.
 	_, _ = h.deps.DB.ExecContext(ctx,
-		`UPDATE user_sso_identities SET last_used_at = NOW() WHERE provider = $1 AND provider_user_id = $2`,
-		info.Provider, info.ProviderUserID)
+		`UPDATE user_sso_identities SET last_used_at = NOW() WHERE provider = $1 AND provider_issuer = $2 AND provider_user_id = $3`,
+		info.Provider, info.ProviderIssuer, info.ProviderUserID)
 
 	if !trustSSO {
 		// Issue an MFA challenge and surface the same fields as the password
@@ -979,6 +1024,7 @@ type completeRegistrationRequest struct {
 	PublicKey         string `json:"public_key" binding:"required"`              // base64
 	TermsAccepted     bool   `json:"terms_accepted"`
 	PrivacyAccepted   bool   `json:"privacy_accepted"`
+	AgeAcknowledged   bool   `json:"age_acknowledged"`
 
 	// With a descriptor, Password is the auth text for it.
 	CredentialDescriptor string `json:"credential_descriptor"`
@@ -1025,6 +1071,10 @@ func (h *Handler) CompleteRegistration(c *gin.Context) {
 	// targeted user's name.
 	info, err := h.consumeSSOToken(ctx, req.SSOToken, ssoBranchNewUser)
 	if err != nil {
+		c.JSON(http.StatusUnauthorized, gin.H{"error_code": "sso_token_invalid"})
+		return
+	}
+	if providerParam := c.Param("provider"); providerParam != "" && info.Provider != providerParam {
 		c.JSON(http.StatusUnauthorized, gin.H{"error_code": "sso_token_invalid"})
 		return
 	}
@@ -1101,6 +1151,13 @@ func (h *Handler) validateCompleteRegistrationInput(c *gin.Context) (completeReg
 		c.JSON(http.StatusBadRequest, gin.H{
 			"error_code": "terms_required",
 			"detail":     "You must accept the Terms of Service and Privacy Policy to create an account.",
+		})
+		return req, nil, nil, false
+	}
+	if h.deps.SelfHosted && h.effectiveAgePolicy() == config.AgePolicyEnabled && !req.AgeAcknowledged {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"error_code": "age_acknowledgement_required",
+			"detail":     "You must confirm you meet the service's age requirement to create an account.",
 		})
 		return req, nil, nil, false
 	}

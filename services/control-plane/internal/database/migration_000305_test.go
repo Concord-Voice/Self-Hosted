@@ -8,8 +8,8 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/database"
 )
 
-// Migration 000302: only the database ends operator recovery tokens.
-func TestMigration000302RoundTrip(t *testing.T) {
+// Migration 000305: only the database ends operator recovery tokens.
+func TestMigration000305RoundTrip(t *testing.T) {
 	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 	tx, err := db.Begin()
@@ -23,7 +23,7 @@ func TestMigration000302RoundTrip(t *testing.T) {
 		file string
 		want bool
 	}{{"down", false}, {"up", true}} {
-		_, err = tx.Exec(migrationReadFile(t, "../../migrations/000302_expire_local_recovery_tokens."+step.file+".sql"))
+		_, err = tx.Exec(migrationReadFile(t, "../../migrations/000305_expire_local_recovery_tokens."+step.file+".sql"))
 		require.NoError(t, err)
 		require.Equal(t, step.want, exists())
 	}

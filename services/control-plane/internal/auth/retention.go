@@ -10,7 +10,7 @@ import (
 const (
 	// spentProofLag is how long a recovery request stays after its deadline, so
 	// that a client that is still polling reads "expired" and not "not found".
-	// expire_local_recovery_tokens (migration 000302) uses the same hour.
+	// expire_local_recovery_tokens (migration 000305) uses the same hour.
 	spentProofLag = time.Hour
 
 	proofBatch = 1000

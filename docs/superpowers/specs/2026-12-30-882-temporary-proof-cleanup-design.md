@@ -16,7 +16,7 @@ A proof that no longer works can stay in storage.
 ## Decision
 
 1. The shared hourly pass deletes the three stores one hour after the deadline. The hour lets a polling client read the final state.
-2. The runtime has no `DELETE` on `local_recovery_tokens` (000285), on purpose. Migration 000302 adds a function without input that decides the age itself.
+2. The runtime has no `DELETE` on `local_recovery_tokens` (000285), on purpose. Migration 000305 adds a function without input that decides the age itself.
 3. The pass counts expired rows in all five PostgreSQL proof stores, without ids.
 
 ## Left alone
@@ -30,4 +30,4 @@ Give the runtime `DELETE` on the token table. It needs less code, but whoever co
 
 ## Tests
 
-`internal/auth/retention_integration_test.go` and `internal/database/migration_000302_test.go`.
+`internal/auth/retention_integration_test.go` and `internal/database/migration_000305_test.go`.

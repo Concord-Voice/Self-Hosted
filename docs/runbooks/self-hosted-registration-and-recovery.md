@@ -61,5 +61,5 @@ docker exec concordvoice-control-plane ./main admin issue-user-recovery --userna
 ## Database Migrations & Rollback Safety
 - `000285_nullable_email_and_age_policy`: drops `NOT NULL` on `users.email`, adds `chk_users_email_non_empty` (`NOT VALID`) and `users.age_acknowledged_at`, creates `local_recovery_tokens` with `000229`/`000230` runtime-role hardening revoking `DELETE`.
 - `000286_validate_nullable_email_and_recovery_fks`: validates both constraints in a separate transaction.
-- `000302_expire_local_recovery_tokens`: adds the function that deletes ended tokens. The runtime may run it but still has no `DELETE`.
+- `000305_expire_local_recovery_tokens`: adds the function that deletes ended tokens. The runtime may run it but still has no `DELETE`.
 - `000285.down.sql` fails closed and refuses rollback if any row has `users.email IS NULL`.
