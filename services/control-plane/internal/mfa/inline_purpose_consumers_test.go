@@ -220,6 +220,10 @@ func TestInlinePurpose_EveryOtherConsumerPurpose(t *testing.T) {
 		verify  entry
 	}{
 		{stepup.PurposePasswordChange, "VerifyCodeTx (users.ChangePassword via verifyStepUpWithLockedUser)", poolTx},
+		{stepup.PurposePasswordChangeSecondary, "VerifyCodeWithMethodTx (users.ChangePassword secondary MFA)", poolTx},
+		{stepup.PurposePasswordForgotSupplemental, "VerifyCodeWithMethodTx (users.ChangePassword forgot_password supplemental MFA)", poolTx},
+		{stepup.PurposePrimaryEmailChange, "stepup.VerifyMFAFactorTx (mfa.ChangePrimaryEmailBegin primary MFA)", factorTx},
+		{stepup.PurposePrimaryEmailChangeSecondary, "VerifyCodeWithMethodTx (mfa.ChangePrimaryEmailBegin secondary MFA)", poolTx},
 		{stepup.PurposeE2EEKeyReset, "VerifyCodeTx (users.ReplaceMyKeys via verifyStepUpWithLockedUser)", poolTx},
 		{stepup.PurposeCredentialUpgrade, "VerifyCodeTx (users.CredentialUpgradeTicket via verifyMFAWithLockedUser)", poolTx},
 		{stepup.PurposePurgeFenceDisable, "stepup.VerifyMFAFactorTx (users.gatePurgeFenceDisable)", factorTx},
@@ -289,7 +293,7 @@ func TestInlinePurpose_EveryOtherConsumerPurpose(t *testing.T) {
 // route passing another route's purpose: that is pinned at the handler, as in
 // internal/users/key_reset_inline_purpose_test.go.
 func TestInlinePurpose_TablesCoverTheClosedSet(t *testing.T) {
-	require.Len(t, stepup.Purposes(), 18+49)
+	require.Len(t, stepup.Purposes(), 18+53)
 }
 
 // TestInlinePurpose_ProductionVerifierCallerCensus makes a new verifier caller
@@ -324,43 +328,45 @@ func TestInlinePurpose_ProductionVerifierCallerCensus(t *testing.T) {
 		ownerDir string
 	}
 	want := map[string]entry{
-		"billing/server_handlers.go:enforceServerBillingMFA:Require":                  {owners: []string{"ServerCheckoutSession", "ServerCancelSubscription"}},
-		"invites/vanity.go:putVanityInviteTx:Require":                                 {owners: []string{"PutVanityInvite"}},
-		"invites/vanity.go:deleteVanityInviteTx:Require":                              {owners: []string{"DeleteVanityInvite"}},
-		"directory/manage.go:runManageGateTx:Require":                                 {owners: []string{"UpsertServerDirectory", "DeleteServerDirectory", "RotateDirectoryInvite"}},
-		"dm/expiration.go:verifyDMExpirationStepUpTx:VerifyOwnRuleTx":                 {owners: []string{"UpdateExpiration"}},
-		"dm/group_handlers.go:verifyDMGroupDeleteStepUpTx:VerifyOwnRuleTx":            {owners: []string{"DeleteGroup"}},
-		"dm/message_delete_softlock.go:confirmDMOwnRuleTx:VerifyOwnRuleTx":            {owners: []string{"confirmDMMessageDelete", "updateDMMessageUnderSoftLock"}},
-		"dm/purge.go:verifyPurgeStepUpWithMFA:VerifyMFAFactor":                        {owners: []string{"verifyPurgeStepUpWithMFA"}},
-		"dm/visibility.go:verifyClearStepUp:VerifyOwnRuleTx":                          {owners: []string{"ClearConversation"}},
-		"emojis/mutations.go:createEmojiTx:Require":                                   {owners: []string{"CreateEmoji"}},
-		"emojis/mutations.go:updateEmojiTx:Require":                                   {owners: []string{"UpdateEmoji"}},
-		"emojis/mutations.go:deleteEmojiTx:Require":                                   {owners: []string{"DeleteEmoji"}},
-		"messages/softlock.go:confirmServerRuleTx:ConfirmTx":                          {owners: []string{"DeleteMessage", "UpdateMessage", "PurgeChannel", "PurgeServer"}},
-		"messages/softlock.go:verifyOwnRuleTx:VerifyOwnRuleTx":                        {owners: []string{"DeleteMessage", "UpdateMessage", "PurgeChannel", "PurgeServer"}},
-		"mfa/factor_removal_stepup.go:requireFactorRemovalStepUpTx:VerifyMFAFactorTx": {owners: []string{"TOTPDisable", "WebAuthnDeleteCredential"}},
-		"mfa/settings_stepup.go:requirePasswordAndMFA:VerifyMFAFactor":                {owners: []string{"requirePasswordAndMFA"}},
-		"mfa/settings_stepup.go:verifyMFASettingsStepUpTx:VerifyMFAFactorTx":          {owners: []string{"EmailSmsDisable", "SetBackupEmail", "StoreRecoveryKey", "DeleteRecoveryKey"}},
-		"mfaenforce/dangerous.go:Require:ConfirmTx":                                   {seam: "the dangerous-action gate; each mfaenforce.Require caller is censused and charges before its gate"},
-		"mfaenforce/mfaenforce.go:ConfirmTx:VerifyMFAFactorTx":                        {seam: "the server-rule confirmation; each ConfirmTx caller is censused"},
-		"mfaenforce/mfaenforce.go:RequireConfirmationTx:ConfirmTx":                    {seam: "a ConfirmTx wrapper; it has no production caller today, and any added one is censused"},
-		"ownership/handlers.go:verifyOwnershipConfirmProofTx:VerifyMFAFactorTx":       {owners: []string{"ConfirmTransfer"}},
-		"ownership/handlers.go:verifyMFA:VerifyCode":                                  {owners: []string{"verifyMFA"}},
-		"rbac/role_gates.go:requireRoleGate:Require":                                  {owners: []string{"CreateRole", "UpdateRole", "DeleteRole", "UpsertChannelOverride", "UpsertCategoryOverride"}},
-		"members/moderation_gate.go:requireModerationGate:Require":                    {owners: []string{"RemoveMember", "BanMember"}},
-		"servers/dangerous_gates.go:applyServerUpdateTx:Require":                      {owners: []string{"updateServerGated"}},
-		"servers/dangerous_gates.go:gateServerDeleteTx:Require":                       {owners: []string{"DeleteServer"}},
-		"servers/mfa_enforcement.go:confirmMFAEnforcementRequest:ConfirmTx":           {owners: []string{"PutMFAEnforcement"}},
-		"channels/dangerous_gates.go:requireChannelGate:Require":                      {owners: []string{"DeleteChannel", "UpdateExpiration"}},
-		"media/dangerous_gates.go:admitAndStoreServerImage:Require":                   {owners: []string{"storeServerImageGated"}},
-		"sessions/handlers.go:verifyRevokeMFA:VerifyCode":                             {owners: []string{"verifyRevokeMFA"}},
-		"stepup/ownrule.go:VerifyOwnRuleTx:VerifyMFAFactorTx":                         {seam: "the own-rule seam; each VerifyOwnRuleTx caller is censused"},
-		"stepup/stepup.go:VerifyMFAFactor:VerifyCode":                                 {seam: "the pool-side factor seam; each VerifyMFAFactor caller is censused"},
-		"stepup/stepup.go:VerifyMFAFactorTx:VerifyCodeTx":                             {seam: "the in-transaction factor seam; each VerifyMFAFactorTx caller is censused"},
-		"users/delete_account.go:verifyErasureStepUpTx:VerifyMFAFactorTx":             {owners: []string{"EraseAccount"}, ownerDir: "privacy"},
-		"users/handlers.go:gatePurgeFenceDisable:VerifyMFAFactorTx":                   {owners: []string{"UpdatePrivacySettings"}},
-		"users/handlers.go:verifyMFAWithLockedUser:VerifyCodeTx":                      {owners: []string{"ChangePassword", "ReplaceMyKeys"}},
-		"users/handlers.go:verifySSOStepUpLockedTx:VerifyMFAFactorTx":                 {owners: []string{"PatchSecurity", "DeleteSSOIdentity"}},
+		"billing/server_handlers.go:enforceServerBillingMFA:Require":                     {owners: []string{"ServerCheckoutSession", "ServerCancelSubscription"}},
+		"invites/vanity.go:putVanityInviteTx:Require":                                    {owners: []string{"PutVanityInvite"}},
+		"invites/vanity.go:deleteVanityInviteTx:Require":                                 {owners: []string{"DeleteVanityInvite"}},
+		"directory/manage.go:runManageGateTx:Require":                                    {owners: []string{"UpsertServerDirectory", "DeleteServerDirectory", "RotateDirectoryInvite"}},
+		"dm/expiration.go:verifyDMExpirationStepUpTx:VerifyOwnRuleTx":                    {owners: []string{"UpdateExpiration"}},
+		"dm/group_handlers.go:verifyDMGroupDeleteStepUpTx:VerifyOwnRuleTx":               {owners: []string{"DeleteGroup"}},
+		"dm/message_delete_softlock.go:confirmDMOwnRuleTx:VerifyOwnRuleTx":               {owners: []string{"confirmDMMessageDelete", "updateDMMessageUnderSoftLock"}},
+		"dm/purge.go:verifyPurgeStepUpWithMFA:VerifyMFAFactor":                           {owners: []string{"verifyPurgeStepUpWithMFA"}},
+		"dm/visibility.go:verifyClearStepUp:VerifyOwnRuleTx":                             {owners: []string{"ClearConversation"}},
+		"emojis/mutations.go:createEmojiTx:Require":                                      {owners: []string{"CreateEmoji"}},
+		"emojis/mutations.go:updateEmojiTx:Require":                                      {owners: []string{"UpdateEmoji"}},
+		"emojis/mutations.go:deleteEmojiTx:Require":                                      {owners: []string{"DeleteEmoji"}},
+		"messages/softlock.go:confirmServerRuleTx:ConfirmTx":                             {owners: []string{"DeleteMessage", "UpdateMessage", "PurgeChannel", "PurgeServer"}},
+		"messages/softlock.go:verifyOwnRuleTx:VerifyOwnRuleTx":                           {owners: []string{"DeleteMessage", "UpdateMessage", "PurgeChannel", "PurgeServer"}},
+		"mfa/factor_removal_stepup.go:requireFactorRemovalStepUpTx:VerifyMFAFactorTx":    {owners: []string{"TOTPDisable", "WebAuthnDeleteCredential"}},
+		"mfa/settings_stepup.go:requirePasswordAndMFA:VerifyMFAFactor":                   {owners: []string{"requirePasswordAndMFA"}},
+		"mfa/settings_stepup.go:verifyMFASettingsStepUpTx:VerifyMFAFactorTx":             {owners: []string{"EmailSmsDisable", "SetBackupEmail", "StoreRecoveryKey", "DeleteRecoveryKey"}},
+		"mfaenforce/dangerous.go:Require:ConfirmTx":                                      {seam: "the dangerous-action gate; each mfaenforce.Require caller is censused and charges before its gate"},
+		"mfaenforce/mfaenforce.go:ConfirmTx:VerifyMFAFactorTx":                           {seam: "the server-rule confirmation; each ConfirmTx caller is censused"},
+		"mfaenforce/mfaenforce.go:RequireConfirmationTx:ConfirmTx":                       {seam: "a ConfirmTx wrapper; it has no production caller today, and any added one is censused"},
+		"ownership/handlers.go:verifyOwnershipConfirmProofTx:VerifyMFAFactorTx":          {owners: []string{"ConfirmTransfer"}},
+		"ownership/handlers.go:verifyMFA:VerifyCode":                                     {owners: []string{"verifyMFA"}},
+		"rbac/role_gates.go:requireRoleGate:Require":                                     {owners: []string{"CreateRole", "UpdateRole", "DeleteRole", "UpsertChannelOverride", "UpsertCategoryOverride"}},
+		"members/moderation_gate.go:requireModerationGate:Require":                       {owners: []string{"RemoveMember", "BanMember"}},
+		"servers/dangerous_gates.go:applyServerUpdateTx:Require":                         {owners: []string{"updateServerGated"}},
+		"servers/dangerous_gates.go:gateServerDeleteTx:Require":                          {owners: []string{"DeleteServer"}},
+		"servers/mfa_enforcement.go:confirmMFAEnforcementRequest:ConfirmTx":              {owners: []string{"PutMFAEnforcement"}},
+		"channels/dangerous_gates.go:requireChannelGate:Require":                         {owners: []string{"DeleteChannel", "UpdateExpiration"}},
+		"media/dangerous_gates.go:admitAndStoreServerImage:Require":                      {owners: []string{"storeServerImageGated"}},
+		"sessions/handlers.go:verifyRevokeMFA:VerifyCode":                                {owners: []string{"verifyRevokeMFA"}},
+		"stepup/ownrule.go:VerifyOwnRuleTx:VerifyMFAFactorTx":                            {seam: "the own-rule seam; each VerifyOwnRuleTx caller is censused"},
+		"stepup/stepup.go:VerifyMFAFactor:VerifyCode":                                    {seam: "the pool-side factor seam; each VerifyMFAFactor caller is censused"},
+		"stepup/stepup.go:VerifyMFAFactorTx:VerifyCodeTx":                                {seam: "the in-transaction factor seam; each VerifyMFAFactorTx caller is censused"},
+		"users/delete_account.go:verifyErasureStepUpTx:VerifyMFAFactorTx":                {owners: []string{"EraseAccount"}, ownerDir: "privacy"},
+		"users/handlers.go:gatePurgeFenceDisable:VerifyMFAFactorTx":                      {owners: []string{"UpdatePrivacySettings"}},
+		"users/password_change_hardened.go:verifyFactorTx:VerifyCodeWithMethodTx":        {owners: []string{"ChangePassword", "ReplaceMyKeys", "CredentialUpgradeTicket"}},
+		"mfa/backup_emails.go:verifyEmailChangeMFATx:VerifyCodeWithMethodTx":             {owners: []string{"ChangePrimaryEmailBegin"}},
+		"mfa/backup_emails.go:verifyEmailChangeSecondaryFactorTx:VerifyCodeWithMethodTx": {owners: []string{"ChangePrimaryEmailBegin"}},
+		"users/handlers.go:verifySSOStepUpLockedTx:VerifyMFAFactorTx":                    {owners: []string{"PatchSecurity", "DeleteSSOIdentity"}},
 	}
 
 	gotSites := make([]string, 0, len(sites))
@@ -417,7 +423,7 @@ func TestInlinePurpose_ProductionVerifierCallerCensus(t *testing.T) {
 // mfaenforce.Require (or unqualified inside that package), since the name is
 // common.
 var censusVerifierNames = map[string]bool{
-	"VerifyCode": true, "VerifyCodeTx": true, "VerifyMFAFactor": true, "VerifyMFAFactorTx": true,
+	"VerifyCode": true, "VerifyCodeTx": true, "VerifyCodeWithMethodTx": true, "VerifyMFAFactor": true, "VerifyMFAFactorTx": true,
 	"VerifyOwnRuleTx": true, "ConfirmTx": true, "RequireConfirmationTx": true, "Require": true,
 }
 

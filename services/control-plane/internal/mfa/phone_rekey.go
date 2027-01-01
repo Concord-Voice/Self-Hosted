@@ -32,8 +32,10 @@ type PhoneRekeyResult struct {
 	// ConsentPending counts consent records still sealed under a non-active key.
 	// They outlive the factor and the account, so a retired key would lose them.
 	ConsentPending int
-	Pending        int
-	Failed         []PhoneRekeyFailure
+	// SnapshotPending is RekeyResult.SnapshotPending for the phone columns.
+	SnapshotPending int
+	Pending         int
+	Failed          []PhoneRekeyFailure
 }
 
 // RekeyPhoneFactors re-seals verified, enabled phone factors and every sealed
@@ -79,6 +81,13 @@ func RekeyPhoneFactors(ctx context.Context, db *sql.DB, ring *Keyring, batchSize
 		}
 	}
 	counts, err := countPendingPhoneRekeyRowsLocked(ctx, db, active)
+	if err != nil {
+		return result, fmt.Errorf("verify phone rekey convergence: %w", err)
+	}
+	err = inPhoneRekeyCheck(ctx, db, func(tx *sql.Tx) (err error) {
+		result.SnapshotPending, err = countSnapshotsOnOldKey(ctx, tx, countPhoneSnapshotsSQL, active, true)
+		return err
+	})
 	if err != nil {
 		return result, fmt.Errorf("verify phone rekey convergence: %w", err)
 	}
@@ -193,6 +202,11 @@ func dryRunPhoneFactorRekey(ctx context.Context, db *sql.DB, active int, consent
 			return result, err
 		}
 	}
+	snapshots, err := countSnapshotsOnOldKey(ctx, db, countPhoneSnapshotsSQL, active, false)
+	if err != nil {
+		return result, err
+	}
+	result.SnapshotPending = snapshots
 	result.Scanned = counts.factors
 	result.CandidatePending = counts.candidates
 	result.ConsentPending = counts.consents
@@ -300,7 +314,7 @@ func inPhoneRekeyCheck(ctx context.Context, db *sql.DB, check func(*sql.Tx) erro
 			err = errors.Join(err, fmt.Errorf("rollback phone rekey convergence check: %w", rollbackErr))
 		}
 	}()
-	// The two checks take three table locks and this limit applies to each, so
+	// The three checks take four table locks and this limit applies to each, so
 	// all waits fit in the 3 s settle limit of a send. A queued table lock then
 	// cannot stop a refused send from deleting its consent record.
 	if _, err = tx.ExecContext(ctx, `SET LOCAL lock_timeout = '750ms'`); err != nil {

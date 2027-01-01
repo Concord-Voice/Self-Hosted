@@ -246,6 +246,34 @@ func (p *PhoneOperations) consumeProofTx(ctx context.Context, tx *sql.Tx, proof 
 	return p.releaseConsumedDestinationTx(ctx, tx, proof.OperationID, factor.DestinationDigest)
 }
 
+// consumeSecondaryTx spends the approval that CheckChallenge left for one
+// secondary_mfa challenge and releases its destination, so the number can
+// receive the next code. It reports false when there is no approval to spend.
+// The caller holds the users row and commits.
+func (p *PhoneOperations) consumeSecondaryTx(ctx context.Context, tx *sql.Tx, userID, challengeID, credEpoch string) (bool, error) {
+	if err := p.generationActiveTx(ctx, tx); err != nil {
+		return false, err
+	}
+	var operationID, digest string
+	err := tx.QueryRowContext(ctx, `UPDATE phone_mfa_operations o
+		SET state = 'consumed', consumed_at = clock_timestamp(), updated_at = clock_timestamp()
+		FROM user_mfa_phone_factors f
+		WHERE o.user_id = $1 AND o.challenge_jti = $2 AND COALESCE(o.credential_epoch, '') = $3
+			AND o.purpose = 'secondary_mfa' AND o.state = 'approved' AND o.dispatch_state = 'completed'
+			AND o.provider_generation = $4::uuid AND o.expires_at > clock_timestamp()
+			AND f.factor_id = o.factor_id AND f.factor_revision = o.factor_revision
+			AND f.user_id = o.user_id AND f.enabled
+		RETURNING o.operation_id::text, o.destination_digest`,
+		userID, challengeID, credEpoch, p.generationID).Scan(&operationID, &digest)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("consume secondary phone approval: %w", err)
+	}
+	return true, p.releaseConsumedDestinationTx(ctx, tx, operationID, digest)
+}
+
 // releaseConsumedDestinationTx shortens a destination fence only after an
 // exact locally pinned provider approval was consumed. Unknown dispatches keep
 // their full quarantine; a cleanup failure aborts the terminal transaction.

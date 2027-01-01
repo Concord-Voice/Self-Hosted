@@ -89,10 +89,17 @@ ALTER TABLE users ADD COLUMN status VARCHAR(20) DEFAULT 'active';
 ALTER TABLE users DROP COLUMN IF EXISTS status;
 ```
 
-## Existing Migrations (000001–000299)
+## Existing Migrations (000001–000301)
 
 Migrations 000243–000244 add custom vanity invite links (`server_vanity_invites`, `server_vanity_invite_holdbacks`, the `BEFORE DELETE ON servers` holdback trigger `record_deleted_server_vanity_holdback`, and the concurrent `idx_server_invites_lower_code` index). The 000243 down migration refuses while any active/in-grace slug or unexpired holdback remains.
 
+
+### Account recovery window (#936)
+
+| # | Name | Tables/Changes |
+| --- | --- | --- |
+| 000301 | validate_phone_mfa_secondary_purpose | Validates the widened `phone_mfa_operations_purpose_check` constraint admitting `'secondary_mfa'` added by `000300` in a separate transaction (`SHARE UPDATE EXCLUSIVE`). After a failed up, force **300** and migrate again. Down migration is a no-op. |
+| 000300 | account_recovery_window | Adds `account_recovery_states`, `account_recovery_snapshots`, `account_change_challenges`, `sso_reauth_proofs` and `account_factor_removals` (with triggers on the four factor tables that record a removed factor), and widens `phone_mfa_operations_purpose_check` to admit `'secondary_mfa'` via `NOT VALID` + constraint swap (no change to `users`). Fail-closed down migration refuses while a recovery window or cooldown is active or a `secondary_mfa` phone operation exists; Stop the control plane before a down, because a running server writes to these tables. After a failed up, confirm `account_recovery_states` is absent, force the highest lower version that exists in this directory, and migrate again. After a refused down, confirm `account_recovery_states` is still there and force **300**. |
 
 ### DM expiration backfill scope
 

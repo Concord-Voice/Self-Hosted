@@ -31,6 +31,7 @@ func newFenceMissingContext(t *testing.T, uid string, body map[string]interface{
 	c.Request = httptest.NewRequest(http.MethodPost, "/test", bytes.NewReader(payload))
 	c.Request.Header.Set("Content-Type", "application/json")
 	c.Set("user_id", uid)
+	testhelpers.AttachUserIdentity(t, c, uid)
 	return c, w
 }
 

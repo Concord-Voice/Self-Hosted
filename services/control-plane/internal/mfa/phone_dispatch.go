@@ -76,7 +76,7 @@ func (p *PhoneOperations) RetryEnrollment(ctx context.Context, userID, sessionID
 
 // StartChallenge resolves the enrolled contact server-side for a signed challenge.
 func (p *PhoneOperations) StartChallenge(ctx context.Context, r PhoneChallengeStart) (PhoneOperation, error) {
-	if r.ChallengeJTI == "" || (r.Purpose != PhonePurposeLogin && r.Purpose != PhonePurposeRecovery) {
+	if r.ChallengeJTI == "" || (r.Purpose != PhonePurposeLogin && r.Purpose != PhonePurposeRecovery && r.Purpose != PhonePurposeSecondaryMFA) {
 		return PhoneOperation{}, ErrPhoneMFAInvalid
 	}
 	return p.send(ctx, phoneSendRequest{userID: r.UserID, jti: r.ChallengeJTI, epoch: r.CredentialEpoch, purpose: r.Purpose, route: r.Route})
@@ -316,7 +316,11 @@ func (p *PhoneOperations) challengeContactTx(ctx context.Context, tx *sql.Tx, r 
 			OR ($4='recovery_challenge' AND EXISTS (SELECT 1 FROM mfa_recovery_phone_proofs e
 				WHERE e.user_id=f.user_id AND e.recovery_jti=$5 AND e.factor_id=f.factor_id
 				AND e.factor_revision=f.factor_revision AND e.email_proved_at IS NOT NULL
-				AND e.credential_epoch=$6 AND e.expires_at>clock_timestamp() AND e.consumed_at IS NULL)))`,
+				AND e.credential_epoch=$6 AND e.expires_at>clock_timestamp() AND e.consumed_at IS NULL))
+			OR ($4='secondary_mfa' AND EXISTS (SELECT 1 FROM account_change_challenges c
+				WHERE c.id::text=$5 AND c.user_id=f.user_id AND c.credential_epoch=$6
+				AND c.consumed_at IS NULL AND c.expires_at>clock_timestamp()
+				AND 'phone'=ANY(COALESCE(c.allowed_secondary_methods,'{}')))))`,
 		r.userID, p.phone.ConsentVersion, r.route, r.purpose, r.jti, r.epoch).Scan(&f.id, &f.revision, &f.digest, &f.ciphertext, &f.nonce, &f.version)
 	return f, phoneLookupErr(err)
 }

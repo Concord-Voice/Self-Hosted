@@ -531,6 +531,7 @@ func TestChangePasswordMFAReauthenticationUsesLockedTransactionConnection(t *tes
 	c, _ := gin.CreateTestContext(w)
 	c.Request = req
 	c.Set("user_id", user.ID)
+	testhelpers.AttachAccessIdentity(t, c, user)
 	handler.ChangePassword(c)
 
 	require.Equal(t, http.StatusOK, w.Code, "%s\n%s", w.Body.String(), requestLogs.String())

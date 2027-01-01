@@ -1998,6 +1998,27 @@ func TestOIDCSubjectPrefixShapeMatchesVerifier(t *testing.T) {
 	assert.Equal(t, oidcSubjectPrefixShape.String(), string(m[1]))
 }
 
+// Off unless the operator turns it on, and a typo stops startup.
+func TestAccountRecoveryWindowParsing(t *testing.T) {
+	for v, on := range map[string]bool{"": false, "false": false, "0": false, "true": true, " TRUE ": true, "1": true} {
+		got, err := accountRecoveryWindow(v)
+		require.NoError(t, err, v)
+		assert.Equal(t, on, got, v)
+	}
+	t.Setenv("ENVIRONMENT", "development")
+	t.Setenv("ACCOUNT_RECOVERY_WINDOW", "")
+	cfg, err := Load()
+	require.NoError(t, err)
+	assert.False(t, cfg.AccountRecoveryWindow)
+	t.Setenv("ACCOUNT_RECOVERY_WINDOW", "true")
+	cfg, err = Load()
+	require.NoError(t, err)
+	assert.True(t, cfg.AccountRecoveryWindow)
+	t.Setenv("ACCOUNT_RECOVERY_WINDOW", "yes")
+	_, err = Load()
+	require.ErrorContains(t, err, "ACCOUNT_RECOVERY_WINDOW")
+}
+
 func TestRecoveryLegacyCodeDefaultsOn(t *testing.T) {
 	assert.False(t, Config{}.RecoveryLegacyCodeDisabled, "zero value keeps the legacy code")
 	t.Setenv("ENVIRONMENT", "development")
@@ -2059,4 +2080,53 @@ func TestUploadMaxSize(t *testing.T) {
 	}
 	assert.Zero(t, (&Config{UploadMaxSize: 1 << 20}).InstanceUploadLimit())
 	assert.Zero(t, (*Config)(nil).InstanceUploadLimit())
+}
+
+func TestRecoveryPortalURL(t *testing.T) {
+	t.Setenv("ENVIRONMENT", "development")
+
+	t.Run("saas default", func(t *testing.T) {
+		t.Setenv("INSTANCE_TYPE", "saas")
+		t.Setenv("RECOVERY_PORTAL_URL", "")
+		cfg, err := Load()
+		require.NoError(t, err)
+		assert.Equal(t, "https://concordvoice.chat/recovery", cfg.RecoveryPortalURL)
+	})
+
+	t.Run("self-hosted default is empty", func(t *testing.T) {
+		t.Setenv("INSTANCE_TYPE", "self-hosted")
+		t.Setenv("RECOVERY_PORTAL_URL", "")
+		cfg, err := Load()
+		require.NoError(t, err)
+		assert.Empty(t, cfg.RecoveryPortalURL)
+	})
+
+	t.Run("custom valid https URL is trimmed", func(t *testing.T) {
+		t.Setenv("INSTANCE_TYPE", "self-hosted")
+		t.Setenv("RECOVERY_PORTAL_URL", "  https://recovery.example.org/account  ")
+		cfg, err := Load()
+		require.NoError(t, err)
+		assert.Equal(t, "https://recovery.example.org/account", cfg.RecoveryPortalURL)
+	})
+
+	for name, raw := range map[string]string{ //nolint:gosec // negative test cases for rejected URL shapes
+		"http scheme":   "http://concordvoice.chat/recovery",
+		"javascript":    "javascript:alert(1)",
+		"missing host":  "https:///recovery",
+		"with query":    "https://concordvoice.chat/recovery?token=abc",
+		"force query":   "https://concordvoice.chat/recovery?",
+		"with fragment": "https://concordvoice.chat/recovery#section",
+		"with userinfo": "https://user@concordvoice.chat/recovery",
+		"malformed url": "https://[::1",
+	} {
+		t.Run("rejects "+name, func(t *testing.T) {
+			t.Setenv("INSTANCE_TYPE", "saas")
+			t.Setenv("RECOVERY_PORTAL_URL", raw)
+			_, err := Load()
+			require.ErrorContains(t, err, "RECOVERY_PORTAL_URL")
+
+			cfg := &Config{Environment: "development", RecoveryPortalURL: raw}
+			require.ErrorContains(t, cfg.validate(), "RECOVERY_PORTAL_URL")
+		})
+	}
 }
