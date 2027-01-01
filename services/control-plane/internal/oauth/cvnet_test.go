@@ -336,5 +336,167 @@ func TestIsAllowedRemoteIP_ExtendedReservedRanges(t *testing.T) {
 		ip := netip.MustParseAddr(raw).Unmap()
 		assert.False(t, isAllowedRemoteIP(ip, true), "must block %s", raw)
 	}
+	assert.False(t, isAllowedRemoteIP(netip.Addr{}, false))
 	assert.True(t, isAllowedRemoteIP(netip.MustParseAddr("2606:2800:220:1:248:1893:25c8:1946"), false))
+}
+
+func TestCVNetProvider_AccessorsCooldownSSRFAndInitiateWithBody(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	// Invalid issuer URL rejected.
+	_, err := NewCVNetProvider(CVNetConfig{Issuer: "://bad", ClientID: "c"})
+	require.Error(t, err)
+
+	// Test server with redirect + discovery.
+	var srv *httptest.Server
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/oidc/.well-known/openid-configuration", func(w http.ResponseWriter, _ *http.Request) {
+		issuer := srv.URL + "/api/v1/oidc"
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"issuer":                                issuer,
+			"authorization_endpoint":                srv.URL + "/oidc/authorize",
+			"token_endpoint":                        issuer + "/token",
+			"jwks_uri":                              issuer + "/jwks",
+			"id_token_signing_alg_values_supported": []string{"ES384"},
+		})
+	})
+	mux.HandleFunc("/api/v1/oidc/jwks", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(jose.JSONWebKeySet{})
+	})
+	mux.HandleFunc("/redir", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, srv.URL+"/api/v1/oidc/jwks", http.StatusFound)
+	})
+	srv = httptest.NewServer(mux)
+	defer srv.Close()
+
+	issuer := srv.URL + "/api/v1/oidc"
+	p, err := NewCVNetProvider(CVNetConfig{
+		Issuer:                 issuer,
+		ClientID:               "cvrp_acc",
+		AllowInsecureHTTPInDev: true,
+		AllowLoopbackInTest:    true,
+		HTTPClient:             srv.Client(),
+	})
+	require.NoError(t, err)
+	assert.Equal(t, CVNetProviderName, p.Name())
+	assert.Equal(t, issuer, p.Issuer())
+	assert.Equal(t, "cvrp_acc", p.ClientID())
+	assert.Contains(t, p.AuthorizationURL("s1", "n1", "c1"), issuer+"/authorize")
+
+	// Empty token/nonce rejected.
+	_, err = p.ValidateIDToken(context.Background(), "", "n")
+	require.Error(t, err)
+	_, err = p.ValidateIDToken(context.Background(), "t", "")
+	require.Error(t, err)
+
+	// SSRF-protected client with allowLoopback=true reaches httptest and refuses redirects.
+	ssrfClient := buildSSRFProtectedHTTPClient(true)
+	resp, err := ssrfClient.Get(srv.URL + "/redir")
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusFound, resp.StatusCode)
+	_ = resp.Body.Close()
+	_, err = ssrfClient.Get("http://nonexistent.invalid/test")
+	require.Error(t, err)
+
+	// Unreachable provider hits cooldown on second call.
+	downP, err := NewCVNetProvider(CVNetConfig{
+		Issuer:   "https://127.0.0.1:1/api/v1/oidc",
+		ClientID: "cvrp_down",
+		Cooldown: time.Hour,
+	})
+	require.NoError(t, err)
+	_, err = downP.ValidateIDToken(context.Background(), "tok", strings.Repeat("n", 43))
+	require.ErrorIs(t, err, ErrCVNetSSOUnavailable)
+	_, err = downP.Endpoints(context.Background())
+	require.ErrorIs(t, err, ErrCVNetSSOUnavailable)
+
+	// Bad jwks_uri scheme rejected during discovery.
+	var badSrv *httptest.Server
+	badMux := http.NewServeMux()
+	badMux.HandleFunc("/api/v1/oidc/.well-known/openid-configuration", func(w http.ResponseWriter, _ *http.Request) {
+		badIssuer := badSrv.URL + "/api/v1/oidc"
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"issuer":                 badIssuer,
+			"authorization_endpoint": badIssuer + "/authorize",
+			"token_endpoint":         badIssuer + "/token",
+			"jwks_uri":               "ftp://evil.example/jwks",
+		})
+	})
+	badSrv = httptest.NewServer(badMux)
+	defer badSrv.Close()
+	badP, err := NewCVNetProvider(CVNetConfig{
+		Issuer:                 badSrv.URL + "/api/v1/oidc",
+		ClientID:               "cvrp_bad",
+		AllowInsecureHTTPInDev: true,
+		AllowLoopbackInTest:    true,
+		HTTPClient:             badSrv.Client(),
+	})
+	require.NoError(t, err)
+	_, err = badP.Endpoints(context.Background())
+	require.ErrorIs(t, err, ErrCVNetSSOUnavailable)
+
+	// Handler.InitiateWithBody flows for cvnet.
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = rdb.Close() })
+
+	reg := NewRegistry()
+	reg.Register(p)
+	h := NewHandler(HandlerDeps{
+		Registry:    reg,
+		Redis:       rdb,
+		SelfHosted:  true,
+		EmailPolicy: config.EmailPolicyOptional,
+	})
+	r := gin.New()
+	r.POST("/initiate/:provider", h.InitiateWithBody)
+
+	binding := testClientBindingHeader(t)
+	doInit := func(body string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/initiate/cvnet", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(clientBindingHeader, binding)
+		r.ServeHTTP(w, req)
+		return w
+	}
+
+	// Bad redirect URI rejected.
+	w := doInit(`{"intent":"sign_in","redirect_uri":"http://localhost:43210/oauth/callback","code_challenge":"` + strings.Repeat("a", 43) + `"}`)
+	assert.Equal(t, http.StatusBadRequest, w.Code)
+
+	// Happy path with EmailPolicyOptional requests "openid email".
+	w = doInit(`{"intent":"sign_in","redirect_uri":"http://127.0.0.1:43210/oauth/callback","code_challenge":"` + strings.Repeat("a", 43) + `"}`)
+	require.Equal(t, http.StatusOK, w.Code)
+	assert.Contains(t, w.Body.String(), `"scope":"openid email"`)
+	assert.Contains(t, w.Body.String(), `"client_id":"cvrp_acc"`)
+
+	// Happy path with EmailPolicyDisabled requests "openid" only.
+	h.deps.EmailPolicy = config.EmailPolicyDisabled
+	w = doInit(`{"intent":"sign_in","redirect_uri":"http://127.0.0.1:43210/oauth/callback","code_challenge":"` + strings.Repeat("a", 43) + `"}`)
+	require.Equal(t, http.StatusOK, w.Code)
+	assert.Contains(t, w.Body.String(), `"scope":"openid"`)
+
+	// Unreachable provider returns 503.
+	downReg := NewRegistry()
+	downReg.Register(downP)
+	h.deps.Registry = downReg
+	w = doInit(`{"intent":"sign_in","redirect_uri":"http://127.0.0.1:43210/oauth/callback","code_challenge":"` + strings.Repeat("a", 43) + `"}`)
+	assert.Equal(t, http.StatusServiceUnavailable, w.Code)
+
+	// cvnetSessionUserInfo with unreachable provider returns 503.
+	rw := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rw)
+	_, ok := h.cvnetSessionUserInfo(context.Background(), c, downP, strings.Repeat("n", 43), "tok")
+	assert.False(t, ok)
+	assert.Equal(t, http.StatusServiceUnavailable, rw.Code)
+
+	// Closed miniredis on InitiateWithBody returns 500.
+	h.deps.Registry = reg
+	mr.Close()
+	w = doInit(`{"intent":"sign_in","redirect_uri":"http://127.0.0.1:43210/oauth/callback","code_challenge":"` + strings.Repeat("a", 43) + `"}`)
+	assert.Equal(t, http.StatusInternalServerError, w.Code)
 }

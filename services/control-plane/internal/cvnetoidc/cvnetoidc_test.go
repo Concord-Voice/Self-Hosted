@@ -120,6 +120,9 @@ func TestDerivePairwiseSubject_StableAndServiceScoped(t *testing.T) {
 
 func TestRedirectAndPKCEValidation(t *testing.T) {
 	assert.NoError(t, ValidateLoopbackRedirectStrict("http://127.0.0.1:43210/oauth/callback"))
+	assert.Error(t, ValidateLoopbackRedirectStrict(""))
+	assert.Error(t, ValidateLoopbackRedirectStrict("http://127.0.0.1:43210/oauth/callback\n"))
+	assert.Error(t, ValidateLoopbackRedirectStrict("://bad"))
 	assert.Error(t, ValidateLoopbackRedirectStrict("http://127.0.0.1/oauth/callback"))
 	assert.Error(t, ValidateLoopbackRedirectStrict("http://127.0.0.1:80/oauth/callback"))
 	assert.Error(t, ValidateLoopbackRedirectStrict("http://localhost:43210/oauth/callback"))
@@ -128,12 +131,16 @@ func TestRedirectAndPKCEValidation(t *testing.T) {
 	assert.Error(t, ValidateLoopbackRedirectStrict("http://127.0.0.1:43210/other"))
 
 	assert.NoError(t, ValidateExplicitRedirectURI("https://service.example/callback"))
+	assert.Error(t, ValidateExplicitRedirectURI("relative/path"))
 	assert.Error(t, ValidateExplicitRedirectURI("https://service.example/*"))
 	assert.Error(t, ValidateExplicitRedirectURI("http://service.example/callback"))
 	assert.Error(t, ValidateExplicitRedirectURI("https://service.example/../callback"))
+	assert.Error(t, ValidateClientRedirect(nil, "https://service.example/callback"))
+	assert.Error(t, ValidateClientRedirect(&Client{RedirectPolicy: "unknown"}, "https://service.example/callback"))
 
 	assert.NoError(t, ValidateServiceOriginMetadata("https://192.168.1.25:8443"))
 	assert.NoError(t, ValidateServiceOriginMetadata("http://nas.local:8080"))
+	assert.Error(t, ValidateServiceOriginMetadata("relative/origin"))
 	assert.Error(t, ValidateServiceOriginMetadata("https://user:pass@nas.local"))
 	assert.Error(t, ValidateServiceOriginMetadata("ftp://nas.local"))
 	assert.Error(t, ValidateDisplayName("bad\u202ename"))
@@ -143,6 +150,7 @@ func TestRedirectAndPKCEValidation(t *testing.T) {
 	challenge := base64.RawURLEncoding.EncodeToString(sum[:])
 	assert.True(t, ValidatePKCEChallenge(challenge))
 	assert.True(t, VerifyPKCEVerifier(verifier, challenge))
+	assert.False(t, VerifyPKCEVerifier("short", challenge))
 	assert.False(t, VerifyPKCEVerifier(strings.Repeat("b", 43), challenge))
 	assert.False(t, ValidatePKCEChallenge("too-short"))
 	assert.True(t, ValidateNonce(strings.Repeat("N", 43)))
@@ -165,6 +173,9 @@ func TestValidateRequestedScopes(t *testing.T) {
 	assert.False(t, ok)
 
 	_, ok = validateRequestedScopes("email", true)
+	assert.False(t, ok)
+
+	_, ok = validateRequestedScopes("", true)
 	assert.False(t, ok)
 }
 

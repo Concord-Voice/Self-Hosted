@@ -479,4 +479,82 @@ func TestHandlers_DiscoveryJWKSPreviewAuthorizeAndToken(t *testing.T) {
 	assert.Equal(t, "bob@cvnet.example", claims["email"])
 	assert.Equal(t, true, claims["email_verified"])
 	assert.True(t, strings.HasPrefix(mustStringField(t, claims, "sub"), "cvp1_"))
+
+	// Invalid JSON bodies rejected.
+	badJSON := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/authorize/preview", strings.NewReader("{bad"))
+	req.Header.Set("Content-Type", "application/json")
+	r.ServeHTTP(badJSON, req)
+	assert.Equal(t, http.StatusBadRequest, badJSON.Code)
+
+	badJSON = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/authorize", strings.NewReader("{bad"))
+	req.Header.Set("Content-Type", "application/json")
+	r.ServeHTTP(badJSON, req)
+	assert.Equal(t, http.StatusBadRequest, badJSON.Code)
+
+	// Unknown user on preview returns 401.
+	ghostR := newAuthedOIDCRouter(h, uuid.NewString(), sessionID)
+	assert.Equal(t, http.StatusUnauthorized, doJSONRequest(ghostR, http.MethodPost, "/authorize/preview", validPreview).Code)
+
+	// Client suspended after preview fails authorize with 400 invalid_client.
+	w = doJSONRequest(r, http.MethodPost, "/authorize/preview", validPreview)
+	require.Equal(t, http.StatusOK, w.Code)
+	var suspPreview map[string]any
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &suspPreview))
+	_, err = store.SetClientStatus(ctx, client.ClientID, ClientStatusSuspended, "maint")
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusBadRequest, doJSONRequest(r, http.MethodPost, "/authorize", map[string]any{
+		"consent_ticket": mustStringField(t, suspPreview, "consent_ticket"), "approved": true,
+	}).Code)
+	_, err = store.SetClientStatus(ctx, client.ClientID, ClientStatusActive, "")
+	require.NoError(t, err)
+
+	// Redirect policy switched after preview fails authorize with 400 invalid_request.
+	w = doJSONRequest(r, http.MethodPost, "/authorize/preview", validPreview)
+	require.Equal(t, http.StatusOK, w.Code)
+	var policyPreview map[string]any
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &policyPreview))
+	explicitPolicy := RedirectPolicyExplicit
+	_, err = store.UpdateClient(ctx, UpdateClientInput{
+		ClientID:            client.ClientID,
+		RedirectPolicy:      &explicitPolicy,
+		ReplaceRedirects:    true,
+		AllowedRedirectURIs: []string{"https://rp.example/cb"},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusBadRequest, doJSONRequest(r, http.MethodPost, "/authorize", map[string]any{
+		"consent_ticket": mustStringField(t, policyPreview, "consent_ticket"), "approved": true,
+	}).Code)
+}
+
+func TestHandlers_RedisUnavailablePaths(t *testing.T) {
+	db, mr, _, store, h := newTestOIDCEnv(t)
+	ctx := context.Background()
+	client, err := store.RegisterClient(ctx, RegisterClientInput{
+		PublicServiceID: uuid.New(),
+		DisplayName:     "Redis RP",
+		ServiceOrigin:   "https://rp-redis.example",
+		RedirectPolicy:  RedirectPolicyLoopbackOnly,
+		CreatedBy:       "test",
+	})
+	require.NoError(t, err)
+	userID := seedTestUser(t, db, "redis@cvnet.example", "redis_cvnet", true, false)
+	r := newAuthedOIDCRouter(h, userID, uuid.NewString())
+	_, challenge := makeTestPKCEPair()
+	mr.Close()
+
+	assert.Equal(t, http.StatusServiceUnavailable, doJSONRequest(r, http.MethodPost, "/authorize/preview", map[string]any{
+		"client_id":             client.ClientID,
+		"redirect_uri":          "http://127.0.0.1:43210/oauth/callback",
+		"response_type":         "code",
+		"scope":                 "openid",
+		"state":                 "s1",
+		"nonce":                 strings.Repeat("n", 43),
+		"code_challenge":        challenge,
+		"code_challenge_method": "S256",
+	}).Code)
+	assert.Equal(t, http.StatusServiceUnavailable, doJSONRequest(r, http.MethodPost, "/authorize", map[string]any{
+		"consent_ticket": "any-ticket", "approved": true,
+	}).Code)
 }

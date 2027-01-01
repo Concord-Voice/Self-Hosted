@@ -122,4 +122,22 @@ func TestLoadCVNetSSOConfig_Policy(t *testing.T) {
 		t.Setenv("CVNET_SSO_CLIENT_ID", "")
 		require.Error(t, loadCVNetSSOConfig(cfg))
 	})
+
+	t.Run("validates issuer and authorization endpoint URL edge cases", func(t *testing.T) {
+		require.Error(t, validateOIDCIssuerURL("", "production", true))
+		require.Error(t, validateOIDCIssuerURL("not-a-url", "production", true))
+		require.Error(t, validateEndpointURL("", "production"))
+		require.Error(t, validateEndpointURL("not-a-url", "production"))
+		require.Error(t, validateEndpointURL("https://app.example/oidc/authorize#frag", "production"))
+		require.Error(t, validateEndpointURL("http://app.example/oidc/authorize", "production"))
+		require.NoError(t, validateEndpointURL("http://127.0.0.1:3000/oidc/authorize", "development"))
+
+		t.Setenv("CVNET_OIDC_ISSUER_ENABLED", "true")
+		t.Setenv("CVNET_OIDC_ISSUER", "https://api.concordvoice.chat/api/v1/oidc")
+		t.Setenv("CVNET_OIDC_AUTHORIZATION_ENDPOINT", "https://app.example/oidc/authorize#frag")
+		t.Setenv("CVNET_OIDC_PAIRWISE_SECRET", testOIDCHex32A)
+		t.Setenv("CVNET_OIDC_KEY_ENCRYPTION_KEY", testOIDCHex32B)
+		cfg := &Config{InstanceType: "saas", Environment: "production"}
+		require.Error(t, loadCVNetOIDCIssuerConfig(cfg))
+	})
 }
