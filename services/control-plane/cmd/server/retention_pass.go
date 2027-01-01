@@ -8,7 +8,15 @@ import (
 	"time"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/admin"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/auth"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authorityclient/startup"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/channels"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/invites"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/media"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/members"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/mfa"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/opsmetrics"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/presence"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/sessions"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/users"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/voicecommand"
@@ -42,7 +50,21 @@ var retentionPasses = []*retentionPass{
 	{name: "retired images", sweep: media.SweepRetiredImages, overdue: media.OverdueRetiredImages},
 	{name: "audit records", sweep: admin.SweepExpiredAudit, overdue: admin.OverdueAudit},
 	{name: "retired voice commands", sweep: voicecommand.SweepRetired, overdue: voicecommand.OverdueCommands},
+	{name: "spent recovery proofs", sweep: auth.SweepSpentProofs, overdue: auth.OverdueProofs},
+	{name: "key requests of departed members", sweep: channels.SweepDepartedKeyRequests, overdue: channels.OverdueDepartedKeyRequests},
+	{name: "answered authority requests", sweep: startup.SweepAnswered, overdue: startup.OverdueRequests},
+	{name: "ended invites and transfers", sweep: invites.SweepEnded, overdue: invites.OverdueEnded},
+	{name: "passed member timeouts", sweep: members.SweepLapsedTimeouts, overdue: members.OverdueTimeouts},
+	{name: "operations metrics", sweep: opsmetrics.SweepExpired, overdue: opsmetrics.OverdueMetrics},
+	{name: "offline presence markers", sweep: presence.SweepOfflineFences, overdue: presence.OverdueOfflineFences},
+	// Other workers remove these. The pass only reports.
+	{name: "ended phone records", sweep: noSweep, overdue: mfa.OverduePhoneMFA},
+	{name: "expired activity history", sweep: noSweep, overdue: presence.OverdueHistory},
+	{name: "pending ownership transfers", sweep: noSweep, overdue: invites.OverdueTransfers},
+	{name: "pending presence clears", sweep: noSweep, overdue: presence.OverdueClears},
 }
+
+func noSweep(context.Context, *sql.DB) (int64, error) { return 0, nil }
 
 // run logs counts, ages and times only, never an identifier.
 func (p *retentionPass) run(ctx context.Context, db *sql.DB, log *logger.Logger) {

@@ -98,7 +98,11 @@ paths:
       tags:
         - Admin Metrics
       summary: Get one metric series
-      description: Returns a server-bounded UTC hourly series for one catalogued metric.
+      description: >-
+        Returns a server-bounded UTC hourly series for one catalogued metric.
+        Hourly aggregates are deleted eight days after their hour began. Raw
+        samples fill hours without an aggregate for 24 hours after sampling, so
+        an hour whose aggregation failed can be incomplete or missing.
       operationId: getAdminMetricsSeries
       parameters:
         - name: key

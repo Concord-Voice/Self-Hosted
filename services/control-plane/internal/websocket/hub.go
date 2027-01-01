@@ -2095,7 +2095,7 @@ func (h *Hub) handleUnregister(client *Client) {
 		h.transitionUserOffline(ctx, client.UserID, false)
 		if h.redis != nil {
 			// Auth inactivity needs this even for invisible users; member reads are owner-only.
-			if err := h.redis.Set(ctx, fmt.Sprintf("last_seen:%s", client.UserID), fmt.Sprintf("%d", now), 0).Err(); err != nil {
+			if err := h.redis.Set(ctx, fmt.Sprintf("last_seen:%s", client.UserID), fmt.Sprintf("%d", now), presence.LastSeenTTL).Err(); err != nil {
 				log.Printf("[hub] failed to persist last_seen for user %s: %v", sanitizeLogValue(client.UserID.String()), err)
 			}
 		}

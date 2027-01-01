@@ -30,7 +30,7 @@ belongs in it, and write it if the section has none. Do not edit the
 
 ## [Prerelease]
 
-The API description now lists every route that takes a code in the request body.
+The API description now lists every route that takes a code in the request body. More personal records on your server now have an end date: account recovery requests, old invites and friend codes, operations metrics, and the time of a last connection. The first cleanup runs within about an hour after the update, and deleted records do not come back.
 
 ### Added
 
@@ -41,6 +41,17 @@ The API description now lists every route that takes a code in the request body.
 ### Fixed
 
 - **API description:** `docs/api/openapi.yaml` now lists the three routes that take an invite or friend code in the request body, so that the code stays out of the URL: `POST /invites/preview`, `POST /friends/codes/preview` and `POST /friends/codes/claim`. (#114)
+
+### Security
+
+- **Presence:** The server no longer keeps the time you last went offline in its offline marker. The marker now ends within two hours. The cleanup log also reports expired activity history and pending presence clears that are late. (#881)
+- **Recovery:** The server now deletes account recovery requests, the encrypted keys and shares sent for them, and used operator recovery tokens within two hours of their deadline. Before, it kept them without a limit. (#882)
+- **Phone sign-in:** The hourly cleanup now removes every expired phone setup, proof and safety record in one pass. Before, it took at most 100 of each. The log now reports a count when any record is stored past its deadline. (#883)
+- **Encryption:** The server now deletes signed requests to the account authority 30 days after the answer. Before, it kept them for good, also after the account was deleted. It also deletes key requests that accounts left behind in a server or group they are no longer in. Wrapped keys are not affected. (#884)
+- **Servers:** Revoked, expired and used-up invites and friend codes, finished ownership transfers and passed timeouts are now deleted within about an hour. Before, the server kept them for good. A deleted code shows as not found. The code of a deleted server invite stays reserved for 45 days, so nobody else can take the old link. Active mutes and bans stay. (#885)
+- **Privacy:** The time an account was last connected now ends after 45 days. Before, Redis kept it for good, also after an account was erased. An hourly check gives an end to temporary Redis keys that lost theirs and removes the last keys of erased accounts. (#886)
+- **Host agent:** Revoking an administrator's key now also removes the name of the key from the host trust store. The host-agent runbook now says when the record of a retired key can be removed. (#887)
+- **Admin:** Raw operations metrics now end after 24 hours and hourly ones after eight days, also when metrics are turned off or the hourly summary fails. Before, they stayed in the database in those cases. The control-plane log reports a count when any are late. (#888)
 
 ## [1.0.1] - 2027-01-01
 

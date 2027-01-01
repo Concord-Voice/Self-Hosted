@@ -59,13 +59,11 @@ func TestLoginFamilyCleanupRunsLastWithOwnBudget(t *testing.T) {
 	ownership := func(ctx context.Context) {
 		ownershipCalls++
 		ownershipCtx = ctx
-		var refresh, stepUp, kept int
+		var refresh, stepUp int
 		require.NoError(t, db.QueryRowContext(ctx, `SELECT count(*) FROM refresh_tokens`).Scan(&refresh))
 		require.NoError(t, db.QueryRowContext(ctx, `SELECT count(*) FROM step_up_tokens`).Scan(&stepUp))
-		require.NoError(t, db.QueryRowContext(ctx, `SELECT count(*) FROM departed_server_member_sanctions`).Scan(&kept))
 		assert.Equal(t, 1, refresh, "both old refresh-token phases must precede ownership cleanup")
 		assert.Zero(t, stepUp, "step-up sweep must precede ownership cleanup")
-		assert.Zero(t, kept, "kept-timeout sweep must precede ownership cleanup")
 		exists, queryErr := rdb.Exists(ctx, key).Result()
 		require.NoError(t, queryErr)
 		assert.Zero(t, exists, "presence cleanup must precede ownership cleanup")
@@ -89,6 +87,9 @@ func TestLoginFamilyCleanupRunsLastWithOwnBudget(t *testing.T) {
 	}
 	runCleanupWithLoginFamilySweep(context.Background(), db, rdb, logger.NewWithWriter(&logs), ownership, cleanupTaskBudget, sweep)
 	assert.Equal(t, 1, sweepCalls)
+	var kept int
+	require.NoError(t, db.QueryRow(`SELECT count(*) FROM departed_server_member_sanctions`).Scan(&kept))
+	assert.Zero(t, kept, "the retention passes end a passed timeout, after the shared tasks")
 	assert.Contains(t, logs.String(), "incomplete=false")
 	assert.Contains(t, logs.String(), "failed=false")
 }

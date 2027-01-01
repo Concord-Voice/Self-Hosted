@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/config"
 )
@@ -45,10 +46,20 @@ func CleanupExpiredPhoneMFA(ctx context.Context, db *sql.DB, limit int) (PhoneMF
 	// and the stages share one time budget. Every stage runs even if another fails.
 	var result PhoneMFACleanupResult
 	var operationsErr, proofsErr, consentsErr, fencesErr error
-	result.ConsentReceipts, consentsErr = cleanupExpiredPhoneConsentReceipts(ctx, db, limit)
-	result.Operations, result.CandidateReceipts, operationsErr = cleanupExpiredPhoneOperations(ctx, db, limit)
-	result.RecoveryProofs, proofsErr = cleanupExpiredPhoneRecoveryProofs(ctx, db, limit)
-	result.DestinationFences, fencesErr = cleanupExpiredPhoneDestinationFences(ctx, db, limit)
+	result.ConsentReceipts, consentsErr = drainPhoneBatches(limit, func() (int64, error) {
+		return deleteExpiredPhoneConsentReceipts(ctx, db, limit)
+	})
+	result.Operations, operationsErr = drainPhoneBatches(limit, func() (int64, error) {
+		operations, receipts, err := cleanupExpiredPhoneOperations(ctx, db, limit)
+		result.CandidateReceipts += receipts
+		return operations, err
+	})
+	result.RecoveryProofs, proofsErr = drainPhoneBatches(limit, func() (int64, error) {
+		return cleanupExpiredPhoneRecoveryProofs(ctx, db, limit)
+	})
+	result.DestinationFences, fencesErr = drainPhoneBatches(limit, func() (int64, error) {
+		return cleanupExpiredPhoneDestinationFences(ctx, db, limit)
+	})
 	return result, errors.Join(operationsErr, proofsErr, consentsErr, fencesErr)
 }
 
@@ -170,11 +181,39 @@ func cleanupExpiredPhoneRecoveryProofs(ctx context.Context, db *sql.DB, limit in
 	return n, nil
 }
 
-// cleanupExpiredPhoneConsentReceipts repeats full batches until none is left or
-// the pass runs out of time: these rows hold numbers with a stated deadline.
-func cleanupExpiredPhoneConsentReceipts(ctx context.Context, db *sql.DB, limit int) (total int64, err error) {
+// overduePhoneSQL gives every phone record the deadline that its own cleanup
+// stage uses. A sign-in that a claim still protects ends with that claim.
+const overduePhoneSQL = `
+	SELECT count(*), COALESCE(extract(epoch FROM clock_timestamp() - min(ends_at)), 0) FROM (
+		SELECT GREATEST(o.expires_at, d.safe_reuse_after) AS ends_at
+		FROM phone_mfa_operations o
+		LEFT JOIN phone_mfa_destination_claims d ON o.factor_id IS NOT NULL
+			AND d.service_namespace = $1 AND d.destination_digest = o.destination_digest
+			AND d.owner_operation_id = o.operation_id AND d.owner_generation = o.provider_generation
+			AND ((o.purpose IN ('login','recovery_challenge','mfa_upgrade','secondary_mfa') AND o.state = 'pending'
+					AND o.dispatch_state IN ('completed','in_flight'))
+				OR (o.purpose IN ('login','mfa_upgrade','secondary_mfa') AND o.state = 'approved' AND o.dispatch_state = 'completed'))
+		UNION ALL SELECT expires_at FROM mfa_recovery_phone_proofs
+		UNION ALL SELECT safe_reuse_after FROM phone_mfa_destination_claims
+		UNION ALL SELECT e.retained_until FROM phone_mfa_consent_events e
+		WHERE NOT EXISTS (SELECT 1 FROM user_mfa_phone_factors f WHERE f.factor_id = e.factor_id AND f.enabled)
+	) records WHERE ends_at <= clock_timestamp()`
+
+// OverduePhoneMFA counts phone records that are stored past their own deadline,
+// and how late the oldest is.
+func OverduePhoneMFA(ctx context.Context, db *sql.DB) (count int64, oldest time.Duration, err error) {
+	var seconds float64
+	if err := db.QueryRowContext(ctx, overduePhoneSQL, phoneServiceNamespace).Scan(&count, &seconds); err != nil {
+		return 0, 0, fmt.Errorf("count overdue phone records: %w", err)
+	}
+	return count, time.Duration(seconds * float64(time.Second)), nil
+}
+
+// drainPhoneBatches repeats full batches until none is left or the pass runs out
+// of time. One batch an hour would let a surge outlive its stated deadline.
+func drainPhoneBatches(limit int, batch func() (int64, error)) (total int64, err error) {
 	for {
-		n, err := deleteExpiredPhoneConsentReceipts(ctx, db, limit)
+		n, err := batch()
 		total += n
 		if err != nil || n < int64(limit) {
 			return total, err

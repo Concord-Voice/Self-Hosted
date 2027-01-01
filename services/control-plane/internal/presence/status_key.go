@@ -45,6 +45,11 @@ const (
 // Do not reintroduce a local 120*time.Second, and do not give the sweeper its own.
 const StatusTTL = 120 * time.Second
 
+// LastSeenTTL limits how long the server keeps the time an account was last
+// connected (#886). It must stay above the 30 days after which a remembered
+// session ends for inactivity, because a missing value cannot end one.
+const LastSeenTTL = 45 * 24 * time.Hour
+
 // StatusRedisKey returns the Redis key holding one user's base presence status.
 func StatusRedisKey(userID uuid.UUID) string {
 	return fmt.Sprintf(statusRedisKeyFmt, userID)

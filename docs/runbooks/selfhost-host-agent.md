@@ -255,7 +255,8 @@ store with `concord-agent authorizer list`, `import`, and `revoke`. Import
 requires the exact SHA-256 printed for an admin's exported authorizer file.
 
 Revoke disables every listed credential for root actions, but retains its
-public key and highest authenticator counter as a tombstone. Admin login still
+public key and highest authenticator counter as a tombstone. It removes the
+name of the key. Admin login still
 checks that independent counter, so it cannot fall back to stale database-only
 trust. The store holds at most 64 active records; revoked records do not count
 toward that limit. A revoked record is never removed to make room, because its
@@ -263,8 +264,7 @@ counter keeps login clone detection working and stops a later import from
 bringing back an old count. The file itself is limited to 1 MiB. A write that
 would pass that limit is refused with `authorizer file size limit reached`,
 and the file stays as it was. Reaching it takes thousands of records; to clear
-it, host root removes revoked records from the file by hand and restarts the
-agent. To re-enable a revoked key, import the same administrator's export
+it, [remove the records of retired keys](#remove-the-record-of-a-retired-key). To re-enable a revoked key, import the same administrator's export
 again with `--reinstate`. Without that flag, an export that holds a revoked
 key is refused. A reinstated key keeps its saved counter. These are host-root
 recovery and administration operations; the control plane only receives a
@@ -290,6 +290,22 @@ It must reach the WebAuthn authorization prompt rather than report
 operation. While the Host Agent overlay is active, admin WebAuthn login also
 checks the imported credential's root-owned counter. If the Host Agent is
 unavailable, login fails closed rather than accepting a database-only result.
+
+#### Remove the record of a retired key
+
+Do this only when the key can never come back:
+
+1. The key is destroyed, or its administrator no longer exists.
+2. You [reset the enrollment](#resetting-an-administrator-with-host-agent-trust)
+   of that administrator, so the database no longer holds the key.
+3. That was more than 30 days ago, so no backup holds it. Also delete copies
+   that you keep elsewhere.
+4. You deleted every exported authorizer file with this key.
+
+A key that is still in the database can sign in again after its record is
+removed, because the record is what refuses a copy of it. No command removes a
+record. Host root deletes the entry from the file by hand and keeps the owner,
+the mode and valid JSON.
 
 #### One key per administrator
 
