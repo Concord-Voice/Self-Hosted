@@ -30,7 +30,9 @@ belongs in it, and write it if the section has none. Do not edit the
 
 ## [Prerelease]
 
-An authenticator app can now be replaced without turning MFA off, also with a backup code if the app is lost. Self-hosted servers now delete a submitted feedback screenshot 45 days after its submission. People who stay in a voice channel or call no longer lose their server connection for a moment when someone else leaves. Restoring a backup is safer around account erasure: a server that holds staged erasure records refuses a backup, restore or rebuild that would lose them, and an interrupted restore can be retried with another verified backup.
+## [1.0.0] - 2027-01-01
+
+This is the 1.0 release of the server behind Concord Voice, for people who want to run it on their own machine. Backups are now encrypted with a key that you keep off the server, and the server makes none after the update until you set that key up. Personal records are deleted sooner, so copy out what you still need and take a rollback point before you update.
 
 ### Added
 
