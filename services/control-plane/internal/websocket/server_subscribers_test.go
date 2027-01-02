@@ -198,3 +198,30 @@ func TestBroadcastChannelListToViewers_ChannelPermissionsUpdatedProjectsPerViewe
 	assert.False(t, nonViewerDecision.allowed)
 	assert.Empty(t, nonViewerDecision.data)
 }
+
+func TestServerSubscriberUserIDs_EdgeCases(t *testing.T) {
+	var nilHub *Hub
+	nilHub.recordServerSubUser(uuid.New(), uuid.New())
+	nilHub.unrecordServerSubUser(uuid.New(), uuid.New())
+	ids, ok := nilHub.ServerSubscriberUserIDs(uuid.New())
+	assert.False(t, ok)
+	assert.Nil(t, ids)
+
+	hub := &Hub{done: make(chan struct{})}
+	hub.recordServerSubUser(uuid.Nil, uuid.New())
+	hub.unrecordServerSubUser(uuid.Nil, uuid.New())
+	hub.unrecordServerSubUser(uuid.New(), uuid.New())
+
+	ids, ok = hub.ServerSubscriberUserIDs(uuid.Nil)
+	assert.False(t, ok)
+	assert.Nil(t, ids)
+
+	ids, ok = hub.ServerSubscriberUserIDs(uuid.New())
+	assert.True(t, ok)
+	assert.Nil(t, ids)
+
+	close(hub.done)
+	ids, ok = hub.ServerSubscriberUserIDs(uuid.New())
+	assert.False(t, ok)
+	assert.Nil(t, ids)
+}

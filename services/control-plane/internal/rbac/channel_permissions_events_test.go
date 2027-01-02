@@ -10,6 +10,7 @@ import (
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac/channelperm"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/websocket"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -45,7 +46,7 @@ func TestExpandChannelIDsWithLinkedChats(t *testing.T) {
 		linkedChatIDsLookup = func(_ context.Context, _ interface{ QueryContext(context.Context, string, ...any) (*sql.Rows, error) }, _ string, _ []string) ([]string, error) {
 			return nil, errors.New("db down")
 		}
-		h := &Handler{db: &sql.DB{}}
+		h := &Handler{db: &sql.DB{}, log: logger.New("test")}
 		got := h.expandChannelIDsWithLinkedChats(context.Background(), serverID, []string{ch1, ch2})
 		assert.Equal(t, []string{ch1, ch2}, got)
 	})
@@ -83,7 +84,7 @@ func TestAnnounceChannelPermissionsUpdated_AsyncExpandsDedupsAndRecovers(t *test
 		return true
 	}
 
-	h := &Handler{hub: &websocket.Hub{}, db: &sql.DB{}}
+	h := &Handler{hub: &websocket.Hub{}, db: &sql.DB{}, log: logger.New("test")}
 	h.AnnounceChannelPermissionsUpdated(context.Background(), serverID, []string{ch1, ch1, "bad-id", ch2})
 
 	select {
@@ -235,7 +236,7 @@ func TestCaptureConnectedChannelViewersTx(t *testing.T) {
 		serverSubscriberUserIDsLookup = func(_ *websocket.Hub, _ uuid.UUID) ([]string, bool) {
 			return nil, false
 		}
-		h := &Handler{hub: &websocket.Hub{}}
+		h := &Handler{hub: &websocket.Hub{}, log: logger.New("test")}
 		snap, err := h.CaptureConnectedChannelViewersTx(context.Background(), nil, serverID, []string{ch1})
 		assert.NoError(t, err)
 		assert.Empty(t, snap.before)
