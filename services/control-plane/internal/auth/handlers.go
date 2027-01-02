@@ -5170,6 +5170,11 @@ func recoveryPresenceOverrideResetOps(userID string) []recoveryTxOp {
 			[]interface{}{userID},
 			"Failed to reset presence override preferences",
 		},
+		{
+			`DELETE FROM connection_vaults WHERE user_id = $1`,
+			[]interface{}{userID},
+			"Failed to reset connection vault",
+		},
 	}
 }
 
