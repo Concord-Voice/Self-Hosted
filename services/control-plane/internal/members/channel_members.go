@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"net/http"
+	"slices"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/servertag"
 	"github.com/gin-gonic/gin"
@@ -58,6 +59,10 @@ func (h *Handler) ListChannelMembers(c *gin.Context) {
 	if err != nil {
 		h.log.Error("Failed to resolve channel viewers", "error", err, "server_id", serverID)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedFetchMembers})
+		return
+	}
+	if !slices.Contains(viewerIDs, userID) {
+		c.JSON(http.StatusNotFound, gin.H{"error": errMsgChannelNotFoundOrDenied})
 		return
 	}
 

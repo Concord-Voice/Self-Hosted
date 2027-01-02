@@ -268,3 +268,77 @@ func TestCompleteChannelAuthorityMutationWithRotations_NilHubNoop(t *testing.T) 
 		)
 	})
 }
+
+func TestCompleteChannelAuthorityMutationWithRotations_KeylessEmitsRevocationFrames(t *testing.T) {
+	serverID := uuid.NewString()
+	voiceChID := uuid.NewString()
+	linkedChatID := uuid.NewString()
+	lostUserID := uuid.NewString()
+	retainedUserID := uuid.NewString()
+	neverAuthUserID := uuid.NewString()
+
+	origSubs := serverSubscriberUserIDsLookup
+	origVisible := visibleChannelsLookup
+	origBroadcastUser := broadcastToUserFn
+	t.Cleanup(func() {
+		serverSubscriberUserIDsLookup = origSubs
+		visibleChannelsLookup = origVisible
+		broadcastToUserFn = origBroadcastUser
+	})
+
+	// Before mutation: lostUser and retainedUser can view both voice + linked chat; neverAuthUser cannot.
+	serverSubscriberUserIDsLookup = func(_ *websocket.Hub, _ uuid.UUID) ([]string, bool) {
+		return []string{lostUserID, retainedUserID, neverAuthUserID}, true
+	}
+	visibleChannelsLookup = func(_ context.Context, _ channelperm.Queryer, _ string, _, _ []string) (map[string][]string, error) {
+		return map[string][]string{
+			lostUserID:     {voiceChID, linkedChatID},
+			retainedUserID: {voiceChID, linkedChatID},
+		}, nil
+	}
+
+	h := &Handler{hub: &websocket.Hub{}, resolver: &Resolver{}}
+	snap, err := h.CaptureConnectedChannelViewersTx(context.Background(), nil, serverID, []string{voiceChID, linkedChatID})
+	require.NoError(t, err)
+
+	// After mutation: lostUser lost VIEW on both voice + linked chat; retainedUser kept both.
+	visibleChannelsLookup = func(_ context.Context, _ channelperm.Queryer, _ string, _, _ []string) (map[string][]string, error) {
+		return map[string][]string{
+			retainedUserID: {voiceChID, linkedChatID},
+		}, nil
+	}
+	deniedByChannel, err := h.MergeLostConnectedViewersTx(context.Background(), nil, serverID, snap, nil)
+	require.NoError(t, err)
+
+	type emittedFrame struct {
+		userID string
+		msg    websocket.OutgoingMessage
+	}
+	var frames []emittedFrame
+	broadcastToUserFn = func(_ *websocket.Hub, _ context.Context, userID uuid.UUID, msg websocket.OutgoingMessage) bool {
+		frames = append(frames, emittedFrame{userID: userID.String(), msg: msg})
+		return true
+	}
+
+	// Empty rotations (keyless / voice channel path) must still emit channel_access_revoked to lostUser only.
+	h.CompleteChannelAuthorityMutationWithRotations(
+		context.Background(),
+		serverID,
+		nil,
+		nil,
+		nil,
+		deniedByChannel,
+	)
+
+	require.Len(t, frames, 2)
+	revokedChannels := make([]string, 0, 2)
+	for _, f := range frames {
+		assert.Equal(t, lostUserID, f.userID)
+		assert.Equal(t, "channel_access_revoked", f.msg.Type)
+		assert.Equal(t, serverID, f.msg.Data["server_id"])
+		chID, ok := f.msg.Data["channel_id"].(string)
+		require.True(t, ok)
+		revokedChannels = append(revokedChannels, chID)
+	}
+	assert.ElementsMatch(t, []string{voiceChID, linkedChatID}, revokedChannels)
+}

@@ -20,6 +20,9 @@ var (
 	broadcastChannelListFn = func(hub *websocket.Hub, ctx context.Context, serverID uuid.UUID, event websocket.ChannelListEvent) bool {
 		return hub.BroadcastChannelListToViewers(ctx, serverID, event)
 	}
+	broadcastToUserFn = func(hub *websocket.Hub, ctx context.Context, userID uuid.UUID, msg websocket.OutgoingMessage) bool {
+		return hub.BroadcastToUserContext(ctx, userID, msg)
+	}
 )
 
 // AnnounceChannelPermissionsUpdated dispatches a viewer-projected

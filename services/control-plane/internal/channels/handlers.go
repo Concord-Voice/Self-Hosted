@@ -1793,6 +1793,7 @@ type syncedChannelMoveState struct {
 	candidates rbac.ChannelKeyCandidates
 	// locked is the channel row as this transaction locked it.
 	locked channelAuthorityState
+	connectedBefore rbac.ConnectedChannelViewers
 	// fenceIDs is the moved channel and, for a voice channel, its linked
 	// chat, locked together: the set the key fence captures and revokes
 	// (#467, D6).
@@ -1819,10 +1820,6 @@ func (h *Handler) moveSyncedChannelTx(ctx context.Context, tx *sql.Tx, request s
 	}
 	out.stripCause = rbac.StripCauseSyncedChannelMove
 	out.strips = state.deleted
-	connectedBefore, err := h.authority.CaptureConnectedChannelViewersTx(ctx, tx, request.serverID, state.fenceIDs)
-	if err != nil {
-		return err
-	}
 	// A synced move out of every category (group_id now NULL) deleted the
 	// rows and copies nothing.
 	if out.channel.GroupID != nil {
@@ -1840,7 +1837,7 @@ func (h *Handler) moveSyncedChannelTx(ctx context.Context, tx *sql.Tx, request s
 	if err != nil {
 		return err
 	}
-	out.deniedByChannel, err = h.authority.MergeLostConnectedViewersTx(ctx, tx, request.serverID, connectedBefore, out.deniedByChannel)
+	out.deniedByChannel, err = h.authority.MergeLostConnectedViewersTx(ctx, tx, request.serverID, state.connectedBefore, out.deniedByChannel)
 	return err
 }
 
@@ -1893,6 +1890,10 @@ func (h *Handler) prepareSyncedChannelMoveTx(ctx context.Context, tx *sql.Tx, re
 		return syncedChannelMoveState{}, err
 	}
 	state.candidates, err = rbac.CaptureChannelKeyCandidatesTx(ctx, tx, state.fenceIDs, maxChannelWrappedKeys)
+	if err != nil {
+		return syncedChannelMoveState{}, err
+	}
+	state.connectedBefore, err = h.authority.CaptureConnectedChannelViewersTx(ctx, tx, request.serverID, state.fenceIDs)
 	if err != nil {
 		return syncedChannelMoveState{}, err
 	}

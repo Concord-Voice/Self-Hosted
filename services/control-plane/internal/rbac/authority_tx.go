@@ -1235,7 +1235,7 @@ func (h *Handler) CompleteChannelAuthorityMutationWithRotations(
 			if err != nil {
 				continue
 			}
-			if !h.hub.BroadcastToUserContext(safeCtx, userUUID, websocket.OutgoingMessage{
+			if !broadcastToUserFn(h.hub, safeCtx, userUUID, websocket.OutgoingMessage{
 				Type: "channel_access_revoked",
 				Data: map[string]interface{}{
 					"channel_id": channelID,
