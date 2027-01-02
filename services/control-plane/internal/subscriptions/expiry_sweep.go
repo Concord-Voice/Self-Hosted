@@ -357,6 +357,13 @@ func (s *ExpirySweeper) resolveNewTier(ctx context.Context, tx *sql.Tx, userID u
 	return s.resolveTier(ctx, tx, userID.String())
 }
 
+// ServerExpiryDeps bundles the optional server-axis cache and notifier used
+// when detaching code-sourced bundle boost slots during expiry sweeps.
+type ServerExpiryDeps struct {
+	Cache    *entitlements.ServerCache
+	Notifier entitlements.ServerTierNotifier
+}
+
 // StartExpirySweepWorker launches a goroutine that runs the expiry sweep once at
 // startup (catching expiries that occurred while the process was down — the
 // across-restart idempotency requirement) and then on a fixed interval. It stops
@@ -370,7 +377,7 @@ func StartExpirySweepWorker(
 	notifier entitlements.SessionNotifier,
 	interval time.Duration,
 ) {
-	StartExpirySweepWorkerWithServer(ctx, db, log, cache, notifier, nil, nil, interval)
+	StartExpirySweepWorkerWithServer(ctx, db, log, cache, notifier, ServerExpiryDeps{}, interval)
 }
 
 // StartExpirySweepWorkerWithServer launches the subscription-expiry sweeper
@@ -382,13 +389,12 @@ func StartExpirySweepWorkerWithServer(
 	log *logger.Logger,
 	cache *entitlements.Cache,
 	notifier entitlements.SessionNotifier,
-	serverCache *entitlements.ServerCache,
-	serverNotifier entitlements.ServerTierNotifier,
+	serverDeps ServerExpiryDeps,
 	interval time.Duration,
 ) {
 	sweeper := NewExpirySweeper(db, log, cache, notifier)
-	if serverCache != nil || serverNotifier != nil {
-		sweeper.SetServerTierChanger(serverTierChangeAdapter{cache: serverCache, notifier: serverNotifier})
+	if serverDeps.Cache != nil || serverDeps.Notifier != nil {
+		sweeper.SetServerTierChanger(serverTierChangeAdapter{cache: serverDeps.Cache, notifier: serverDeps.Notifier})
 	}
 	ticker := time.NewTicker(interval)
 	go func() {

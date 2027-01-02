@@ -31,6 +31,11 @@ func (f *fakeSessionNotifier) BroadcastEntitlementsContext(context.Context, uuid
 	return true
 }
 
+func (f *fakeSessionNotifier) BroadcastServerTierChangedContext(context.Context, uuid.UUID, string, string) bool {
+	f.broadcasts++
+	return true
+}
+
 // TestBuildRedemptionHandler_Constructs verifies the wiring builds a non-nil
 // handler in both the admin-token-set and admin-token-empty configs (empty
 // disables the HTTP gen endpoint but must still construct the handler so the
@@ -71,4 +76,13 @@ func TestRedemptionTierNotifier_SatisfiesInterface(t *testing.T) {
 	notifier := &fakeSessionNotifier{}
 	var n redemption.Notifier = &redemptionTierNotifier{cache: nil, notifier: notifier}
 	require.NotNil(t, n)
+
+	log := logger.New("test")
+	serverCache := entitlements.NewServerCache(nil, nil)
+	require.NotNil(t, buildRedemptionHandler(nil, entitlements.NewCache(nil, nil), serverCache, notifier, nil, &config.Config{InstanceType: config.InstanceTypeSaaS}, log))
+	require.NotNil(t, buildRedemptionHandler(nil, entitlements.NewCache(nil, nil), serverCache, notifier, nil, &config.Config{InstanceType: config.InstanceTypeSelfHosted}, log))
+
+	sn := &redemptionServerTierNotifier{cache: nil, notifier: notifier, log: log}
+	sn.OnServerTierChange(context.Background(), uuid.New(), "groundspeed", "mach1")
+	require.Equal(t, 1, notifier.broadcasts)
 }

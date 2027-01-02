@@ -499,11 +499,11 @@ func TestExpirySweeper_SelfHostedSuppressesServerTierDowngradeNotification(t *te
 		RETURNING id`, userID, expiredAt).Scan(&subID))
 	require.NoError(t, ts.DB.QueryRow(`
 		INSERT INTO bundle_boost_slots (subscription_id, owner_user_id, tier, assigned_server_id, assigned_at)
-		VALUES ($1, $2, 'mach1', $3, NOW())
+		VALUES ($1, $2, 'mach2', $3, NOW())
 		RETURNING id`, subID, userID, serverID).Scan(&slotID))
 	_, err := ts.DB.Exec(`
 		INSERT INTO server_subscriptions (server_id, payer_user_id, tier, status, source, bundle_slot_id, current_period_start, current_period_end)
-		VALUES ($1, $2, 'mach1', 'active', 'bundle_slot', $3, NOW() - INTERVAL '60 days', $4)`, serverID, userID, slotID, expiredAt)
+		VALUES ($1, $2, 'mach2', 'active', 'bundle_slot', $3, NOW() - INTERVAL '60 days', $4)`, serverID, userID, slotID, expiredAt)
 	require.NoError(t, err)
 
 	cache := entitlements.NewCacheForInstance(ts.Redis, ts.DB, config.InstanceTypeSelfHosted)
@@ -521,4 +521,73 @@ func TestExpirySweeper_SelfHostedSuppressesServerTierDowngradeNotification(t *te
 	var assigned sql.NullString
 	require.NoError(t, ts.DB.QueryRow(`SELECT assigned_server_id FROM bundle_boost_slots WHERE id = $1`, slotID).Scan(&assigned))
 	assert.False(t, assigned.Valid)
+}
+
+type fakeServerTierNotifier struct {
+	mu    sync.Mutex
+	calls [][3]string
+}
+
+func (f *fakeServerTierNotifier) BroadcastServerTierChangedContext(_ context.Context, serverID uuid.UUID, oldTier, newTier string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, [3]string{serverID.String(), oldTier, newTier})
+	return true
+}
+
+func TestStartExpirySweepWorkerWithServer_DetachesSlotAndStartsVanityGrace(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	user := ts.CreateTestUser(t, "expiry_srv_worker")
+	userID := uuid.MustParse(user.ID)
+	var serverID uuid.UUID
+	require.NoError(t, ts.DB.QueryRow(`
+		INSERT INTO servers (name, owner_id)
+		VALUES ('Worker Boost Server', $1)
+		RETURNING id`, userID).Scan(&serverID))
+
+	expiredAt := time.Now().Add(-time.Hour)
+	var subID, slotID uuid.UUID
+	require.NoError(t, ts.DB.QueryRow(`
+		INSERT INTO subscriptions (user_id, tier, plan, status, source, current_period_end)
+		VALUES ($1, 'premium', 'hypersonic_mach1', 'active', 'code', $2)
+		RETURNING id`, userID, expiredAt).Scan(&subID))
+	require.NoError(t, ts.DB.QueryRow(`
+		INSERT INTO bundle_boost_slots (subscription_id, owner_user_id, tier, assigned_server_id, assigned_at)
+		VALUES ($1, $2, 'mach2', $3, NOW())
+		RETURNING id`, subID, userID, serverID).Scan(&slotID))
+	_, err := ts.DB.Exec(`
+		INSERT INTO server_subscriptions (server_id, payer_user_id, tier, status, source, bundle_slot_id, current_period_start, current_period_end)
+		VALUES ($1, $2, 'mach2', 'active', 'bundle_slot', $3, NOW() - INTERVAL '60 days', $4)`, serverID, userID, slotID, expiredAt)
+	require.NoError(t, err)
+	_, err = ts.DB.Exec(`
+		INSERT INTO server_vanity_invites (server_id, slug)
+		VALUES ($1, 'worker-boost-vanity')`, serverID)
+	require.NoError(t, err)
+
+	cache := entitlements.NewCache(ts.Redis, ts.DB)
+	srvCache := entitlements.NewServerCache(ts.Redis, ts.DB)
+	notifier := &fakeSessionNotifier{}
+	srvNotifier := &fakeServerTierNotifier{}
+
+	subscriptions.StartExpirySweepWorkerWithServer(ctx, ts.DB, logger.New("test"), cache, notifier, subscriptions.ServerExpiryDeps{
+		Cache:    srvCache,
+		Notifier: srvNotifier,
+	}, 20*time.Millisecond)
+
+	require.Eventually(t, func() bool {
+		return statusOf(t, ts.DB, subID) == "expired"
+	}, 2*time.Second, 20*time.Millisecond)
+
+	var graceSet bool
+	require.NoError(t, ts.DB.QueryRow(`SELECT grace_expires_at IS NOT NULL FROM server_vanity_invites WHERE server_id = $1`, serverID).Scan(&graceSet))
+	assert.True(t, graceSet, "vanity invite grace period must start after boost expiry")
+
+	require.Eventually(t, func() bool {
+		srvNotifier.mu.Lock()
+		defer srvNotifier.mu.Unlock()
+		return len(srvNotifier.calls) == 1 && srvNotifier.calls[0] == [3]string{serverID.String(), "mach2", "groundspeed"}
+	}, 2*time.Second, 20*time.Millisecond)
 }

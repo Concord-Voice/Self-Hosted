@@ -542,7 +542,7 @@ func runControlPlane() (runErr error) {
 	expiryEntCache := entitlements.NewCacheForInstance(redisClient, db, cfg.InstanceType)
 	expiryServerCache := entitlements.NewServerCacheForInstance(redisClient, db, cfg.InstanceType)
 	expiryNotifier := api.NewEntitlementNotifierWithNATS(hub, natsClient, cfg.JWTSecret, entitlementWatermark, log)
-	subscriptions.StartExpirySweepWorkerWithServer(cleanupCtx, db, log, expiryEntCache, expiryNotifier, expiryServerCache, expiryNotifier, subscriptions.DefaultExpirySweepInterval)
+	subscriptions.StartExpirySweepWorkerWithServer(cleanupCtx, db, log, expiryEntCache, expiryNotifier, subscriptions.ServerExpiryDeps{Cache: expiryServerCache, Notifier: expiryNotifier}, subscriptions.DefaultExpirySweepInterval)
 
 	// Reclaims object-store bytes staged by chunked attachment upload sessions
 	// that were never committed or cancelled (#2157 PR 2).

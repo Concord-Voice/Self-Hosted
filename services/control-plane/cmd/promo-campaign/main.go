@@ -396,6 +396,97 @@ func recordDeliveryOutcome(ctx context.Context, db *sql.DB, campaignID string, u
 	return nil
 }
 
+type deliveryBatch struct {
+	issuer       campaignIssuer
+	sender       grantSender
+	opts         campaignOptions
+	batchID      string
+	expiresAt    time.Time
+	planLabel    string
+	durLabel     string
+	expiresLabel string
+}
+
+func acquireCampaignLock(ctx context.Context, db *sql.DB, campaignID string) (ping func(context.Context) error, unlock func(), err error) {
+	lockConn, err := db.Conn(ctx)
+	if err != nil {
+		return nil, nil, fmt.Errorf("acquire lock connection: %w", err)
+	}
+	lockKey := "promo-campaign:" + campaignID
+	var locked bool
+	if err := lockConn.QueryRowContext(ctx, `SELECT pg_try_advisory_lock(hashtextextended($1, 0))`, lockKey).Scan(&locked); err != nil {
+		_ = lockConn.Close()
+		return nil, nil, fmt.Errorf("acquire campaign lock: %w", err)
+	}
+	if !locked {
+		_ = lockConn.Close()
+		return nil, nil, fmt.Errorf("campaign %q is already running", campaignID)
+	}
+	return lockConn.PingContext, func() {
+		_, _ = lockConn.ExecContext(context.Background(), `SELECT pg_advisory_unlock(hashtextextended($1, 0))`, lockKey)
+		_ = lockConn.Close()
+	}, nil
+}
+
+func waitRateLimit(ctx context.Context, lastSend time.Time, interval time.Duration) error {
+	if lastSend.IsZero() {
+		return nil
+	}
+	wait := interval - time.Since(lastSend)
+	if wait <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+type deliveryOutcome struct {
+	sent     int
+	failed   int
+	skipped  int
+	abortErr error
+}
+
+func deliverRecipient(ctx context.Context, db *sql.DB, b deliveryBatch, r recipient, out io.Writer) deliveryOutcome {
+	codeID, plaintext, skip, prepErr := prepareDeliveryTx(ctx, db, b.issuer, b.opts, b.batchID, b.expiresAt, r.id)
+	if prepErr != nil {
+		_, _ = fmt.Fprintf(out, "warning: delivery preparation failed for user_id=%s\n", r.id.String())
+		return deliveryOutcome{failed: 1}
+	}
+	if skip {
+		return deliveryOutcome{skipped: 1}
+	}
+
+	name := strings.TrimSpace(r.username)
+	if name == "" {
+		name = "there"
+	}
+	sendErr := b.sender.SendPromotionalGrant(r.email, email.PromotionalGrantParams{
+		Subject:       b.opts.Subject,
+		Username:      name,
+		Headline:      b.opts.Headline,
+		Message:       b.opts.Message,
+		PlanLabel:     b.planLabel,
+		DurationLabel: b.durLabel,
+		ExpiresLabel:  b.expiresLabel,
+		Code:          plaintext,
+	})
+	if recErr := recordDeliveryOutcome(ctx, db, b.opts.CampaignID, r.id, codeID, sendErr); recErr != nil {
+		_, _ = fmt.Fprintf(out, "warning: recording delivery outcome failed for user_id=%s email_sent=%t: %v\n", r.id.String(), sendErr == nil, recErr)
+		return deliveryOutcome{abortErr: fmt.Errorf("record delivery outcome for user_id=%s (email_sent=%t): %w", r.id.String(), sendErr == nil, recErr)}
+	}
+	if sendErr != nil {
+		return deliveryOutcome{failed: 1}
+	}
+	return deliveryOutcome{sent: 1}
+}
+
 func runCampaign(ctx context.Context, db *sql.DB, issuer campaignIssuer, sender grantSender, opts campaignOptions, out io.Writer) error {
 	batchID, expiresAt, onlyUser, err := validateOptions(opts)
 	if err != nil {
@@ -416,25 +507,11 @@ func runCampaign(ctx context.Context, db *sql.DB, issuer campaignIssuer, sender 
 		return nil
 	}
 
-	// Serialize campaign execution per campaign_id with a session-level
-	// advisory lock on a dedicated connection so overlapping runs cannot revoke
-	// a code mid-send or mint duplicate valid codes for first-time recipients.
-	lockConn, err := db.Conn(ctx)
+	pingLock, unlock, err := acquireCampaignLock(ctx, db, opts.CampaignID)
 	if err != nil {
-		return fmt.Errorf("acquire lock connection: %w", err)
+		return err
 	}
-	defer func() { _ = lockConn.Close() }()
-	lockKey := "promo-campaign:" + opts.CampaignID
-	var locked bool
-	if err := lockConn.QueryRowContext(ctx, `SELECT pg_try_advisory_lock(hashtextextended($1, 0))`, lockKey).Scan(&locked); err != nil {
-		return fmt.Errorf("acquire campaign lock: %w", err)
-	}
-	if !locked {
-		return fmt.Errorf("campaign %q is already running", opts.CampaignID)
-	}
-	defer func() {
-		_, _ = lockConn.ExecContext(context.Background(), `SELECT pg_advisory_unlock(hashtextextended($1, 0))`, lockKey)
-	}()
+	defer unlock()
 
 	pending, err := listPendingRecipients(ctx, db, opts.CampaignID, onlyUser, opts.Limit)
 	if err != nil {
@@ -444,63 +521,35 @@ func runCampaign(ctx context.Context, db *sql.DB, issuer campaignIssuer, sender 
 	if interval <= 0 {
 		interval = time.Millisecond
 	}
+	batch := deliveryBatch{
+		issuer:       issuer,
+		sender:       sender,
+		opts:         opts,
+		batchID:      batchID,
+		expiresAt:    expiresAt,
+		planLabel:    planDisplayLabel(opts.Plan),
+		durLabel:     durationLabel(opts.Days),
+		expiresLabel: expiresAt.UTC().Format("January 2, 2006"),
+	}
+
 	var lastSend time.Time
-	expiresLabel := expiresAt.UTC().Format("January 2, 2006")
-	planLabel := planDisplayLabel(opts.Plan)
-	durLabel := durationLabel(opts.Days)
-
 	for _, r := range pending {
-		if !lastSend.IsZero() {
-			if wait := interval - time.Since(lastSend); wait > 0 {
-				timer := time.NewTimer(wait)
-				select {
-				case <-ctx.Done():
-					timer.Stop()
-					return ctx.Err()
-				case <-timer.C:
-				}
-			}
+		if err := waitRateLimit(ctx, lastSend, interval); err != nil {
+			return err
 		}
-
-		if err := lockConn.PingContext(ctx); err != nil {
+		if err := pingLock(ctx); err != nil {
 			return fmt.Errorf("campaign lock connection lost: %w", err)
 		}
-
-		codeID, plaintext, skip, err := prepareDeliveryTx(ctx, db, issuer, opts, batchID, expiresAt, r.id)
-		if err != nil {
-			summary.Failed++
-			_, _ = fmt.Fprintf(out, "warning: delivery preparation failed for user_id=%s\n", r.id.String())
-			continue
+		res := deliverRecipient(ctx, db, batch, r, out)
+		if res.abortErr != nil {
+			return res.abortErr
 		}
-		if skip {
-			summary.Skipped++
-			continue
+		if res.sent > 0 || res.failed > 0 {
+			lastSend = time.Now()
 		}
-
-		name := strings.TrimSpace(r.username)
-		if name == "" {
-			name = "there"
-		}
-		sendErr := sender.SendPromotionalGrant(r.email, email.PromotionalGrantParams{
-			Subject:       opts.Subject,
-			Username:      name,
-			Headline:      opts.Headline,
-			Message:       opts.Message,
-			PlanLabel:     planLabel,
-			DurationLabel: durLabel,
-			ExpiresLabel:  expiresLabel,
-			Code:          plaintext,
-		})
-		lastSend = time.Now()
-		if err := recordDeliveryOutcome(ctx, db, opts.CampaignID, r.id, codeID, sendErr); err != nil {
-			_, _ = fmt.Fprintf(out, "warning: recording delivery outcome failed for user_id=%s email_sent=%t: %v\n", r.id.String(), sendErr == nil, err)
-			return fmt.Errorf("record delivery outcome for user_id=%s (email_sent=%t): %w", r.id.String(), sendErr == nil, err)
-		}
-		if sendErr != nil {
-			summary.Failed++
-		} else {
-			summary.Sent++
-		}
+		summary.Sent += res.sent
+		summary.Failed += res.failed
+		summary.Skipped += res.skipped
 	}
 
 	_, _ = fmt.Fprintf(out, "eligible=%d sent=%d failed=%d skipped=%d\n",

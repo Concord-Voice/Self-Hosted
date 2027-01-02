@@ -8,6 +8,7 @@ import (
 	"flag"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
@@ -262,6 +263,72 @@ func TestClassifySendErrorAndLabels(t *testing.T) {
 
 	assert.Equal(t, "1 day", durationLabel(1))
 	assert.Equal(t, "60 days", durationLabel(60))
+}
+
+func TestRunCampaign_LimitAndBlankUsername(t *testing.T) {
+	db, cleanup := testhelpers.SetupTestDB(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	_ = seedUser(t, db, "blank1@example.com", "   ", true, false)
+	_ = seedUser(t, db, "blank2@example.com", "second", true, false)
+
+	issuer := redemption.NewIssuer(db, redemption.NewCatalog(), redemption.NewDBAuditSink())
+	sender := &fakeGrantSender{}
+	opts := defaultOpts("camp-limit", true)
+	opts.Limit = 1
+	var out bytes.Buffer
+	require.NoError(t, runCampaign(ctx, db, issuer, sender, opts, &out))
+	require.Len(t, sender.sent, 1)
+	assert.Equal(t, "there", sender.sent[0].params.Username)
+}
+
+func TestWaitRateLimit(t *testing.T) {
+	require.NoError(t, waitRateLimit(context.Background(), time.Time{}, 50*time.Millisecond))
+	require.NoError(t, waitRateLimit(context.Background(), time.Now().Add(-time.Second), 10*time.Millisecond))
+	require.NoError(t, waitRateLimit(context.Background(), time.Now(), 5*time.Millisecond))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	err := waitRateLimit(ctx, time.Now(), time.Second)
+	require.ErrorIs(t, err, context.Canceled)
+}
+
+type failingIssuer struct{ err error }
+
+func (f failingIssuer) IssueTx(context.Context, *sql.Tx, redemption.IssueSpec) ([]redemption.IssuedCode, error) {
+	return nil, f.err
+}
+
+type deletingSender struct {
+	db         *sql.DB
+	campaignID string
+	userID     uuid.UUID
+}
+
+func (d deletingSender) SendPromotionalGrant(string, email.PromotionalGrantParams) error {
+	_, _ = d.db.Exec(`DELETE FROM promo_campaign_deliveries WHERE campaign_id = $1 AND user_id = $2`, d.campaignID, d.userID)
+	return nil
+}
+
+func TestRunCampaign_IssuerFailureContinuesAndOutcomeWriteFailureAborts(t *testing.T) {
+	db, cleanup := testhelpers.SetupTestDB(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	u := seedUser(t, db, "errpath@example.com", "erruser", true, false)
+	sender := &fakeGrantSender{}
+	var out bytes.Buffer
+	require.NoError(t, runCampaign(ctx, db, failingIssuer{err: errors.New("mint boom")}, sender, defaultOpts("camp-mint-fail", true), &out))
+	assert.Contains(t, out.String(), "delivery preparation failed")
+	assert.Contains(t, out.String(), "failed=1")
+
+	issuer := redemption.NewIssuer(db, redemption.NewCatalog(), redemption.NewDBAuditSink())
+	var abortOut bytes.Buffer
+	err := runCampaign(ctx, db, issuer, deletingSender{db: db, campaignID: "camp-abort", userID: u}, defaultOpts("camp-abort", true), &abortOut)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "record delivery outcome")
+	assert.Contains(t, abortOut.String(), "recording delivery outcome failed")
 }
 
 func TestRunCampaign_AdvisoryLockRejectsOverlap(t *testing.T) {
