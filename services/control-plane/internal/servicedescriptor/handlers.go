@@ -123,6 +123,7 @@ type CapabilitiesInfo struct {
 	VanityInvitesSupported          bool   `json:"vanityInvitesSupported"`
 	AirspaceSupported               bool   `json:"airspaceSupported"`
 	LinkPreviewPolicySync           bool   `json:"linkPreviewPolicySync"`
+	ConnectionVaultSync             bool   `json:"connectionVaultSync"`
 	ActivityHistorySupported        *bool  `json:"activityHistorySupported,omitempty"`
 }
 
@@ -240,6 +241,7 @@ func (h *Handler) GetDescriptor(c *gin.Context) {
 			VanityInvitesSupported:          true,
 			AirspaceSupported:               true,
 			LinkPreviewPolicySync:           true,
+			ConnectionVaultSync:             !selfHosted,
 			ActivityHistorySupported:        activityHistorySupported(h.cfg),
 		},
 		Media: MediaInfo{

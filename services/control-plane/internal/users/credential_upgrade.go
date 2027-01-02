@@ -246,6 +246,9 @@ func (h *Handler) executeCredentialUpgrade(ctx context.Context, userID uuid.UUID
 	if err := rotateLinkPreviewPolicy(ctx, tx, userID, u.domains, versions); err != nil {
 		return nil, err
 	}
+	if err := rotateConnectionVault(ctx, tx, userID, u.domains, versions); err != nil {
+		return nil, err
+	}
 	if err := accountguard.KeepPasswordAgeTx(ctx, tx, userID, func() error {
 		return splitcredential.WriteTx(ctx, tx, userID, splitcredential.Change{
 			Descriptor: u.descriptor, AccountKeyGeneration: accountKey, PasswordHash: u.passwordHash,

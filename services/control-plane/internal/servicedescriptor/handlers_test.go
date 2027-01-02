@@ -85,6 +85,7 @@ func TestGetDescriptor_SelfHosted(t *testing.T) {
 	assert.True(t, resp.Capabilities.ChunkedAttachmentUpload)
 	assert.Equal(t, []int{2, 3}, resp.Capabilities.AttachmentEnvelopeVersions)
 	assert.True(t, resp.Capabilities.MFAEnforcedDangerousActions)
+	assert.False(t, resp.Capabilities.ConnectionVaultSync)
 	assert.Equal(t, "https://media.example.com", resp.Media.SignalingURL)
 }
 
@@ -103,6 +104,7 @@ func TestGetDescriptor_SaaSPinsDisplayNameAndAllowsOAuth(t *testing.T) {
 
 	var resp servicedescriptor.Response
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	assert.True(t, resp.Capabilities.ConnectionVaultSync)
 	assert.Equal(t, "Concord Voice", resp.Service.DisplayName)
 	assert.Equal(t, "dev", resp.Service.Version)
 	assert.Equal(t, []string{"google", "apple"}, resp.Auth.OAuthProviders)
