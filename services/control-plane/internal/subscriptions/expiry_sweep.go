@@ -3,6 +3,7 @@ package subscriptions
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"time"
 
@@ -49,15 +50,31 @@ func (a tierChangeAdapter) OnTierChangeVersioned(ctx context.Context, userID uui
 	return entitlements.OnTierChangeVersioned(ctx, a.cache, a.notifier, userID, oldTier, newTier, changeVersion)
 }
 
+// ServerTierChanger runs post-commit server cache invalidation and WebSocket
+// broadcast when a code-sourced boost slot detaches on subscription expiry.
+type ServerTierChanger interface {
+	OnServerTierChange(ctx context.Context, serverID uuid.UUID, oldTier, newTier string) error
+}
+
+type serverTierChangeAdapter struct {
+	cache    *entitlements.ServerCache
+	notifier entitlements.ServerTierNotifier
+}
+
+func (a serverTierChangeAdapter) OnServerTierChange(ctx context.Context, serverID uuid.UUID, oldTier, newTier string) error {
+	return entitlements.OnServerTierChange(ctx, a.cache, a.notifier, serverID, oldTier, newTier)
+}
+
 // ExpirySweeper flips lapsed subscriptions to a terminal 'expired' status and
 // fires the tier-change convergence point so a downgrade actually reaches the
 // client. When wired with a NATS-backed SessionNotifier, OnTierChangeVersioned
 // fans out the versioned notification across every control-plane replica and
 // media-plane node after the DB transaction commits.
 type ExpirySweeper struct {
-	db      *sql.DB
-	log     *logger.Logger
-	changer TierChanger
+	db            *sql.DB
+	log           *logger.Logger
+	changer       TierChanger
+	serverChanger ServerTierChanger
 	// selfHosted mirrors entitlements.Cache's deployment-mode seam. On a
 	// self-hosted instance every user resolves to the maximal tier, so the
 	// post-flip tier MUST short-circuit to premium exactly as Cache.GetTier does;
@@ -67,6 +84,12 @@ type ExpirySweeper struct {
 	// resolveTier reads the post-flip tier with its error kept. It is
 	// entitlements.ResolveTierChecked; tests replace it to fail the read.
 	resolveTier func(ctx context.Context, q entitlements.Querier, userID string) (string, error)
+}
+
+// SetServerTierChanger wires post-commit server tier invalidation/broadcast for
+// code-sourced bundle boost slots detached during expiry.
+func (s *ExpirySweeper) SetServerTierChanger(c ServerTierChanger) {
+	s.serverChanger = c
 }
 
 // NewExpirySweeper binds the sweeper to the shared entitlement Cache (for
@@ -180,6 +203,39 @@ func (s *ExpirySweeper) expireOne(ctx context.Context, e expiredSubscription) er
 		return fmt.Errorf("lock user for expiry: %w", err)
 	}
 
+	// Inspect any bundled boost slot belonging to this subscription while
+	// holding the user lock. If assigned, lock the server row FOR SHARE before
+	// mutating subscriptions/server_subscriptions to preserve canonical
+	// users -> servers lock order.
+	var (
+		slotID           uuid.UUID
+		assignedServerID uuid.NullUUID
+		hasSlot          bool
+		oldServerTier    string
+		newServerTier    string
+	)
+	slotErr := tx.QueryRowContext(ctx, `
+		SELECT id, assigned_server_id
+		  FROM bundle_boost_slots
+		 WHERE subscription_id = $1`, e.id).Scan(&slotID, &assignedServerID)
+	switch {
+	case errors.Is(slotErr, sql.ErrNoRows):
+		hasSlot = false
+	case slotErr != nil:
+		return fmt.Errorf("read bundle boost slot for expiry: %w", slotErr)
+	default:
+		hasSlot = true
+	}
+	if hasSlot && assignedServerID.Valid {
+		if _, err := tx.ExecContext(ctx, `SELECT 1 FROM servers WHERE id = $1 FOR SHARE`, assignedServerID.UUID); err != nil {
+			return fmt.Errorf("lock boosted server for expiry: %w", err)
+		}
+		oldServerTier, err = entitlements.ResolveServerTierCheckedTx(ctx, tx, assignedServerID.UUID.String())
+		if err != nil {
+			return fmt.Errorf("resolve boosted server tier before expiry: %w", err)
+		}
+	}
+
 	// Conditionally flip ONLY if still live AND still past period end. The status
 	// predicate makes this idempotent (a concurrent sweep or restart that already
 	// expired the row updates 0 rows). The current_period_end re-check, now under
@@ -203,6 +259,13 @@ func (s *ExpirySweeper) expireOne(ctx context.Context, e expiredSubscription) er
 	if n == 0 {
 		// Concurrent extend/flip won under the lock — nothing to expire or notify.
 		return nil
+	}
+
+	if hasSlot && assignedServerID.Valid {
+		newServerTier, err = detachExpiredBoostSlotTx(ctx, tx, slotID, assignedServerID.UUID, oldServerTier)
+		if err != nil {
+			return err
+		}
 	}
 
 	// Resolve the post-expiry tier (normally free; premium under the self-hosted
@@ -232,7 +295,49 @@ func (s *ExpirySweeper) expireOne(ctx context.Context, e expiredSubscription) er
 		// Commit already succeeded; log and continue so subsequent rows still sweep.
 		s.log.Warn("subscriptions: post-commit tier change notify failed", "error", notifyErr)
 	}
+	if !s.selfHosted && s.serverChanger != nil && hasSlot && assignedServerID.Valid && oldServerTier != newServerTier {
+		if err := s.serverChanger.OnServerTierChange(ctx, assignedServerID.UUID, oldServerTier, newServerTier); err != nil {
+			s.log.Warn("subscriptions: post-commit server tier change notify failed", "error", err)
+		}
+	}
 	return nil
+}
+
+func detachExpiredBoostSlotTx(ctx context.Context, tx *sql.Tx, slotID, serverID uuid.UUID, oldServerTier string) (string, error) {
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE bundle_boost_slots
+		   SET assigned_server_id = NULL,
+		       requested_by_user_id = NULL,
+		       updated_at = NOW()
+		 WHERE id = $1`, slotID); err != nil {
+		return "", fmt.Errorf("clear expired bundle boost slot: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE server_subscriptions
+		   SET server_id = NULL,
+		       status = 'canceled',
+		       updated_at = NOW()
+		 WHERE bundle_slot_id = $1
+		   AND source = 'bundle_slot'
+		   AND status <> 'canceled'`, slotID); err != nil {
+		return "", fmt.Errorf("cancel expired bundle server subscription: %w", err)
+	}
+	newServerTier, err := entitlements.ResolveServerTierCheckedTx(ctx, tx, serverID.String())
+	if err != nil {
+		return "", fmt.Errorf("resolve boosted server tier after expiry: %w", err)
+	}
+	if entitlements.ForServer(oldServerTier).AllowVanityInvite && !entitlements.ForServer(newServerTier).AllowVanityInvite {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE server_vanity_invites
+			   SET grace_expires_at = NOW() + INTERVAL '30 days',
+			       updated_at = NOW()
+			 WHERE server_id = $1
+			   AND slug IS NOT NULL
+			   AND grace_expires_at IS NULL`, serverID); err != nil {
+			return "", fmt.Errorf("start vanity grace after boost expiry: %w", err)
+		}
+	}
+	return newServerTier, nil
 }
 
 // resolveNewTier returns the tier the user holds AFTER the expiring row was
@@ -252,6 +357,13 @@ func (s *ExpirySweeper) resolveNewTier(ctx context.Context, tx *sql.Tx, userID u
 	return s.resolveTier(ctx, tx, userID.String())
 }
 
+// ServerExpiryDeps bundles the optional server-axis cache and notifier used
+// when detaching code-sourced bundle boost slots during expiry sweeps.
+type ServerExpiryDeps struct {
+	Cache    *entitlements.ServerCache
+	Notifier entitlements.ServerTierNotifier
+}
+
 // StartExpirySweepWorker launches a goroutine that runs the expiry sweep once at
 // startup (catching expiries that occurred while the process was down — the
 // across-restart idempotency requirement) and then on a fixed interval. It stops
@@ -265,7 +377,25 @@ func StartExpirySweepWorker(
 	notifier entitlements.SessionNotifier,
 	interval time.Duration,
 ) {
+	StartExpirySweepWorkerWithServer(ctx, db, log, cache, notifier, ServerExpiryDeps{}, interval)
+}
+
+// StartExpirySweepWorkerWithServer launches the subscription-expiry sweeper
+// with optional server-axis cache invalidation and broadcast for code-sourced
+// bundle boost slots detached during expiry.
+func StartExpirySweepWorkerWithServer(
+	ctx context.Context,
+	db *sql.DB,
+	log *logger.Logger,
+	cache *entitlements.Cache,
+	notifier entitlements.SessionNotifier,
+	serverDeps ServerExpiryDeps,
+	interval time.Duration,
+) {
 	sweeper := NewExpirySweeper(db, log, cache, notifier)
+	if serverDeps.Cache != nil || serverDeps.Notifier != nil {
+		sweeper.SetServerTierChanger(serverTierChangeAdapter{cache: serverDeps.Cache, notifier: serverDeps.Notifier})
+	}
 	ticker := time.NewTicker(interval)
 	go func() {
 		defer ticker.Stop()

@@ -1789,7 +1789,7 @@ func NewRouter(
 	// Started after the last erasure setter above, so a resumed job runs with
 	// the same wiring as the request's own run.
 	go accountService.RunErasureWorker(lifecycleCtx, users.ErasureWorkerInterval)
-	redemptionHandler := buildRedemptionHandler(db, entCache, redemptionEntNotifier, billingSvc, cfg, log)
+	redemptionHandler := buildRedemptionHandler(db, entCache, serverEntCache, redemptionEntNotifier, billingSvc, cfg, log)
 
 	// DM-block convergence is pure SQL and must run on every Block-serving
 	// replica, including self-hosted deployments without NATS.
@@ -3018,6 +3018,20 @@ func NewRouter(
 				userRoutes.PUT("/me/link-preview-policy",
 					middleware.RateLimitByUser(redis, 10, 1*time.Minute),
 					usersHandler.UpdateLinkPreviewPolicy,
+				)
+
+				// Encrypted CVNet connection descriptor vault (opt-in, SaaS-only — Desktop#91)
+				userRoutes.GET("/me/connection-vault",
+					middleware.RateLimitByUser(redis, 30, 1*time.Minute),
+					usersHandler.GetConnectionVault,
+				)
+				userRoutes.PUT("/me/connection-vault",
+					middleware.RateLimitByUser(redis, 10, 1*time.Minute),
+					usersHandler.UpdateConnectionVault,
+				)
+				userRoutes.DELETE("/me/connection-vault",
+					middleware.RateLimitByUser(redis, 10, 1*time.Minute),
+					usersHandler.DeleteConnectionVault,
 				)
 
 				// Encrypted saved GIFs (cross-device sync)

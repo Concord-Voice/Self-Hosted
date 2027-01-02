@@ -76,3 +76,48 @@ func TestQuoteCredit_UnknownPlan(t *testing.T) {
 	_, err := NewService(Deps{}).QuoteCredit(redemption.CreditRequest{SubscribedPlan: PlanSupersonic, Interval: "week", CodePlan: PlanSupersonic, Months: 1})
 	require.ErrorIs(t, err, errUnknownPlan)
 }
+
+func TestCodeCreditAmount_DaysHypersonicMach1(t *testing.T) {
+	// Different plan (supersonic subscribed, 60-day hypersonic_mach1 code) -> $23.98 face value.
+	amt, matched, err := codeCreditAmount(redemption.CreditRequest{
+		SubscribedPlan: PlanSupersonic,
+		Interval:       "month",
+		CodePlan:       redemption.PlanHypersonicMach1,
+		Days:           60,
+	})
+	require.NoError(t, err)
+	assert.False(t, matched)
+	assert.Equal(t, int64(2398), amt)
+
+	// Same plan monthly -> exact 2 monthly renewals.
+	amt, matched, err = codeCreditAmount(redemption.CreditRequest{
+		SubscribedPlan: PlanHypersonicMach1,
+		Interval:       "month",
+		CodePlan:       redemption.PlanHypersonicMach1,
+		Days:           60,
+	})
+	require.NoError(t, err)
+	assert.True(t, matched)
+	assert.Equal(t, int64(2398), amt)
+
+	// Same plan yearly (13189 cents/yr) -> ceil(60*13189 / 360).
+	amt, matched, err = codeCreditAmount(redemption.CreditRequest{
+		SubscribedPlan: PlanHypersonicMach1,
+		Interval:       "year",
+		CodePlan:       redemption.PlanHypersonicMach1,
+		Days:           60,
+	})
+	require.NoError(t, err)
+	assert.True(t, matched)
+	assert.Equal(t, int64((60*13189+359)/360), amt)
+
+	// QuoteCredit description uses day(s).
+	res, err := NewService(Deps{}).QuoteCredit(redemption.CreditRequest{
+		SubscribedPlan: PlanHypersonicMach1,
+		Interval:       "month",
+		CodePlan:       redemption.PlanHypersonicMach1,
+		Days:           60,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "Concord code credit: 60 day(s) of hypersonic_mach1", res.StripeDescription)
+}

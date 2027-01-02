@@ -1,0 +1,1 @@
+-- No-op: constraint validation cannot be undone; 000311/000312 down drops the FKs.

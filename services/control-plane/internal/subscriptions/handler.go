@@ -89,6 +89,7 @@ type StripeDTO struct {
 // CodeDTO describes the user's live code-sourced row.
 type CodeDTO struct {
 	CurrentPeriodEnd *string `json:"current_period_end"` // null: never lapses
+	Plan             *string `json:"plan,omitempty"`
 }
 
 // freeDefault is returned when there is no live subscription row. A failed
@@ -258,7 +259,10 @@ func (h *Handler) buildStatus(rows []liveRow, seats seatRead, grace *GraceDTO) S
 		case sourceSeat:
 		default:
 			if dto.Code == nil {
-				dto.Code = &CodeDTO{CurrentPeriodEnd: nullTimeString(live[i].periodEnd)}
+				dto.Code = &CodeDTO{
+					CurrentPeriodEnd: nullTimeString(live[i].periodEnd),
+					Plan:             nullStringPtr(live[i].plan),
+				}
 			}
 		}
 	}

@@ -274,12 +274,11 @@ func (s *Service) detachBoostSlotTx(ctx context.Context, tx *sql.Tx, slotID uuid
 
 const (
 	loadCallerBoostSlotSQL = `
-		SELECT b.id, b.subscription_id, s.stripe_subscription_id, b.owner_user_id, b.tier,
+		SELECT b.id, b.subscription_id, COALESCE(s.stripe_subscription_id, s.id::text), b.owner_user_id, b.tier,
 		       b.assigned_server_id, b.assigned_at, b.cooldown_until, s.current_period_end, s.status
 		FROM bundle_boost_slots b
 		JOIN subscriptions s ON s.id = b.subscription_id
 		WHERE b.owner_user_id = $1
-		  AND s.source = 'stripe'
 		  AND s.tier = 'premium'
 		  AND s.plan IN (
 			'hypersonic_mach1', 'hypersonic_mach2', 'hypersonic_mach3',
@@ -289,17 +288,22 @@ const (
 			'squadron12_mach1', 'squadron12_mach2', 'squadron12_mach3'
 		  )
 		  AND s.status IN ('active', 'trialing', 'past_due')
-		  AND s.current_period_end > NOW() - INTERVAL '6 hours'
-		ORDER BY s.current_period_end DESC, s.created_at DESC, s.id
+		  AND (
+			(s.source = 'stripe' AND s.current_period_end > NOW() - INTERVAL '6 hours')
+			OR (s.source = 'code' AND s.current_period_end IS NOT NULL AND s.current_period_end > NOW())
+		  )
+		ORDER BY CASE WHEN s.source = 'stripe' THEN 0 ELSE 1 END,
+		         s.current_period_end DESC,
+		         s.created_at DESC,
+		         s.id
 		LIMIT 1`
 
 	lockCallerBoostSlotSQL = `
-		SELECT b.id, b.subscription_id, s.stripe_subscription_id, b.owner_user_id, b.tier,
+		SELECT b.id, b.subscription_id, COALESCE(s.stripe_subscription_id, s.id::text), b.owner_user_id, b.tier,
 		       b.assigned_server_id, b.assigned_at, b.cooldown_until, s.current_period_end, s.status
 		FROM bundle_boost_slots b
 		JOIN subscriptions s ON s.id = b.subscription_id
 		WHERE b.id = $1 AND b.owner_user_id = $2
-		  AND s.source = 'stripe'
 		  AND s.tier = 'premium'
 		  AND s.plan IN (
 			'hypersonic_mach1', 'hypersonic_mach2', 'hypersonic_mach3',
@@ -309,7 +313,10 @@ const (
 			'squadron12_mach1', 'squadron12_mach2', 'squadron12_mach3'
 		  )
 		  AND s.status IN ('active', 'trialing', 'past_due')
-		  AND s.current_period_end > NOW() - INTERVAL '6 hours'
+		  AND (
+			(s.source = 'stripe' AND s.current_period_end > NOW() - INTERVAL '6 hours')
+			OR (s.source = 'code' AND s.current_period_end IS NOT NULL AND s.current_period_end > NOW())
+		  )
 		FOR UPDATE OF b`
 )
 

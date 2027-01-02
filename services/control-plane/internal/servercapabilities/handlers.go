@@ -182,6 +182,9 @@ type FeaturesInfo struct {
 	// LinkPreviewPolicySync means this server supports the independent policy
 	// record and password-rotation guard as one complete contract.
 	LinkPreviewPolicySync bool `json:"linkPreviewPolicySync"`
+	// ConnectionVaultSync means this CVNet (SaaS) server supports the opt-in
+	// encrypted connection descriptor vault and atomic password-rotation guard.
+	ConnectionVaultSync bool `json:"connectionVaultSync"`
 	// Whether custom vanity invite links (Mach 2+) are supported on this build.
 	// Always true; NOT omitempty, matching sibling feature capability booleans.
 	VanityInvitesSupported bool `json:"vanityInvitesSupported"`
@@ -321,6 +324,7 @@ func (h *Handler) GetCapabilities(c *gin.Context) {
 			MFAEnforcedDangerousActions:     h.mfaEnforcedDangerousActions,
 			ServerTagsSupported:             true,
 			LinkPreviewPolicySync:           true,
+			ConnectionVaultSync:             !selfHosted,
 			VanityInvitesSupported:          true,
 			AirspaceSupported:               true,
 			ContentReportingSupported:       !selfHosted && h.contentReportingSupported,

@@ -1,10 +1,14 @@
 package accountrecovery
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -1181,5 +1185,614 @@ func TestIntegrationSweepRunsInBatchesAndSkipsLockedAccounts(t *testing.T) {
 	stop()
 	if err := SweepExpired(canceled, db); !errors.Is(err, context.Canceled) {
 		t.Fatalf("SweepExpired(canceled) = %v", err)
+	}
+}
+
+func TestIntegrationInRecoverySurvivesSnapshotExpiryAndSweep(t *testing.T) {
+	db, cleanup := dbtest.SetupTestDB(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	userID, emailAddr := insertTestUser(t, db)
+	changedEmail := "attacker-" + emailAddr
+
+	tx := mustBeginTx(ctx, t, db)
+	openRes, err := OpenRecoveryWindowTx(ctx, tx, OpenWindowInput{
+		UserID:              userID,
+		TriggerKind:         TriggerEmailChange,
+		NewPrimaryEmail:     changedEmail,
+		NewPrimaryEmailNorm: changedEmail,
+	})
+	if err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("OpenRecoveryWindowTx: %v", err)
+	}
+	mustCommit(t, tx)
+
+	var lastCode string
+	hmacKey := sha256.Sum256([]byte("integration-recovery-hmac"))
+	h := NewPortalHandler(PortalHandlerDeps{
+		DB:      db,
+		HMACKey: hmacKey[:],
+		DescriptorLookup: func(_ context.Context, _ string, snap *SnapshotRow) (any, error) {
+			if snap == nil {
+				return "synthetic", nil
+			}
+			return "real", nil
+		},
+		VerifyOldPassword: func(_ context.Context, _ SnapshotData, oldPassword string) bool {
+			return oldPassword == "correct-old-password"
+		},
+		VerifyPreChangeMFA: func(_ context.Context, _ *sql.Tx, _ SnapshotRow, method, code string) (bool, error) {
+			return method == "totp" && code == "123456", nil
+		},
+		SendChannelCode: func(_ context.Context, _ CrucibleChannel, _ SnapshotData, code string) error {
+			lastCode = code
+			return nil
+		},
+		RemediateEmail: func(_ context.Context, _ *sql.Tx, _ string, _ SnapshotData, _, _ bool) error {
+			return nil
+		},
+		RemediatePassword: func(_ context.Context, _ *sql.Tx, _ RemediatePasswordInput) (string, error) {
+			return "00000000000000000000000000000002", nil
+		},
+	})
+
+	postJSON := func(handler func(http.ResponseWriter, *http.Request), path string, body map[string]any, portalTok, deviceTok string) *httptest.ResponseRecorder {
+		t.Helper()
+		b, err := json.Marshal(body)
+		if err != nil {
+			t.Fatalf("marshal %s: %v", path, err)
+		}
+		req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(b))
+		req.Header.Set("Content-Type", "application/json")
+		if portalTok != "" {
+			req.Header.Set(PortalSessionHeaderName, portalTok)
+		}
+		if deviceTok != "" {
+			req.Header.Set(DeviceCredentialHeaderName, deviceTok)
+		}
+		rec := httptest.NewRecorder()
+		handler(rec, req)
+		return rec
+	}
+
+	// Step 1: Enter in_recovery through the portal handler.
+	rec := postJSON(h.ContainmentConfirm, "/api/v1/auth/recovery/portal/containment/confirm", map[string]any{
+		"email":        emailAddr,
+		"old_password": "correct-old-password",
+		"mfa_method":   "totp",
+		"mfa_code":     "123456",
+		"reason":       "unauthorized_email_change",
+	}, "", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("initial ContainmentConfirm status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+	}
+	var confirmResp struct {
+		PortalSessionToken string `json:"portal_session_token"`
+		DeviceToken        string `json:"device_token"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &confirmResp); err != nil {
+		t.Fatalf("decode confirmResp: %v", err)
+	}
+	if confirmResp.PortalSessionToken == "" || confirmResp.DeviceToken == "" {
+		t.Fatalf("expected non-empty portal/device tokens, got %+v", confirmResp)
+	}
+
+	// Pass the 24-hour snapshot expiry while the account remains in in_recovery.
+	if _, err := db.ExecContext(ctx, `
+		UPDATE account_recovery_snapshots
+		SET created_at = NOW() - INTERVAL '25 hours',
+		    expires_at = NOW() - INTERVAL '1 minute'
+		WHERE id = $1`, openRes.SnapshotID); err != nil {
+		t.Fatalf("backdate snapshot: %v", err)
+	}
+
+	// SweepExpired must keep the unconsumed snapshot and its portal session intact.
+	if err := SweepExpired(ctx, db); err != nil {
+		t.Fatalf("SweepExpired while in_recovery: %v", err)
+	}
+
+	var count int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM account_recovery_snapshots WHERE id = $1`, openRes.SnapshotID).Scan(&count); err != nil {
+		t.Fatalf("count snapshot: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("snapshot deleted while account is in_recovery (count=%d, want 1)", count)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM recovery_portal_sessions WHERE snapshot_id = $1`, openRes.SnapshotID).Scan(&count); err != nil {
+		t.Fatalf("count portal sessions: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("portal session cascade-deleted while account is in_recovery (count=%d, want 1)", count)
+	}
+	var state string
+	var containmentSnapID sql.NullString
+	if err := db.QueryRowContext(ctx, `
+		SELECT state, containment_snapshot_id
+		FROM account_recovery_states
+		WHERE user_id = $1`, userID).Scan(&state, &containmentSnapID); err != nil {
+		t.Fatalf("query recovery state: %v", err)
+	}
+	if state != string(StateInRecovery) || !containmentSnapID.Valid || containmentSnapID.String != openRes.SnapshotID {
+		t.Fatalf("state=%q containment_snapshot_id=%v, want %q / %q", state, containmentSnapID, StateInRecovery, openRes.SnapshotID)
+	}
+
+	// Re-enter the portal via ContainmentDescriptor and ContainmentConfirm.
+	rec = postJSON(h.ContainmentDescriptor, "/api/v1/auth/recovery/portal/containment/descriptor", map[string]any{
+		"email": emailAddr,
+	}, "", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("ContainmentDescriptor status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+	}
+	var descResp struct {
+		Descriptor string `json:"descriptor"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &descResp); err != nil {
+		t.Fatalf("decode descResp: %v", err)
+	}
+	if descResp.Descriptor != "real" {
+		t.Fatalf("ContainmentDescriptor returned %q, want %q (expired snapshot not loaded during in_recovery)", descResp.Descriptor, "real")
+	}
+
+	rec = postJSON(h.ContainmentConfirm, "/api/v1/auth/recovery/portal/containment/confirm", map[string]any{
+		"email":        emailAddr,
+		"old_password": "correct-old-password",
+		"mfa_method":   "totp",
+		"mfa_code":     "123456",
+		"reason":       "reenter_after_expiry",
+	}, "", confirmResp.DeviceToken)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("re-entry ContainmentConfirm status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+	}
+	var reentryResp struct {
+		PortalSessionToken string `json:"portal_session_token"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &reentryResp); err != nil {
+		t.Fatalf("decode reentryResp: %v", err)
+	}
+	portalTok := reentryResp.PortalSessionToken
+	deviceTok := confirmResp.DeviceToken
+
+	// Complete Crucible (exercises LoadEarliestActiveSnapshotTx).
+	rec = postJSON(h.CrucibleSendCode, "/api/v1/auth/recovery/portal/crucible/send-code", map[string]any{
+		"channel": string(CrucibleChannelPrimaryEmail),
+	}, portalTok, deviceTok)
+	if rec.Code != http.StatusOK || lastCode == "" {
+		t.Fatalf("CrucibleSendCode status = %d, code=%q; body=%s", rec.Code, lastCode, rec.Body.String())
+	}
+
+	rec = postJSON(h.CrucibleVerify, "/api/v1/auth/recovery/portal/crucible/verify", map[string]any{
+		"channel": string(CrucibleChannelPrimaryEmail),
+		"code":    lastCode,
+	}, portalTok, deviceTok)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("CrucibleVerify(primary_email) status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+	}
+
+	rec = postJSON(h.CrucibleVerify, "/api/v1/auth/recovery/portal/crucible/verify", map[string]any{
+		"channel":      string(CrucibleChannelOldPassword),
+		"old_password": "correct-old-password",
+	}, portalTok, deviceTok)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("CrucibleVerify(old_password) status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+	}
+	var verifyResp struct {
+		CruciblePassed bool `json:"crucible_passed"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &verifyResp); err != nil {
+		t.Fatalf("decode verifyResp: %v", err)
+	}
+	if !verifyResp.CruciblePassed {
+		t.Fatalf("expected crucible_passed=true, body=%s", rec.Body.String())
+	}
+
+	// Remediation summary, email, password, and completion.
+	sumReq := httptest.NewRequest(http.MethodGet, "/api/v1/auth/recovery/portal/remediation/summary", nil)
+	sumReq.Header.Set(PortalSessionHeaderName, portalTok)
+	sumReq.Header.Set(DeviceCredentialHeaderName, deviceTok)
+	sumRec := httptest.NewRecorder()
+	h.RemediationSummary(sumRec, sumReq)
+	if sumRec.Code != http.StatusOK {
+		t.Fatalf("RemediationSummary status = %d, want 200; body=%s", sumRec.Code, sumRec.Body.String())
+	}
+
+	rec = postJSON(h.RemediationEmail, "/api/v1/auth/recovery/portal/remediation/email", map[string]any{
+		"restore_primary": true,
+	}, portalTok, deviceTok)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("RemediationEmail status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+	}
+
+	rec = postJSON(h.RemediationPassword, "/api/v1/auth/recovery/portal/remediation/password", map[string]any{
+		"new_password": "new-strong-password-123",
+	}, portalTok, deviceTok)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("RemediationPassword status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+	}
+
+	rec = postJSON(h.CompleteRecovery, "/api/v1/auth/recovery/portal/complete", map[string]any{
+		"affirm_reviewed_items":    true,
+		"affirm_sessions_reviewed": true,
+	}, portalTok, deviceTok)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("CompleteRecovery status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+	}
+
+	// State must now be post_recovery and the expired snapshot must be marked consumed.
+	var consumedAt sql.NullTime
+	if err := db.QueryRowContext(ctx, `SELECT state FROM account_recovery_states WHERE user_id = $1`, userID).Scan(&state); err != nil {
+		t.Fatalf("query final state: %v", err)
+	}
+	if state != string(StatePostRecovery) {
+		t.Fatalf("final state = %q, want %q", state, StatePostRecovery)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT consumed_at FROM account_recovery_snapshots WHERE id = $1`, openRes.SnapshotID).Scan(&consumedAt); err != nil {
+		t.Fatalf("query consumed_at: %v", err)
+	}
+	if !consumedAt.Valid {
+		t.Fatal("expected snapshot consumed_at to be set after CompleteRecovery")
+	}
+
+	// Once recovery completes, SweepExpired must delete the expired consumed snapshot and cascade child rows.
+	if err := SweepExpired(ctx, db); err != nil {
+		t.Fatalf("SweepExpired after completion: %v", err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM account_recovery_snapshots WHERE id = $1`, openRes.SnapshotID).Scan(&count); err != nil {
+		t.Fatalf("count snapshot post-sweep: %v", err)
+	}
+	if count != 0 {
+		t.Fatalf("expected consumed expired snapshot to be swept after completion, count=%d", count)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM recovery_portal_sessions WHERE snapshot_id = $1`, openRes.SnapshotID).Scan(&count); err != nil {
+		t.Fatalf("count portal sessions post-sweep: %v", err)
+	}
+	if count != 0 {
+		t.Fatalf("expected portal sessions to cascade delete post-sweep, count=%d", count)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM account_recovery_crucible_challenges WHERE snapshot_id = $1`, openRes.SnapshotID).Scan(&count); err != nil {
+		t.Fatalf("count crucible challenges post-sweep: %v", err)
+	}
+	if count != 0 {
+		t.Fatalf("expected crucible challenges to cascade delete post-sweep, count=%d", count)
+	}
+}
+
+func TestIntegrationSnapshotExpiryUnchangedOutsideInRecovery(t *testing.T) {
+	db, cleanup := dbtest.SetupTestDB(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	openAndExpire := func(t *testing.T) (userID, emailAddr, snapID string) {
+		t.Helper()
+		userID, emailAddr = insertTestUser(t, db)
+		tx := mustBeginTx(ctx, t, db)
+		res, err := OpenRecoveryWindowTx(ctx, tx, OpenWindowInput{
+			UserID:              userID,
+			TriggerKind:         TriggerEmailChange,
+			NewPrimaryEmail:     "new-" + emailAddr,
+			NewPrimaryEmailNorm: "new-" + emailAddr,
+		})
+		if err != nil {
+			_ = tx.Rollback()
+			t.Fatalf("OpenRecoveryWindowTx: %v", err)
+		}
+		mustCommit(t, tx)
+		if _, err := db.ExecContext(ctx, `
+			UPDATE account_recovery_snapshots
+			SET created_at = NOW() - INTERVAL '25 hours',
+			    expires_at = NOW() - INTERVAL '1 minute'
+			WHERE id = $1`, res.SnapshotID); err != nil {
+			t.Fatalf("expire snapshot: %v", err)
+		}
+		return userID, emailAddr, res.SnapshotID
+	}
+
+	assertRejectedAndSwept := func(t *testing.T, label, userID, emailAddr, snapID string) {
+		t.Helper()
+		tx := mustBeginTx(ctx, t, db)
+		if _, err := LoadEarliestActiveSnapshotTx(ctx, tx, userID); !errors.Is(err, ErrSnapshotNotFound) {
+			_ = tx.Rollback()
+			t.Fatalf("%s: LoadEarliestActiveSnapshotTx err = %v, want ErrSnapshotNotFound", label, err)
+		}
+		if _, _, found, err := LoadActiveSnapshotByOldEmailTx(ctx, tx, emailAddr); err != nil || found {
+			_ = tx.Rollback()
+			t.Fatalf("%s: LoadActiveSnapshotByOldEmailTx = (found=%v, err=%v), want (false, nil)", label, found, err)
+		}
+		mustCommit(t, tx)
+
+		if err := SweepExpired(ctx, db); err != nil {
+			t.Fatalf("%s: SweepExpired: %v", label, err)
+		}
+		var count int
+		if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM account_recovery_snapshots WHERE id = $1`, snapID).Scan(&count); err != nil {
+			t.Fatalf("%s: count snapshot: %v", label, err)
+		}
+		if count != 0 {
+			t.Fatalf("%s: expected expired snapshot to be swept, count=%d", label, count)
+		}
+	}
+
+	t.Run("recovery_eligible", func(t *testing.T) {
+		userID, emailAddr, snapID := openAndExpire(t)
+		assertRejectedAndSwept(t, "recovery_eligible", userID, emailAddr, snapID)
+	})
+
+	t.Run("none", func(t *testing.T) {
+		userID, emailAddr, snapID := openAndExpire(t)
+		if _, err := db.ExecContext(ctx, `
+			UPDATE account_recovery_states
+			SET state = 'none', eligible_opened_at = NULL, eligible_expires_at = NULL, active_snapshot_id = NULL
+			WHERE user_id = $1`, userID); err != nil {
+			t.Fatalf("set state none: %v", err)
+		}
+		assertRejectedAndSwept(t, "none", userID, emailAddr, snapID)
+	})
+
+	t.Run("post_recovery", func(t *testing.T) {
+		userID, emailAddr, snapID := openAndExpire(t)
+		if _, err := db.ExecContext(ctx, `
+			UPDATE account_recovery_states
+			SET state = 'post_recovery', eligible_opened_at = NULL, eligible_expires_at = NULL,
+			    active_snapshot_id = NULL, post_recovery_until = NOW() + INTERVAL '72 hours'
+			WHERE user_id = $1`, userID); err != nil {
+			t.Fatalf("set state post_recovery: %v", err)
+		}
+		assertRejectedAndSwept(t, "post_recovery", userID, emailAddr, snapID)
+	})
+
+	t.Run("orphan_snapshot_without_state_row", func(t *testing.T) {
+		userID, emailAddr, snapID := openAndExpire(t)
+		if _, err := db.ExecContext(ctx, `DELETE FROM account_recovery_states WHERE user_id = $1`, userID); err != nil {
+			t.Fatalf("delete state row: %v", err)
+		}
+		assertRejectedAndSwept(t, "orphan", userID, emailAddr, snapID)
+	})
+}
+
+func TestIntegrationInRecoverySweepsConsumedAndDoesNotResurrectStalePriorSnapshot(t *testing.T) {
+	db, cleanup := dbtest.SetupTestDB(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	userID, emailAddr := insertTestUser(t, db)
+	staleEmail := "stale-" + emailAddr
+	activeEmail := "active-" + emailAddr
+
+	// Open prior snapshot S1 and let it expire before a second window opens.
+	tx := mustBeginTx(ctx, t, db)
+	s1, err := OpenRecoveryWindowTx(ctx, tx, OpenWindowInput{
+		UserID:              userID,
+		TriggerKind:         TriggerEmailChange,
+		NewPrimaryEmail:     staleEmail,
+		NewPrimaryEmailNorm: staleEmail,
+	})
+	if err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("OpenRecoveryWindowTx(S1): %v", err)
+	}
+	mustCommit(t, tx)
+
+	if _, err := db.ExecContext(ctx, `
+		UPDATE account_recovery_snapshots
+		SET created_at = NOW() - INTERVAL '48 hours',
+		    expires_at = NOW() - INTERVAL '24 hours'
+		WHERE id = $1`, s1.SnapshotID); err != nil {
+		t.Fatalf("expire S1: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `
+		UPDATE account_recovery_states
+		SET state = 'none', eligible_opened_at = NULL, eligible_expires_at = NULL, active_snapshot_id = NULL
+		WHERE user_id = $1`, userID); err != nil {
+		t.Fatalf("reset state to none: %v", err)
+	}
+
+	// Open a fresh window S2 (before SweepExpired has removed S1) and enter in_recovery.
+	tx = mustBeginTx(ctx, t, db)
+	s2, err := OpenRecoveryWindowTx(ctx, tx, OpenWindowInput{
+		UserID:              userID,
+		TriggerKind:         TriggerEmailChange,
+		NewPrimaryEmail:     activeEmail,
+		NewPrimaryEmailNorm: activeEmail,
+	})
+	if err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("OpenRecoveryWindowTx(S2): %v", err)
+	}
+	deviceHash := sha256.Sum256([]byte("stale-test-device"))
+	if _, err := EnterInRecoveryTx(ctx, tx, EnterInRecoveryInput{
+		UserID:               userID,
+		SnapshotID:           s2.SnapshotID,
+		DeviceCredentialHash: deviceHash[:],
+		RequiredChannels:     []CrucibleChannel{CrucibleChannelPrimaryEmail},
+	}); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("EnterInRecoveryTx(S2): %v", err)
+	}
+	mustCommit(t, tx)
+
+	// S1 must be marked consumed immediately on initial in_recovery entry.
+	var s1Consumed sql.NullTime
+	if err := db.QueryRowContext(ctx, `SELECT consumed_at FROM account_recovery_snapshots WHERE id = $1`, s1.SnapshotID).Scan(&s1Consumed); err != nil {
+		t.Fatalf("query S1 consumed_at: %v", err)
+	}
+	if !s1Consumed.Valid {
+		t.Fatal("expected stale expired prior snapshot S1 to be consumed on initial in_recovery entry")
+	}
+
+	// Load queries must return S2, never S1.
+	tx = mustBeginTx(ctx, t, db)
+	earliest, err := LoadEarliestActiveSnapshotTx(ctx, tx, userID)
+	if err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("LoadEarliestActiveSnapshotTx: %v", err)
+	}
+	if earliest.ID != s2.SnapshotID {
+		_ = tx.Rollback()
+		t.Fatalf("LoadEarliestActiveSnapshotTx returned %s, want S2=%s", earliest.ID, s2.SnapshotID)
+	}
+	_, byEmail, found, err := LoadActiveSnapshotByOldEmailTx(ctx, tx, emailAddr)
+	if err != nil || !found || byEmail.ID != s2.SnapshotID {
+		_ = tx.Rollback()
+		t.Fatalf("LoadActiveSnapshotByOldEmailTx = (found=%v, id=%s, err=%v), want S2=%s", found, byEmail.ID, err, s2.SnapshotID)
+	}
+	mustCommit(t, tx)
+
+	// Also expire S2 so SweepExpired sees both a consumed expired snapshot (S1)
+	// and an unconsumed expired snapshot (S2) under in_recovery.
+	if _, err := db.ExecContext(ctx, `
+		UPDATE account_recovery_snapshots
+		SET created_at = NOW() - INTERVAL '25 hours',
+		    expires_at = NOW() - INTERVAL '1 minute'
+		WHERE id = $1`, s2.SnapshotID); err != nil {
+		t.Fatalf("expire S2: %v", err)
+	}
+
+	if err := SweepExpired(ctx, db); err != nil {
+		t.Fatalf("SweepExpired: %v", err)
+	}
+
+	var count int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM account_recovery_snapshots WHERE id = $1`, s1.SnapshotID).Scan(&count); err != nil {
+		t.Fatalf("count S1: %v", err)
+	}
+	if count != 0 {
+		t.Fatalf("expected consumed expired snapshot S1 to be swept even during in_recovery, count=%d", count)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM account_recovery_snapshots WHERE id = $1`, s2.SnapshotID).Scan(&count); err != nil {
+		t.Fatalf("count S2: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("expected unconsumed snapshot S2 to be retained during in_recovery, count=%d", count)
+	}
+}
+
+func TestIntegrationPreUpgradeInRecoveryExcludesPreContainmentExpiredSnapshot(t *testing.T) {
+	db, cleanup := dbtest.SetupTestDB(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	userID, emailAddr := insertTestUser(t, db)
+	s1Email := "preupgrade-s1-" + emailAddr
+	s2Email := "preupgrade-s2-" + emailAddr
+
+	tx := mustBeginTx(ctx, t, db)
+	s1, err := OpenRecoveryWindowTx(ctx, tx, OpenWindowInput{
+		UserID:              userID,
+		TriggerKind:         TriggerEmailChange,
+		NewPrimaryEmail:     s1Email,
+		NewPrimaryEmailNorm: s1Email,
+	})
+	if err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("OpenRecoveryWindowTx(S1): %v", err)
+	}
+	mustCommit(t, tx)
+
+	tx = mustBeginTx(ctx, t, db)
+	s2, err := OpenRecoveryWindowTx(ctx, tx, OpenWindowInput{
+		UserID:              userID,
+		TriggerKind:         TriggerEmailChange,
+		NewPrimaryEmail:     s2Email,
+		NewPrimaryEmailNorm: s2Email,
+	})
+	if err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("OpenRecoveryWindowTx(S2): %v", err)
+	}
+	deviceHash := sha256.Sum256([]byte("preupgrade-device"))
+	if _, err := EnterInRecoveryTx(ctx, tx, EnterInRecoveryInput{
+		UserID:               userID,
+		SnapshotID:           s2.SnapshotID,
+		DeviceCredentialHash: deviceHash[:],
+		RequiredChannels:     []CrucibleChannel{CrucibleChannelPrimaryEmail},
+	}); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("EnterInRecoveryTx(S2): %v", err)
+	}
+	mustCommit(t, tx)
+
+	// Simulate a pre-upgrade in_recovery row: S1 expired before recovery_started_at
+	// without being marked consumed; S2 expired after recovery_started_at.
+	if _, err := db.ExecContext(ctx, `
+		UPDATE account_recovery_states
+		SET recovery_started_at = NOW() - INTERVAL '2 hours',
+		    containment_snapshot_id = $2
+		WHERE user_id = $1`, userID, s2.SnapshotID); err != nil {
+		t.Fatalf("backdate recovery_started_at: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `
+		UPDATE account_recovery_snapshots
+		SET created_at = NOW() - INTERVAL '30 hours',
+		    expires_at = NOW() - INTERVAL '6 hours',
+		    consumed_at = NULL
+		WHERE id = $1`, s1.SnapshotID); err != nil {
+		t.Fatalf("backdate S1 before recovery_started_at: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `
+		UPDATE account_recovery_snapshots
+		SET created_at = NOW() - INTERVAL '25 hours',
+		    expires_at = NOW() - INTERVAL '1 hour',
+		    consumed_at = NULL
+		WHERE id = $1`, s2.SnapshotID); err != nil {
+		t.Fatalf("backdate S2 after recovery_started_at: %v", err)
+	}
+
+	assertLoadersReturnS2 := func(t *testing.T, label string) {
+		t.Helper()
+		tx := mustBeginTx(ctx, t, db)
+		earliest, err := LoadEarliestActiveSnapshotTx(ctx, tx, userID)
+		if err != nil {
+			_ = tx.Rollback()
+			t.Fatalf("%s: LoadEarliestActiveSnapshotTx: %v", label, err)
+		}
+		if earliest.ID != s2.SnapshotID {
+			_ = tx.Rollback()
+			t.Fatalf("%s: LoadEarliestActiveSnapshotTx got %s, want S2=%s", label, earliest.ID, s2.SnapshotID)
+		}
+		_, byEmail, found, err := LoadActiveSnapshotByOldEmailTx(ctx, tx, emailAddr)
+		if err != nil || !found || byEmail.ID != s2.SnapshotID {
+			_ = tx.Rollback()
+			t.Fatalf("%s: LoadActiveSnapshotByOldEmailTx = (found=%v, id=%s, err=%v), want S2=%s", label, found, byEmail.ID, err, s2.SnapshotID)
+		}
+		mustCommit(t, tx)
+	}
+
+	assertLoadersReturnS2(t, "s2_expired_after_start")
+
+	if err := SweepExpired(ctx, db); err != nil {
+		t.Fatalf("SweepExpired: %v", err)
+	}
+	var count int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM account_recovery_snapshots WHERE id = $1`, s1.SnapshotID).Scan(&count); err != nil {
+		t.Fatalf("count S1: %v", err)
+	}
+	if count != 0 {
+		t.Fatalf("expected pre-containment expired snapshot S1 to be swept, count=%d", count)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM account_recovery_snapshots WHERE id = $1`, s2.SnapshotID).Scan(&count); err != nil {
+		t.Fatalf("count S2: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("expected S2 to be retained during in_recovery, count=%d", count)
+	}
+
+	// Edge case: even if S2's expires_at <= recovery_started_at, keeping
+	// containment_snapshot_id = S2 preserves S2 in loaders and sweeper.
+	if _, err := db.ExecContext(ctx, `
+		UPDATE account_recovery_snapshots
+		SET expires_at = NOW() - INTERVAL '3 hours'
+		WHERE id = $1`, s2.SnapshotID); err != nil {
+		t.Fatalf("backdate S2 before recovery_started_at: %v", err)
+	}
+	assertLoadersReturnS2(t, "s2_containment_snapshot_id_fallback")
+	if err := SweepExpired(ctx, db); err != nil {
+		t.Fatalf("SweepExpired(containment_snapshot_id fallback): %v", err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM account_recovery_snapshots WHERE id = $1`, s2.SnapshotID).Scan(&count); err != nil {
+		t.Fatalf("count S2 fallback: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("expected containment_snapshot_id S2 to be retained even with expires_at <= recovery_started_at, count=%d", count)
 	}
 }

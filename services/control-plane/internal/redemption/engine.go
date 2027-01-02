@@ -49,13 +49,28 @@ type VersionedNotifier interface {
 	OnTierChangeVersioned(ctx context.Context, userID uuid.UUID, oldTier, newTier string, changeVersion int64) error
 }
 
+// ServerNotifier runs best-effort post-commit server cache invalidation and
+// live broadcast when extending a code-sourced boost slot changes an assigned
+// server's tier. Adapters log failures at the boundary so a post-commit cache
+// or broadcast blip never turns a committed redemption into an error.
+type ServerNotifier interface {
+	OnServerTierChange(ctx context.Context, serverID uuid.UUID, oldTier, newTier string)
+}
+
 // Engine owns the atomic redeem flow. It holds the DB handle, the grant-effect
 // catalog, and an optional post-commit notifier.
 type Engine struct {
-	db       *sql.DB
-	catalog  *Catalog
-	notifier Notifier
-	crediter Crediter // nil: no code credit (see SetCrediter)
+	db             *sql.DB
+	catalog        *Catalog
+	notifier       Notifier
+	serverNotifier ServerNotifier
+	crediter       Crediter // nil: no code credit (see SetCrediter)
+}
+
+// SetServerNotifier wires optional post-commit server tier invalidation and
+// live broadcast for code-sourced boost slots restored on redemption.
+func (e *Engine) SetServerNotifier(n ServerNotifier) {
+	e.serverNotifier = n
 }
 
 // NewEngine builds the redeem engine.
@@ -118,7 +133,7 @@ func (e *Engine) RedeemConfirmed(ctx context.Context, userID uuid.UUID, rawInput
 	if err := lockUser(ctx, tx, userID); err != nil {
 		return RedeemOutcome{}, err
 	}
-	claim, err := e.claimCode(ctx, tx, codeHash)
+	claim, err := e.claimCode(ctx, tx, codeHash, userID)
 	if err != nil {
 		return RedeemOutcome{}, err
 	}
@@ -213,7 +228,7 @@ type claimResult struct {
 // slot. A zero-row match (not found / revoked / expired / not-yet-valid /
 // exhausted) collapses to the generic ErrCodeNotValid (no oracle); nothing was
 // mutated, so the caller's rollback is clean.
-func (e *Engine) claimCode(ctx context.Context, tx *sql.Tx, codeHash string) (claimResult, error) {
+func (e *Engine) claimCode(ctx context.Context, tx *sql.Tx, codeHash string, userID uuid.UUID) (claimResult, error) {
 	var claim claimResult
 	err := tx.QueryRowContext(ctx, `
 		UPDATE redemption_codes
@@ -224,8 +239,9 @@ func (e *Engine) claimCode(ctx context.Context, tx *sql.Tx, codeHash string) (cl
 		   AND (expires_at IS NULL OR expires_at > NOW())
 		   AND (max_redemptions IS NULL OR redemption_count < max_redemptions)
 		   AND (NOT single_use OR redemption_count = 0)
+		   AND (target_user_id IS NULL OR target_user_id = $2)
 		RETURNING id, grant_kind, grant_params`,
-		codeHash).Scan(&claim.codeID, &claim.grantKind, &claim.grantBytes)
+		codeHash, userID).Scan(&claim.codeID, &claim.grantKind, &claim.grantBytes)
 	if errors.Is(err, sql.ErrNoRows) {
 		return claimResult{}, ErrCodeNotValid
 	}
@@ -303,6 +319,7 @@ func linkSubscription(ctx context.Context, tx *sql.Tx, result GrantResult, redem
 // ALONGSIDE the non-fatal wrapped error, exactly as the inline step-5 did: the
 // caller logs it PII-safe and the grant stands.
 func (e *Engine) notifyAfterCommit(ctx context.Context, userID uuid.UUID, result GrantResult) (RedeemOutcome, error) {
+	var notifyErr error
 	if result.TierChanged && e.notifier != nil {
 		var err error
 		if vn, ok := e.notifier.(VersionedNotifier); ok && result.ChangeVersion > 0 {
@@ -311,11 +328,13 @@ func (e *Engine) notifyAfterCommit(ctx context.Context, userID uuid.UUID, result
 			err = e.notifier.OnTierChange(ctx, userID, result.OldTier, result.NewTier)
 		}
 		if err != nil {
-			return RedeemOutcome{Description: result.Description},
-				fmt.Errorf("redemption: post-commit notify: %w", err)
+			notifyErr = errors.Join(notifyErr, fmt.Errorf("redemption: post-commit notify: %w", err))
 		}
 	}
-	return RedeemOutcome{Description: result.Description}, nil
+	if e.serverNotifier != nil && result.ServerID.Valid && result.OldServerTier != result.NewServerTier {
+		e.serverNotifier.OnServerTierChange(ctx, result.ServerID.UUID, result.OldServerTier, result.NewServerTier)
+	}
+	return RedeemOutcome{Description: result.Description}, notifyErr
 }
 
 // decodeParams unmarshals grant_params JSONB into a map. A NULL/empty column

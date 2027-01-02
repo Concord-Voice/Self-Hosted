@@ -93,5 +93,11 @@ func replaceKeyMaterialTx(tx *sql.Tx, userID any, wrappedPriv, salt []byte, alg 
 	); err != nil {
 		return fmt.Errorf("clear presence override preferences: %w", err)
 	}
+	if _, err := tx.Exec(
+		`DELETE FROM connection_vaults WHERE user_id = $1`,
+		userID,
+	); err != nil {
+		return fmt.Errorf("clear connection vault: %w", err)
+	}
 	return nil
 }

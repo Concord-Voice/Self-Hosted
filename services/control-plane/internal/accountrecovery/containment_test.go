@@ -293,6 +293,25 @@ func TestContainmentUnitBranches(t *testing.T) {
 				wantErr: ErrContainmentFailed,
 			},
 			{
+				name: "consume expired prior snapshots error",
+				queryFn: func(q string, _ []driver.NamedValue) (driver.Rows, error) {
+					switch {
+					case strings.Contains(q, "FROM users"):
+						return &fakeRows{cols: []string{"id"}, data: [][]driver.Value{{"u1"}}}, nil
+					case strings.Contains(q, "FROM account_recovery_states"):
+						return &fakeRows{cols: []string{"state"}, data: [][]driver.Value{{"recovery_eligible"}}}, nil
+					default:
+						return &fakeRows{}, nil
+					}
+				},
+				execFn: func(q string, _ []driver.NamedValue) (driver.Result, error) {
+					if strings.Contains(q, "UPDATE account_recovery_snapshots") {
+						return nil, errors.New("consume prior fail")
+					}
+					return fakeResult{affected: 1}, nil
+				},
+			},
+			{
 				name: "snapshot not found",
 				queryFn: func(q string, _ []driver.NamedValue) (driver.Rows, error) {
 					if strings.Contains(q, "FROM users") {

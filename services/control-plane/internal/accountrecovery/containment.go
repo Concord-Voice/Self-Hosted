@@ -26,7 +26,9 @@ const (
 var (
 	// ErrContainmentFailed is returned for every Step 1 containment failure class.
 	ErrContainmentFailed = errors.New("recovery containment failed")
-	// ErrSnapshotNotFound indicates no active unconsumed, unexpired snapshot matched.
+	// ErrSnapshotNotFound indicates no active unconsumed snapshot matched
+	// (unexpired outside StateInRecovery, or any unconsumed snapshot while
+	// the account is in StateInRecovery).
 	ErrSnapshotNotFound = errors.New("account recovery snapshot not found")
 )
 
@@ -138,8 +140,10 @@ func decodeSnapshotJSON(backupJSON, webauthnJSON, ssoJSON []byte, data *Snapshot
 	return nil
 }
 
-// LoadEarliestActiveSnapshotTx returns the earliest unconsumed, unexpired
-// snapshot in the active recovery chain for userID.
+// LoadEarliestActiveSnapshotTx returns the earliest unconsumed snapshot in the
+// active recovery chain for userID. Unconsumed snapshots remain usable past
+// expires_at while the account is in StateInRecovery; all other states require
+// an unexpired snapshot.
 func LoadEarliestActiveSnapshotTx(ctx context.Context, tx *sql.Tx, userID string) (SnapshotRow, error) {
 	if tx == nil || strings.TrimSpace(userID) == "" {
 		return SnapshotRow{}, ErrInvalidInput
@@ -161,9 +165,16 @@ func LoadEarliestActiveSnapshotTx(ctx context.Context, tx *sql.Tx, userID string
 			s.sso_identities_snapshot,
 			s.expires_at, s.consumed_at, s.created_at
 		FROM account_recovery_snapshots s
+		LEFT JOIN account_recovery_states ars ON ars.user_id = s.user_id
 		WHERE s.user_id = $1
 		  AND s.consumed_at IS NULL
-		  AND s.expires_at > clock_timestamp()
+		  AND (
+			s.expires_at > clock_timestamp()
+			OR (
+				ars.state = 'in_recovery'
+				AND (s.expires_at > ars.recovery_started_at OR s.id = ars.containment_snapshot_id)
+			)
+		  )
 		ORDER BY s.created_at ASC, s.id ASC
 		LIMIT 1`, userID)
 	sr, err := scanSnapshotRow(row)
@@ -176,9 +187,10 @@ func LoadEarliestActiveSnapshotTx(ctx context.Context, tx *sql.Tx, userID string
 	return sr, nil
 }
 
-// LoadActiveSnapshotByOldEmailTx returns the earliest unconsumed, unexpired
-// snapshot matching normalizedOldEmail for a user in recovery_eligible or
-// in_recovery state.
+// LoadActiveSnapshotByOldEmailTx returns the earliest unconsumed snapshot
+// matching normalizedOldEmail for a user in recovery_eligible or in_recovery
+// state. Unconsumed snapshots remain usable past expires_at while the account
+// is in StateInRecovery; recovery_eligible requires an unexpired snapshot.
 func LoadActiveSnapshotByOldEmailTx(ctx context.Context, tx *sql.Tx, normalizedOldEmail string) (userID string, snap SnapshotRow, found bool, err error) {
 	norm := strings.ToLower(strings.TrimSpace(normalizedOldEmail))
 	if tx == nil || norm == "" {
@@ -204,7 +216,13 @@ func LoadActiveSnapshotByOldEmailTx(ctx context.Context, tx *sql.Tx, normalizedO
 		JOIN account_recovery_states ars ON ars.user_id = s.user_id
 		WHERE s.old_primary_email_norm = $1
 		  AND s.consumed_at IS NULL
-		  AND s.expires_at > clock_timestamp()
+		  AND (
+			s.expires_at > clock_timestamp()
+			OR (
+				ars.state = 'in_recovery'
+				AND (s.expires_at > ars.recovery_started_at OR s.id = ars.containment_snapshot_id)
+			)
+		  )
 		  AND ars.state IN ('recovery_eligible', 'in_recovery')
 		ORDER BY s.created_at ASC, s.id ASC
 		LIMIT 1`, norm)
@@ -281,6 +299,21 @@ func EnterInRecoveryTx(ctx context.Context, tx *sql.Tx, in EnterInRecoveryInput)
 			return EnterInRecoveryResult{}, ErrContainmentFailed
 		}
 		return EnterInRecoveryResult{}, fmt.Errorf("accountrecovery: lock state for containment: %w", err)
+	}
+
+	// On initial entry into in_recovery, consume any already-expired unconsumed
+	// snapshots from prior unrecovered windows so relaxing expiry during
+	// in_recovery cannot resurrect a dead snapshot ahead of the active chain.
+	if State(currentState) != StateInRecovery {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE account_recovery_snapshots
+			SET consumed_at = clock_timestamp()
+			WHERE user_id = $1
+			  AND consumed_at IS NULL
+			  AND expires_at <= clock_timestamp()`, in.UserID,
+		); err != nil {
+			return EnterInRecoveryResult{}, fmt.Errorf("accountrecovery: consume expired prior snapshots: %w", err)
+		}
 	}
 
 	var snapID string

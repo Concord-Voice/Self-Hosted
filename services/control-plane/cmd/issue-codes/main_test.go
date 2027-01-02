@@ -391,3 +391,31 @@ func TestConnectDB_OpenFailure(t *testing.T) {
 	require.Error(t, err)
 	assert.Nil(t, db)
 }
+
+func TestBuildSpec_DaysAndHypersonicMach1(t *testing.T) {
+	fs := flag.NewFlagSet("issue-codes", flag.ContinueOnError)
+	opts := parseFlags(fs, []string{"-grant-kind=premium:subscription", "-days=60", "-plan=hypersonic_mach1"})
+	spec, err := buildSpec(opts)
+	require.NoError(t, err)
+	assert.Equal(t, 60, spec.GrantParams["days"])
+	assert.Equal(t, redemption.PlanHypersonicMach1, spec.GrantParams["plan"])
+	_, hasMonths := spec.GrantParams["months"]
+	assert.False(t, hasMonths)
+
+	_, err = buildSpec(issueOptions{
+		GrantKind:  redemption.GrantPremiumSubscription,
+		Days:       60,
+		Months:     2,
+		MaxRedeems: "1",
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "mutually exclusive")
+
+	_, err = buildSpec(issueOptions{
+		GrantKind:  redemption.GrantPremiumSubscription,
+		Days:       -1,
+		MaxRedeems: "1",
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "--days must be positive")
+}

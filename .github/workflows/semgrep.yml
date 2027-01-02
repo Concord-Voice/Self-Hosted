@@ -100,7 +100,7 @@ jobs:
       # Protected scan version and registry-cache key. The ordinary fallback
       # derives its scanner version from the trusted event-base lock instead
       # of comparing that lock with this PR-controlled value.
-      SEMGREP_VERSION: '1.189.0'
+      SEMGREP_VERSION: '1.190.0'
       # The next version the protected scan also accepts, so a bump of the lock
       # does not fail every open PR before the required wrapper's pin moves.
       # Order: docs/ci/protected-scan-revision.md, "Semgrep version bump".
