@@ -360,6 +360,7 @@ type Handler struct {
 	// channel set in between and force the wrapper's retry (#3454 §14.9).
 	// Production leaves it nil.
 	channelKeyAuthorityPreflight func()
+	permAnnouncer                channelPermissionsAnnouncer
 	// skipLinkedChatPoolStage is a test seam that skips the pool stage of the
 	// linked voice chat refusal (#467), so a test reaches the stage under the
 	// channel row lock. Production leaves it false.
@@ -646,6 +647,7 @@ func (h *Handler) ListRoles(c *gin.Context) {
 	resp := gin.H{"roles": roles, "capabilities": gin.H{
 		"view_member_activity": true,
 		"voice_any_rank":       true,
+		"channel_members":      true,
 	}}
 
 	// Self-scoped: the CALLER's own ceiling only, never another member's. The
@@ -2280,53 +2282,7 @@ func (h *Handler) AssignRole(c *gin.Context) {
 	var administratorStrips []administratorOverrideStrip
 	mutation, err := h.withServerChannelKeyAuthorityMutation(c.Request.Context(), serverID, actorID, middleware.TokenCredentialEpoch(c), &targetUserID, &administratorStrips,
 		func(ctx context.Context, tx *sql.Tx) error {
-			if lockErr := applyGuardLockTimeout(ctx, tx); lockErr != nil {
-				return lockErr
-			}
-			if permissionErr := h.requireRoleMutationPermissionTx(ctx, tx, serverID, actorID, PermManageRolesAssign); permissionErr != nil {
-				return permissionErr
-			}
-			// confersTargetRole: an assignment confers whatever the role CURRENTLY
-			// carries, so the subset check must use the bitfield the guard re-read
-			// under FOR SHARE — the same value this INSERT commits against.
-			// AssignRole rejects neither flag, matching its pre-#2721 behaviour.
-			guardRes, guardErr := h.authorizeRoleMutationTx(
-				ctx, tx, serverID, actorID, req.RoleID, confersTargetRole, 0,
-			)
-			if guardErr != nil {
-				return guardErr
-			}
-			// The subset check above reads only roles.permissions; the role's
-			// channel and category override allows confer bits too.
-			if heldErr := h.requireRoleChannelConferralsHeldTx(ctx, tx, serverID, actorID, req.RoleID); heldErr != nil {
-				return heldErr
-			}
-			if catErr := h.requireRoleCategoryAllowsHeldTx(ctx, tx, serverID, actorID, req.RoleID, guardRes.IsOwner); catErr != nil {
-				return catErr
-			}
-			// After every verdict, before the role DML (#452 §7.1 "Role
-			// writers"): the role's bit-62 allow would otherwise confer 62.
-			var stripErr error
-			if administratorStrips, stripErr = h.stripRoleAdministratorOnServerTx(ctx, tx, serverID, req.RoleID); stripErr != nil {
-				return stripErr
-			}
-			result, execErr := tx.ExecContext(ctx,
-				`INSERT INTO member_roles (server_id, user_id, role_id, assigned_by)
-				 VALUES ($1, $2, $3, $4)
-				 ON CONFLICT (server_id, user_id, role_id) DO NOTHING`,
-				serverID, targetUserID, req.RoleID, actorID,
-			)
-			if execErr != nil {
-				return execErr
-			}
-			changed, err := result.RowsAffected()
-			if err != nil {
-				return err
-			}
-			if changed == 0 {
-				return errChannelAuthorityMutationNoop
-			}
-			return nil
+			return h.assignRoleTx(ctx, tx, serverID, actorID, targetUserID, req.RoleID, &administratorStrips)
 		},
 	)
 	if errors.Is(err, ErrChannelAuthorityChannelLimit) {
@@ -2369,6 +2325,61 @@ func (h *Handler) AssignRole(c *gin.Context) {
 	})
 
 	c.JSON(http.StatusOK, gin.H{"message": "Role assigned"})
+}
+
+func (h *Handler) assignRoleTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	serverID, actorID, targetUserID, roleID string,
+	administratorStrips *[]administratorOverrideStrip,
+) error {
+	if lockErr := applyGuardLockTimeout(ctx, tx); lockErr != nil {
+		return lockErr
+	}
+	if permissionErr := h.requireRoleMutationPermissionTx(ctx, tx, serverID, actorID, PermManageRolesAssign); permissionErr != nil {
+		return permissionErr
+	}
+	// confersTargetRole: an assignment confers whatever the role CURRENTLY
+	// carries, so the subset check must use the bitfield the guard re-read
+	// under FOR SHARE — the same value this INSERT commits against.
+	// AssignRole rejects neither flag, matching its pre-#2721 behaviour.
+	guardRes, guardErr := h.authorizeRoleMutationTx(
+		ctx, tx, serverID, actorID, roleID, confersTargetRole, 0,
+	)
+	if guardErr != nil {
+		return guardErr
+	}
+	// The subset check above reads only roles.permissions; the role's
+	// channel and category override allows confer bits too.
+	if heldErr := h.requireRoleChannelConferralsHeldTx(ctx, tx, serverID, actorID, roleID); heldErr != nil {
+		return heldErr
+	}
+	if catErr := h.requireRoleCategoryAllowsHeldTx(ctx, tx, serverID, actorID, roleID, guardRes.IsOwner); catErr != nil {
+		return catErr
+	}
+	// After every verdict, before the role DML (#452 §7.1 "Role
+	// writers"): the role's bit-62 allow would otherwise confer 62.
+	var stripErr error
+	if *administratorStrips, stripErr = h.stripRoleAdministratorOnServerTx(ctx, tx, serverID, roleID); stripErr != nil {
+		return stripErr
+	}
+	result, execErr := tx.ExecContext(ctx,
+		`INSERT INTO member_roles (server_id, user_id, role_id, assigned_by)
+		 VALUES ($1, $2, $3, $4)
+		 ON CONFLICT (server_id, user_id, role_id) DO NOTHING`,
+		serverID, targetUserID, roleID, actorID,
+	)
+	if execErr != nil {
+		return execErr
+	}
+	changed, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if changed == 0 {
+		return errChannelAuthorityMutationNoop
+	}
+	return nil
 }
 
 // loadUnassignableRole loads the role's hierarchy position after rejecting
@@ -2939,10 +2950,12 @@ func (h *Handler) respondChannelOverrideWriteError(c *gin.Context, serverID, cha
 func (h *Handler) completeChannelOverrideWrite(ctx context.Context, req channelOverrideRequest, plan PresenceRecheckPlan, state channelOverrideWriteState) {
 	if state.revocationReady && state.targetLostView {
 		h.completeSupersededTemporaryGrant(ctx, req.serverID, req.channelID, req.request.TargetID, plan, state.rotation, state.chatRotation)
+		h.AnnounceChannelPermissionsUpdated(ctx, req.serverID, []string{req.channelID})
 		return
 	}
 	if !state.supersededTemporaryGrant {
 		h.CompleteChannelAuthorityMutationWithRotations(ctx, req.serverID, []string{req.channelID}, plan, state.ordinaryRotations, state.ordinaryDeniedByChannel)
+		h.AnnounceChannelPermissionsUpdated(ctx, req.serverID, []string{req.channelID})
 		return
 	}
 	if err := h.resolver.PublishPermissionInputChange(ctx, ServerPermissionChange(req.serverID)); err != nil {
@@ -2951,6 +2964,7 @@ func (h *Handler) completeChannelOverrideWrite(ctx context.Context, req channelO
 	h.recheckVoiceChannel(req.serverID, req.channelID)
 	h.presenceExecute(plan)
 	h.revalidateChannelSubscribers(req.serverID, req.channelID)
+	h.AnnounceChannelPermissionsUpdated(ctx, req.serverID, []string{req.channelID})
 }
 
 func (h *Handler) auditChannelOverrideWrite(ctx context.Context, req channelOverrideRequest, state channelOverrideWriteState) {
@@ -3464,6 +3478,7 @@ func (h *Handler) DeleteChannelOverride(c *gin.Context) {
 	}
 
 	h.CompleteChannelAuthorityMutationWithRotations(c.Request.Context(), serverID, []string{channelID}, plan, rotations, deniedByChannel)
+	h.AnnounceChannelPermissionsUpdated(c.Request.Context(), serverID, []string{channelID})
 
 	// Audit log
 	if h.audit != nil {
@@ -4057,6 +4072,7 @@ func (h *Handler) UpsertCategoryOverride(c *gin.Context) {
 	}
 	h.settleRoleGate(c.Request.Context(), state.gateOutcome, confirm, userID)
 	h.CompleteChannelAuthorityMutationWithRotations(c.Request.Context(), serverID, channelIDs, plan, state.rotations, state.deniedByChannel)
+	h.AnnounceChannelPermissionsUpdated(c.Request.Context(), serverID, channelIDs)
 
 	// Audit log — xmax=0 means INSERT (new row), otherwise UPDATE (conflict)
 	if h.audit != nil {
@@ -4161,6 +4177,7 @@ func (h *Handler) DeleteCategoryOverride(c *gin.Context) {
 	}
 
 	h.CompleteChannelAuthorityMutationWithRotations(c.Request.Context(), serverID, channelIDs, plan, rotations, deniedByChannel)
+	h.AnnounceChannelPermissionsUpdated(c.Request.Context(), serverID, channelIDs)
 
 	// Audit log
 	if h.audit != nil {
@@ -4559,6 +4576,7 @@ func (h *Handler) SetChannelPermissionSync(c *gin.Context) {
 	} else {
 		h.presenceExecute(plan)
 	}
+	h.AnnounceChannelPermissionsUpdated(c.Request.Context(), req.serverID, []string{req.channelID})
 
 	if h.audit != nil {
 		chID := req.channelID

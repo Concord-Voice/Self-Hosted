@@ -235,6 +235,10 @@ type Hub struct {
 	// The family index has its own lock so revocation can snapshot it without
 	// waiting behind Run work that may itself be waiting on a user-row lock.
 	familySnapshotMu sync.RWMutex
+	// Mirror of distinct subscribed user IDs per server (serverID -> userID -> client count)
+	// so callers inside SQL transactions can snapshot connected viewers without blocking on Hub.Run.
+	serverSubSnapshotMu sync.RWMutex
+	serverSubUsers      map[uuid.UUID]map[uuid.UUID]int
 
 	// Deterministic test seam invoked after a custom-text snapshot authorizes a
 	// viewer but before it enqueues the frame. Nil in production.
@@ -838,6 +842,7 @@ func newHub(db *sql.DB, redisClient *redis.Client, opsCounters ...OpsCounter) *H
 		channelSubscriptions:         make(map[uuid.UUID]map[uuid.UUID]bool),
 		usernames:                    make(map[uuid.UUID]string),
 		serverSubscriptions:          make(map[uuid.UUID]map[uuid.UUID]bool),
+		serverSubUsers:               make(map[uuid.UUID]map[uuid.UUID]int),
 		dmSubscriptions:              make(map[uuid.UUID]map[uuid.UUID]bool),
 		register:                     make(chan *Client),
 		admittedConnectionsByUser:    make(map[uuid.UUID]int),
@@ -2256,6 +2261,9 @@ func (h *Hub) removeClientSubscriptions(client *Client) {
 		h.removeFromSubscriptionMap(h.channelSubscriptions, channelID, client.ID)
 	}
 	for serverID := range h.serverSubscriptions {
+		if h.serverSubscriptions[serverID][client.ID] {
+			h.unrecordServerSubUser(serverID, client.UserID)
+		}
 		h.removeFromSubscriptionMap(h.serverSubscriptions, serverID, client.ID)
 	}
 	for convID := range h.dmSubscriptions {
@@ -3633,6 +3641,9 @@ func (h *Hub) handleSubscribeServer(msg IncomingMessage) {
 	}
 	alreadySubscribed := subs[client.ID]
 	subs[client.ID] = true
+	if !alreadySubscribed {
+		h.recordServerSubUser(serverUUID, client.UserID)
+	}
 
 	log.Printf("Client %s subscribed to server %s notifications", sanitizeLogValue(client.ID.String()), sanitizeLogValue(serverUUID.String()))
 
@@ -3680,6 +3691,7 @@ func (h *Hub) handleUnsubscribeServer(msg IncomingMessage) {
 	if clients, ok := h.serverSubscriptions[serverUUID]; ok {
 		if clients[client.ID] {
 			delete(clients, client.ID)
+			h.unrecordServerSubUser(serverUUID, client.UserID)
 			client.voiceSubGen.Add(1)
 		}
 		if len(clients) == 0 {
@@ -7368,6 +7380,7 @@ func (h *Hub) evictServerSubscriber(serverID, userID uuid.UUID) {
 	for clientID := range clientIDs {
 		if subscribers[clientID] {
 			delete(subscribers, clientID)
+			h.unrecordServerSubUser(serverID, userID)
 			if client, exists := h.clients[clientID]; exists {
 				client.voiceSubGen.Add(1)
 			}

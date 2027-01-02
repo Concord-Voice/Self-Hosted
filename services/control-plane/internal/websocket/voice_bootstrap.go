@@ -271,6 +271,8 @@ func isVoiceCountInvalidatingServerEvent(eventType string) bool {
 	switch eventType {
 	case "role_updated", "role_deleted", "role_assigned", "role_unassigned",
 		"permissions_changed", "server_permissions_changed",
+		"channel_permissions_updated",
+		"ownership_transferred", "ownership_transfer_reversed",
 		"member_removed", "channel_deleted":
 		return true
 	default:

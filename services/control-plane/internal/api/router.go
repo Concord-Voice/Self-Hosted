@@ -3651,6 +3651,12 @@ func NewRouter(
 					rbacHandler.GetMyChannelPermissions,
 				)
 
+				// Channel-scoped member list (viewers only, fail-closed 404)
+				channelRoutes.GET(pathIDMembers,
+					middleware.RateLimitByUser(redis, 60, 1*time.Minute),
+					membersHandler.ListChannelMembers,
+				)
+
 				// RBAC: Channel permission sync (inherit from parent category)
 				channelRoutes.PUT("/:id/permission-sync",
 					middleware.RateLimitByUser(redis, 10, 1*time.Minute),

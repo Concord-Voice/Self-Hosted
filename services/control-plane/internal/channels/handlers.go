@@ -1777,6 +1777,7 @@ func (h *Handler) runSyncedChannelMoveAttempt(ctx context.Context, request synce
 		return syncedChannelMoveOutput{}, err
 	}
 	h.authority.CompleteChannelAuthorityMutationWithRotations(ctx, request.serverID, request.target.affectedIDs, plan, out.rotations, out.deniedByChannel)
+	h.authority.AnnounceChannelPermissionsUpdated(ctx, request.serverID, request.target.affectedIDs)
 	h.authority.LogAdministratorOverrideStrips(ctx, request.serverID, request.userID, out.stripCause, out.strips, out.rotations)
 	return out, nil
 }
@@ -1792,6 +1793,7 @@ type syncedChannelMoveState struct {
 	candidates rbac.ChannelKeyCandidates
 	// locked is the channel row as this transaction locked it.
 	locked channelAuthorityState
+	connectedBefore rbac.ConnectedChannelViewers
 	// fenceIDs is the moved channel and, for a voice channel, its linked
 	// chat, locked together: the set the key fence captures and revokes
 	// (#467, D6).
@@ -1832,6 +1834,10 @@ func (h *Handler) moveSyncedChannelTx(ctx context.Context, tx *sql.Tx, request s
 	out.rotations, out.deniedByChannel, err = h.authority.RevokeDeniedChannelKeyCandidatesTx(
 		ctx, tx, request.serverID, request.userID, state.fenceIDs, state.candidates,
 	)
+	if err != nil {
+		return err
+	}
+	out.deniedByChannel, err = h.authority.MergeLostConnectedViewersTx(ctx, tx, request.serverID, state.connectedBefore, out.deniedByChannel)
 	return err
 }
 
@@ -1884,6 +1890,10 @@ func (h *Handler) prepareSyncedChannelMoveTx(ctx context.Context, tx *sql.Tx, re
 		return syncedChannelMoveState{}, err
 	}
 	state.candidates, err = rbac.CaptureChannelKeyCandidatesTx(ctx, tx, state.fenceIDs, maxChannelWrappedKeys)
+	if err != nil {
+		return syncedChannelMoveState{}, err
+	}
+	state.connectedBefore, err = h.authority.CaptureConnectedChannelViewersTx(ctx, tx, request.serverID, state.fenceIDs)
 	if err != nil {
 		return syncedChannelMoveState{}, err
 	}

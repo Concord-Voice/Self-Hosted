@@ -151,7 +151,7 @@ var knownPermissionInputWriters = map[writerSiteKey]writerEntry{
 		scope:  "server",
 		reason: "ReorderRoles calls PublishPermissionInputChange(ServerPermissionChange)",
 	},
-	{file: "internal/rbac/handlers.go", fn: "AssignRole"}: {
+	{file: "internal/rbac/handlers.go", fn: "assignRoleTx"}: {
 		scope:  "user",
 		reason: "AssignRole calls PublishPermissionInputChange(UserPermissionChange)",
 	},
