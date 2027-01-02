@@ -189,7 +189,7 @@ func countSnapshotsOnOldKey(ctx context.Context, q rekeyQuerier, queries snapsho
 	if err := q.QueryRowContext(ctx, `
 		SELECT EXISTS (
 			SELECT 1
-			FROM pg_attribute
+			FROM pg_catalog.pg_attribute
 			WHERE attrelid = to_regclass('account_recovery_states')
 			  AND attname = 'containment_snapshot_id'
 			  AND NOT attisdropped
