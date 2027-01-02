@@ -304,7 +304,13 @@ func EnterInRecoveryTx(ctx context.Context, tx *sql.Tx, in EnterInRecoveryInput)
 	// On initial entry into in_recovery, consume any already-expired unconsumed
 	// snapshots from prior unrecovered windows so relaxing expiry during
 	// in_recovery cannot resurrect a dead snapshot ahead of the active chain.
+	// SELECT ... FOR UPDATE above only takes ROW SHARE (compatible with SHARE),
+	// so upgrade to ROW EXCLUSIVE on account_recovery_states before updating
+	// account_recovery_snapshots to prevent AB-BA deadlocks with mfa-rekey.
 	if State(currentState) != StateInRecovery {
+		if _, err := tx.ExecContext(ctx, `LOCK TABLE account_recovery_states IN ROW EXCLUSIVE MODE`); err != nil {
+			return EnterInRecoveryResult{}, fmt.Errorf("accountrecovery: lock recovery states for containment: %w", err)
+		}
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE account_recovery_snapshots
 			SET consumed_at = clock_timestamp()

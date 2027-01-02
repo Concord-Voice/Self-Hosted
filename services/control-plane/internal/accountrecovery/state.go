@@ -204,6 +204,14 @@ func OpenRecoveryWindowTx(ctx context.Context, tx *sql.Tx, in OpenWindowInput) (
 		newEmailNorm = strings.ToLower(strings.TrimSpace(newEmail))
 	}
 
+	// Acquire ROW EXCLUSIVE on account_recovery_states before inserting into
+	// account_recovery_snapshots so lock order matches mfa-rekey's SHARE locks
+	// (states -> snapshots) and CompleteRecoveryAffirmationTx, preventing AB-BA
+	// deadlocks while preserving the active_snapshot_id foreign-key write order.
+	if _, err := tx.ExecContext(ctx, `LOCK TABLE account_recovery_states IN ROW EXCLUSIVE MODE`); err != nil {
+		return OpenWindowResult{}, fmt.Errorf("accountrecovery: lock recovery states for window: %w", err)
+	}
+
 	snapID, err := insertSnapshotTx(ctx, tx, snap, newEmail, newEmailNorm)
 	if err != nil {
 		return OpenWindowResult{}, err

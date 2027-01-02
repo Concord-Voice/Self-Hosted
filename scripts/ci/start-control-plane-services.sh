@@ -82,7 +82,7 @@ docker run -d --name concord-ci-nats -p 127.0.0.1:4222:4222 \
   -e NATS_SERVER_TLS_CA=/etc/nats/tls/ca.crt \
   --health-cmd 'wget -q --spider http://127.0.0.1:8222/healthz || exit 1' \
   --health-interval 5s --health-timeout 5s --health-retries 5 \
-  nats:2.15.3-alpine@sha256:558394a23dd3c36f2d3a64b51865fd09908010e80a542cea5e75c2af543ed62a \
+  nats:2.15.4-alpine@sha256:fa092d225d8f01cf6a2e8dd0cb51f2dc9457a4cabc47996c18eb1c0bd79aa523 \
   -js -c /etc/nats/nats-server.conf
 
 for service in postgres redis nats; do

@@ -384,3 +384,179 @@ func TestRekey_ResealRowTx_CASPinsMaterialVersionAgainstADatabase(t *testing.T) 
 	assert.Equal(t, 2, keyVersion)
 	assert.Equal(t, current, materialVersion, "a flagged rewrap must not move material_version")
 }
+
+// snapshotStub is a minimal database/sql driver backing countSnapshotsOnOldKey
+// unit tests without Postgres.
+type snapshotStub struct {
+	queries    []string
+	execs      []string
+	queryFn    func(idx int, query string) ([][]driver.Value, error)
+	execErrAt  int // 1-indexed exec call that returns errRekeyStubExec; 0 disables
+	queryCount int
+	execCount  int
+}
+
+func (s *snapshotStub) open(t *testing.T) *sql.DB {
+	t.Helper()
+	db := sql.OpenDB(snapshotStubConnector{s})
+	t.Cleanup(func() { _ = db.Close() })
+	return db
+}
+
+type snapshotStubConnector struct{ s *snapshotStub }
+
+func (c snapshotStubConnector) Connect(context.Context) (driver.Conn, error) {
+	return snapshotStubConn(c), nil
+}
+func (snapshotStubConnector) Driver() driver.Driver { return nil }
+
+type snapshotStubConn struct{ s *snapshotStub }
+
+func (snapshotStubConn) Prepare(string) (driver.Stmt, error) { return nil, errors.New("not supported") }
+func (snapshotStubConn) Close() error                        { return nil }
+func (snapshotStubConn) Begin() (driver.Tx, error)           { return snapshotStubTx{}, nil }
+func (c snapshotStubConn) ExecContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Result, error) {
+	c.s.execCount++
+	c.s.execs = append(c.s.execs, query)
+	if c.s.execErrAt == c.s.execCount {
+		return nil, errRekeyStubExec
+	}
+	return driver.ResultNoRows, nil
+}
+func (c snapshotStubConn) QueryContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
+	c.s.queryCount++
+	c.s.queries = append(c.s.queries, query)
+	rows, err := c.s.queryFn(c.s.queryCount, query)
+	if err != nil {
+		return nil, err
+	}
+	return &rekeyStubRows{s: &rekeyStub{columns: []string{"v"}, data: rows}}, nil
+}
+
+type snapshotStubTx struct{}
+
+func (snapshotStubTx) Commit() error   { return nil }
+func (snapshotStubTx) Rollback() error { return nil }
+
+func TestCountSnapshotsOnOldKey_SchemaAndLockBranches(t *testing.T) {
+	t.Run("missing snapshots table returns zero without locking", func(t *testing.T) {
+		s := &snapshotStub{
+			queryFn: func(idx int, _ string) ([][]driver.Value, error) {
+				require.Equal(t, 1, idx)
+				return [][]driver.Value{{false}}, nil
+			},
+		}
+		n, err := countSnapshotsOnOldKey(t.Context(), s.open(t), totpSnapshotCountQueries, 2, true)
+		require.NoError(t, err)
+		assert.Zero(t, n)
+		assert.Empty(t, s.execs)
+		assert.Len(t, s.queries, 1)
+	})
+
+	t.Run("with containment and lock uses states-then-snapshots SHARE order", func(t *testing.T) {
+		s := &snapshotStub{
+			queryFn: func(idx int, _ string) ([][]driver.Value, error) {
+				switch idx {
+				case 1:
+					return [][]driver.Value{{true}}, nil
+				case 2:
+					return [][]driver.Value{{true}}, nil
+				case 3:
+					return [][]driver.Value{{int64(4)}}, nil
+				default:
+					t.Fatalf("unexpected query #%d", idx)
+					return nil, nil
+				}
+			},
+		}
+		n, err := countSnapshotsOnOldKey(t.Context(), s.open(t), totpSnapshotCountQueries, 2, true)
+		require.NoError(t, err)
+		assert.Equal(t, 4, n)
+		assert.Equal(t, []string{
+			"LOCK TABLE account_recovery_states IN SHARE MODE",
+			"LOCK TABLE account_recovery_snapshots IN SHARE MODE",
+		}, s.execs)
+		require.Len(t, s.queries, 3)
+		assert.Equal(t, totpSnapshotCountQueries.withContainment, s.queries[2])
+	})
+
+	t.Run("legacy schema without lock uses legacy query", func(t *testing.T) {
+		s := &snapshotStub{
+			queryFn: func(idx int, _ string) ([][]driver.Value, error) {
+				switch idx {
+				case 1:
+					return [][]driver.Value{{true}}, nil
+				case 2:
+					return [][]driver.Value{{false}}, nil
+				case 3:
+					return [][]driver.Value{{int64(2)}}, nil
+				default:
+					t.Fatalf("unexpected query #%d", idx)
+					return nil, nil
+				}
+			},
+		}
+		n, err := countSnapshotsOnOldKey(t.Context(), s.open(t), phoneSnapshotCountQueries, 2, false)
+		require.NoError(t, err)
+		assert.Equal(t, 2, n)
+		assert.Empty(t, s.execs)
+		require.Len(t, s.queries, 3)
+		assert.Equal(t, phoneSnapshotCountQueries.legacy, s.queries[2])
+	})
+
+	t.Run("recovery state schema error is wrapped", func(t *testing.T) {
+		s := &snapshotStub{
+			queryFn: func(idx int, _ string) ([][]driver.Value, error) {
+				if idx == 1 {
+					return [][]driver.Value{{true}}, nil
+				}
+				return nil, errRekeyStubExec
+			},
+		}
+		_, err := countSnapshotsOnOldKey(t.Context(), s.open(t), totpSnapshotCountQueries, 2, false)
+		require.Error(t, err)
+		assert.ErrorIs(t, err, errRekeyStubExec)
+		assert.ErrorContains(t, err, "check recovery state schema")
+	})
+
+	t.Run("lock recovery states error is wrapped", func(t *testing.T) {
+		s := &snapshotStub{
+			execErrAt: 1,
+			queryFn: func(int, string) ([][]driver.Value, error) {
+				return [][]driver.Value{{true}}, nil
+			},
+		}
+		_, err := countSnapshotsOnOldKey(t.Context(), s.open(t), totpSnapshotCountQueries, 2, true)
+		require.Error(t, err)
+		assert.ErrorIs(t, err, errRekeyStubExec)
+		assert.ErrorContains(t, err, "lock recovery states for convergence check")
+	})
+
+	t.Run("lock recovery snapshots error is wrapped", func(t *testing.T) {
+		s := &snapshotStub{
+			execErrAt: 2,
+			queryFn: func(int, string) ([][]driver.Value, error) {
+				return [][]driver.Value{{true}}, nil
+			},
+		}
+		_, err := countSnapshotsOnOldKey(t.Context(), s.open(t), totpSnapshotCountQueries, 2, true)
+		require.Error(t, err)
+		assert.ErrorIs(t, err, errRekeyStubExec)
+		assert.ErrorContains(t, err, "lock recovery snapshots for convergence check")
+	})
+
+	t.Run("count query error is wrapped", func(t *testing.T) {
+		s := &snapshotStub{
+			queryFn: func(idx int, _ string) ([][]driver.Value, error) {
+				if idx <= 2 {
+					return [][]driver.Value{{true}}, nil
+				}
+				return nil, errRekeyStubExec
+			},
+		}
+		_, err := countSnapshotsOnOldKey(t.Context(), s.open(t), totpSnapshotCountQueries, 2, false)
+		require.Error(t, err)
+		assert.ErrorIs(t, err, errRekeyStubExec)
+		assert.ErrorContains(t, err, "count pending recovery snapshots")
+	})
+}
