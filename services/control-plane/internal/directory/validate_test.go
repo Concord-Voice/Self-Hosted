@@ -219,6 +219,8 @@ func TestValidate_ContentFilterIntegration(t *testing.T) {
 
 	_, err = directory.ValidateDescription("No NSFW, welcome to our Helldivers 2 community!")
 	require.NoError(t, err)
+	_, err = directory.ValidateDescription("The official Acme Gaming server on Concord")
+	require.NoError(t, err)
 	_, err = directory.ValidateKeywords([]string{"Nightwatch", "Helldivers 2"})
 	require.NoError(t, err)
 }

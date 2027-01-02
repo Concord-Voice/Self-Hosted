@@ -1,0 +1,1 @@
+-- Validation state only; 000315 down restores the original bundle_slot CHECK constraint.

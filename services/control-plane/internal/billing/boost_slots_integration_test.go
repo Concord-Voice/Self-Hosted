@@ -570,3 +570,68 @@ func TestBoostSlot_CodeSourcedAssignMoveRevoke(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, entitlements.TierGroundspeed, tierB)
 }
+
+func TestBoostSlot_PermanentCodeSourcedHypersonicMach3AssignMoveRevoke(t *testing.T) {
+	fake := newFakeStripe(t)
+	fake.seedCatalog()
+	env := newTestService(t, fake)
+	now := time.Unix(1800000000, 0).UTC()
+	env.Svc.now = func() time.Time { return now }
+
+	user := uuid.New()
+	_, err := env.DB.Exec(`
+		INSERT INTO users (id, email, username, password_hash, email_verified)
+		VALUES ($1, $2, $3, 'hash', TRUE)`, user, "perm-code-slot@example.com", "permcodeslotuser")
+	require.NoError(t, err)
+	srvA := createServerAndMember(t, env, user, false)
+	srvB := createServerAndMember(t, env, user, false)
+
+	var subID uuid.UUID
+	require.NoError(t, env.DB.QueryRow(`
+		INSERT INTO subscriptions (user_id, tier, plan, status, source, current_period_end)
+		VALUES ($1, 'premium', 'hypersonic_mach3', 'active', 'code', NULL)
+		RETURNING id
+	`, user).Scan(&subID))
+	_, err = env.DB.Exec(`
+		INSERT INTO bundle_boost_slots (subscription_id, owner_user_id, tier)
+		VALUES ($1, $2, 'mach3')
+	`, subID, user)
+	require.NoError(t, err)
+
+	w := putBoostSlot(env.Svc, user, srvA)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	var resp boostSlotResp
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	assert.Equal(t, entitlements.TierMach3, resp.Slot.Tier)
+	require.NotNil(t, resp.Slot.AssignedServerID)
+	assert.Equal(t, srvA.String(), *resp.Slot.AssignedServerID)
+
+	var periodEnd sql.NullTime
+	require.NoError(t, env.DB.QueryRow(`
+		SELECT current_period_end FROM server_subscriptions
+		WHERE server_id = $1 AND source = 'bundle_slot' AND status = 'active'
+	`, srvA).Scan(&periodEnd))
+	assert.False(t, periodEnd.Valid, "permanent bundle boost slot server_subscription must have NULL current_period_end")
+
+	tierA, err := entitlements.ResolveServerTierCheckedTx(t.Context(), env.DB, srvA.String())
+	require.NoError(t, err)
+	assert.Equal(t, entitlements.TierMach3, tierA)
+
+	// Move A -> B (arms 72h cooldown).
+	w = putBoostSlot(env.Svc, user, srvB)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	require.NotNil(t, resp.Slot.CooldownUntil)
+
+	// Immediate move back B -> A is rejected by cooldown.
+	w = putBoostSlot(env.Svc, user, srvA)
+	require.Equal(t, http.StatusConflict, w.Code)
+	assert.Contains(t, w.Body.String(), boostSlotErrCooldown)
+
+	// Revoke returns 204 and drops srvB back to groundspeed.
+	w = deleteBoostSlot(env.Svc, user)
+	require.Equal(t, http.StatusNoContent, w.Code)
+	tierB, err := entitlements.ResolveServerTierCheckedTx(t.Context(), env.DB, srvB.String())
+	require.NoError(t, err)
+	assert.Equal(t, entitlements.TierGroundspeed, tierB)
+}

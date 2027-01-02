@@ -154,13 +154,24 @@ func (e *Engine) RedeemConfirmed(ctx context.Context, userID uuid.UUID, rawInput
 	}
 
 	// ── Step 4: apply the grant effect + back-fill (same tx) ───────────
-	// A premium code on a live, renewing Stripe subscription becomes credit
-	// instead (#2033 D1).
+	// A non-permanent premium code on a live, renewing Stripe subscription
+	// becomes credit instead (#2033 D1). Permanent grants cannot be priced as
+	// finite dollar credit and always apply directly.
 	var result GrantResult
-	sub, subscribed := stripeSub{}, false
+	sub, subscribed, isPermanent := stripeSub{}, false, false
 	if claim.grantKind == GrantPremiumSubscription {
-		if sub, subscribed, err = liveStripeSub(ctx, tx, userID); err != nil {
-			return RedeemOutcome{}, err
+		params, decErr := decodeParams(claim.grantBytes)
+		if decErr != nil {
+			return RedeemOutcome{}, fmt.Errorf("redemption: decode grant_params: %w", decErr)
+		}
+		var ok bool
+		if isPermanent, ok = isPermanentFromParams(params); !ok {
+			return RedeemOutcome{}, ErrCodeNotValid
+		}
+		if !isPermanent {
+			if sub, subscribed, err = liveStripeSub(ctx, tx, userID); err != nil {
+				return RedeemOutcome{}, err
+			}
 		}
 		if !subscribed {
 			if err := refuseSeatMember(ctx, tx, userID); err != nil {
@@ -168,7 +179,7 @@ func (e *Engine) RedeemConfirmed(ctx context.Context, userID uuid.UUID, rawInput
 			}
 		}
 	}
-	if subscribed && !sub.canceling {
+	if subscribed && !sub.canceling && !isPermanent {
 		result, err = e.creditGrant(ctx, tx, sub, claim, redemptionID, confirmCredit)
 		if err == nil {
 			err = linkSubscription(ctx, tx, result, redemptionID)

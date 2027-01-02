@@ -236,6 +236,11 @@ func TestCheckDirectory_BenignAndScunthorpeAllowed(t *testing.T) {
 		"Example foobar snippets and code reviews.",
 		"Wir spielen nicht kompetitiv",
 		"Comunidad de café negro y gatos negros.",
+		"The official Acme Gaming community on Concord",
+		"Official Acme server on Concord",
+		"Official community hosted on Concord",
+		"ConcordOfficial announcements",
+		"Offcl community on Concord",
 	}
 	for _, desc := range allowedDescriptions {
 		require.NoError(t, contentfilter.CheckDirectoryDescription(desc), "benign description %q must not false-positive", desc)
@@ -260,10 +265,8 @@ func TestCheckDirectoryDescription_BlockedCases(t *testing.T) {
 		"Welcome to Concord Voice!",
 		"Welcome to C o n c o r d V o i c e",
 		"Welcome to ConcordStaff",
-		"ConcordOfficial announcements",
 		"C o n c o r d S t a f f",
 		"C o n c o r d Staff",
-		"Official C o n c o r d",
 		"Concord S t a f f",
 		"Welcome to Concord V o i c e",
 		"Welcome to Concord V o i c e!",

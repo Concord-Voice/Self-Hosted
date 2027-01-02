@@ -76,6 +76,12 @@ func TestMigration000245_BundleBillingUpDownRoundTripAndGuards(t *testing.T) {
 	require.NoError(t, err)
 	defer migrationRollback(t, tx)
 
+	// Step back 000316 -> 000315 so appliedSrvSubs matches 000247/000248.
+	_, err = tx.Exec(migrationReadFile(t, "../../migrations/000316_validate_permanent_bundle_boost_slots.down.sql"))
+	require.NoError(t, err)
+	_, err = tx.Exec(migrationReadFile(t, "../../migrations/000315_permanent_bundle_boost_slots.down.sql"))
+	require.NoError(t, err)
+
 	appliedSubs := migrationSchemaSnapshot(t, tx, "subscriptions")
 	appliedSrvSubs := migrationSchemaSnapshot(t, tx, "server_subscriptions")
 

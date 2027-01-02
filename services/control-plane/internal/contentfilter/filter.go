@@ -116,16 +116,18 @@ var benignBrandWords = []string{
 }
 
 var (
-	foldedBrandRoots      []string
-	foldedAuthProxRoots   []string
-	authExactSet          map[string]struct{}
-	foldedBenignMaskWords []string
-	benignMaskSet         map[string]struct{}
-	severeExactSet        map[string]struct{}
-	severeSubstringRoots  []string
-	severeProximityRoots  []string
-	collapsedSevereRoots  map[string]struct{}
-	profanityExactSet     map[string]struct{}
+	foldedBrandRoots        []string
+	foldedAuthProxRoots     []string
+	authExactSet            map[string]struct{}
+	foldedDescAuthProxRoots []string
+	descAuthExactSet        map[string]struct{}
+	foldedBenignMaskWords   []string
+	benignMaskSet           map[string]struct{}
+	severeExactSet          map[string]struct{}
+	severeSubstringRoots    []string
+	severeProximityRoots    []string
+	collapsedSevereRoots    map[string]struct{}
+	profanityExactSet       map[string]struct{}
 )
 
 func init() {
@@ -135,6 +137,28 @@ func init() {
 	for _, r := range authorityProximityRoots {
 		authExactSet[r] = struct{}{}
 		authExactSet[foldLeet(r)] = struct{}{}
+	}
+	foldedDescAuthProxRoots = make([]string, 0, len(authorityProximityRoots))
+	for _, r := range authorityProximityRoots {
+		if r == "official" {
+			continue
+		}
+		foldedDescAuthProxRoots = append(foldedDescAuthProxRoots, foldLeet(r))
+	}
+	descAuthExactSet = make(map[string]struct{}, len(authExactSet))
+	for _, item := range authorityExactWords {
+		if item == "offcl" {
+			continue
+		}
+		descAuthExactSet[item] = struct{}{}
+		descAuthExactSet[foldLeet(item)] = struct{}{}
+	}
+	for _, r := range authorityProximityRoots {
+		if r == "official" {
+			continue
+		}
+		descAuthExactSet[r] = struct{}{}
+		descAuthExactSet[foldLeet(r)] = struct{}{}
 	}
 	initBenignMasks()
 	initSevereWordlists()
@@ -589,7 +613,7 @@ func hasWindowedImpersonation(groups []tokenGroup, posRuns []positionedRun) bool
 
 func checkPositionedRunsAtIndex(runs []positionedRun, lastBrand, lastAuth *int, maxWindow int) bool {
 	for _, pr := range runs {
-		rb, ra := matchesBrandCandidate(pr.text), matchesAuthorityToken(pr.text)
+		rb, ra := matchesBrandCandidate(pr.text), matchesDescriptionAuthorityToken(pr.text)
 		if (rb && pr.startIdx-*lastAuth <= maxWindow) || (ra && pr.startIdx-*lastBrand <= maxWindow) {
 			return true
 		}
@@ -644,15 +668,15 @@ func hasCombinedBrandAuthorityToken(tok string) bool {
 	if stripped == "" {
 		return false
 	}
-	return matchesAuthorityToken(stripped)
+	return matchesDescriptionAuthorityToken(stripped)
 }
 
 func scanGroupImpersonation(g tokenGroup) (hasBrand, hasAuth bool) {
 	hasBrand = matchesBrandCandidate(g.compact)
-	hasAuth = matchesAuthorityToken(g.compact)
+	hasAuth = matchesDescriptionAuthorityToken(g.compact)
 	for _, sub := range g.subtokens {
 		hasBrand = hasBrand || matchesBrandCandidate(sub)
-		hasAuth = hasAuth || matchesAuthorityToken(sub)
+		hasAuth = hasAuth || matchesDescriptionAuthorityToken(sub)
 	}
 	return hasBrand, hasAuth
 }
@@ -698,32 +722,40 @@ var benignAuthorityWords = map[string]struct{}{
 }
 
 func matchesAuthorityToken(tok string) bool {
-	if matchesAuthorityForm(tok) {
+	return matchesAuthorityTokenWith(tok, authExactSet, foldedAuthProxRoots)
+}
+
+func matchesDescriptionAuthorityToken(tok string) bool {
+	return matchesAuthorityTokenWith(tok, descAuthExactSet, foldedDescAuthProxRoots)
+}
+
+func matchesAuthorityTokenWith(tok string, exactSet map[string]struct{}, proxRoots []string) bool {
+	if matchesAuthorityFormWith(tok, exactSet, proxRoots) {
 		return true
 	}
 	trimmed := strings.Trim(tok, "!|@$")
-	return trimmed != tok && matchesAuthorityForm(trimmed)
+	return trimmed != tok && matchesAuthorityFormWith(trimmed, exactSet, proxRoots)
 }
 
-func matchesAuthorityForm(tok string) bool {
+func matchesAuthorityFormWith(tok string, exactSet map[string]struct{}, proxRoots []string) bool {
 	if tok == "" {
 		return false
 	}
 	if _, benign := benignAuthorityWords[tok]; benign {
 		return false
 	}
-	if _, ok := authExactSet[tok]; ok {
+	if _, ok := exactSet[tok]; ok {
 		return true
 	}
 	folded := foldLeet(tok)
 	collapsed := CollapseRepeats(folded)
-	if _, ok := authExactSet[folded]; ok {
+	if _, ok := exactSet[folded]; ok {
 		return true
 	}
-	if _, ok := authExactSet[collapsed]; ok {
+	if _, ok := exactSet[collapsed]; ok {
 		return true
 	}
-	for _, root := range foldedAuthProxRoots {
+	for _, root := range proxRoots {
 		if DamerauLevenshteinWithin1(folded, root) || DamerauLevenshteinWithin1(collapsed, root) {
 			return true
 		}

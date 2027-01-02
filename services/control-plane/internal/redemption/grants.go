@@ -130,36 +130,84 @@ const (
 )
 
 func includedMachTierForPlan(plan string) string {
-	if plan == PlanHypersonicMach1 {
+	switch plan {
+	case PlanHypersonicMach1, PlanWingMach1, PlanSquadron4Mach1, PlanSquadron8Mach1, PlanSquadron12Mach1:
 		return "mach1"
+	case PlanHypersonicMach2, PlanWingMach2, PlanSquadron4Mach2, PlanSquadron8Mach2, PlanSquadron12Mach2:
+		return "mach2"
+	case PlanHypersonicMach3, PlanWingMach3, PlanSquadron4Mach3, PlanSquadron8Mach3, PlanSquadron12Mach3:
+		return "mach3"
+	default:
+		return ""
 	}
-	return ""
+}
+
+func machTierRank(tier string) int {
+	switch tier {
+	case "mach1":
+		return 1
+	case "mach2":
+		return 2
+	case "mach3":
+		return 3
+	default:
+		return 0
+	}
 }
 
 func resolveEffectivePlan(requestedPlan string, hasExisting bool, existingPlan sql.NullString) string {
-	if includedMachTierForPlan(requestedPlan) != "" {
-		return requestedPlan
-	}
-	if hasExisting && existingPlan.Valid && includedMachTierForPlan(existingPlan.String) != "" {
-		return existingPlan.String
+	reqRank := machTierRank(includedMachTierForPlan(requestedPlan))
+	if hasExisting && existingPlan.Valid {
+		existingRank := machTierRank(includedMachTierForPlan(existingPlan.String))
+		if existingRank > reqRank {
+			return existingPlan.String
+		}
 	}
 	return requestedPlan
 }
 
-func formatPremiumGrantDescription(effectivePlan string, days, months int) string {
-	if effectivePlan == PlanHypersonicMach1 {
+var planDisplayNames = map[string]string{
+	PlanSupersonic:      "Supersonic",
+	PlanWing:            "Wing",
+	PlanHypersonicMach1: "Hypersonic (Mach 1)",
+	PlanHypersonicMach2: "Hypersonic (Mach 2)",
+	PlanHypersonicMach3: "Hypersonic (Mach 3)",
+	PlanWingMach1:       "Wing + Mach 1",
+	PlanWingMach2:       "Wing + Mach 2",
+	PlanWingMach3:       "Wing + Mach 3",
+	PlanSquadron4Mach1:  "Squadron-4 (Mach 1)",
+	PlanSquadron4Mach2:  "Squadron-4 (Mach 2)",
+	PlanSquadron4Mach3:  "Squadron-4 (Mach 3)",
+	PlanSquadron8Mach1:  "Squadron-8 (Mach 1)",
+	PlanSquadron8Mach2:  "Squadron-8 (Mach 2)",
+	PlanSquadron8Mach3:  "Squadron-8 (Mach 3)",
+	PlanSquadron12Mach1: "Squadron-12 (Mach 1)",
+	PlanSquadron12Mach2: "Squadron-12 (Mach 2)",
+	PlanSquadron12Mach3: "Squadron-12 (Mach 3)",
+}
+
+func formatPremiumGrantDescription(effectivePlan string, permanent bool, days, months int) string {
+	if permanent {
+		name := planDisplayNames[effectivePlan]
+		if name == "" {
+			name = "Premium"
+		}
+		return fmt.Sprintf("Permanent %s unlocked", name)
+	}
+	if includedMachTierForPlan(effectivePlan) != "" {
+		name := planDisplayNames[effectivePlan]
 		if days > 0 {
 			unit := "day"
 			if days != 1 {
 				unit = "days"
 			}
-			return fmt.Sprintf("Hypersonic (Mach 1) unlocked for %d %s", days, unit)
+			return fmt.Sprintf("%s unlocked for %d %s", name, days, unit)
 		}
 		unit := "month"
 		if months != 1 {
 			unit = "months"
 		}
-		return fmt.Sprintf("Hypersonic (Mach 1) unlocked for %d %s", months, unit)
+		return fmt.Sprintf("%s unlocked for %d %s", name, months, unit)
 	}
 	if days > 0 {
 		unit := "day"
@@ -173,6 +221,36 @@ func formatPremiumGrantDescription(effectivePlan string, days, months int) strin
 		unit = "months"
 	}
 	return fmt.Sprintf("Premium unlocked for %d %s", months, unit)
+}
+
+func isPermanentFromParams(params map[string]any) (bool, bool) {
+	v, ok := params["permanent"]
+	if !ok {
+		return false, true
+	}
+	b, ok := v.(bool)
+	if !ok {
+		return false, false
+	}
+	return b, true
+}
+
+func validatePermanentParams(params map[string]any) (bool, error) {
+	if params == nil {
+		return false, nil
+	}
+	perm, ok := isPermanentFromParams(params)
+	if !ok {
+		return false, errIssuePermanentInvalid
+	}
+	if perm {
+		_, hasDays := params["days"]
+		_, hasMonths := params["months"]
+		if hasDays || hasMonths {
+			return false, errIssuePermanentDuration
+		}
+	}
+	return perm, nil
 }
 
 func parsePositiveIntParam(v any) (int, bool) {
@@ -257,6 +335,10 @@ func grantPremiumSubscription(ctx context.Context, tx *sql.Tx, userID uuid.UUID,
 	if !ok {
 		return GrantResult{}, ErrCodeNotValid
 	}
+	isPermanent, ok := isPermanentFromParams(params)
+	if !ok {
+		return GrantResult{}, ErrCodeNotValid
+	}
 
 	// The engine already holds the users row FOR UPDATE for this transaction
 	// (lockUser, taken before the code claim and the ledger insert). That lock
@@ -296,26 +378,32 @@ func grantPremiumSubscription(ctx context.Context, tx *sql.Tx, userID uuid.UUID,
 	}
 
 	// Extend from the later of NOW() and the existing period end so an already-
-	// active premium stacks rather than truncates.
-	base := time.Now()
-	if hasExisting && periodEnd.Valid && periodEnd.Time.After(base) {
-		base = periodEnd.Time
-	}
-	var stripeEnd sql.NullTime
-	if err := tx.QueryRowContext(ctx, `
-		SELECT MAX(COALESCE(cancel_at, current_period_end))
-		  FROM subscriptions
-		 WHERE user_id = $1
-		   AND source = 'stripe'
-		   AND `+entitlements.LiveRowPredicate, userID).Scan(&stripeEnd); err != nil {
-		return GrantResult{}, fmt.Errorf("redemption: read stripe period end: %w", err)
-	}
-	if stripeEnd.Valid && stripeEnd.Time.After(base) {
-		base = stripeEnd.Time
-	}
-	newEnd := base.AddDate(0, months, 0)
-	if days > 0 {
-		newEnd = base.AddDate(0, 0, days)
+	// active premium stacks rather than truncates. Permanent grants (either this
+	// code or an already-permanent existing row) keep current_period_end NULL.
+	var newEnd sql.NullTime
+	effectivePermanent := isPermanent || (hasExisting && !periodEnd.Valid)
+	if !effectivePermanent {
+		base := time.Now()
+		if hasExisting && periodEnd.Valid && periodEnd.Time.After(base) {
+			base = periodEnd.Time
+		}
+		var stripeEnd sql.NullTime
+		if err := tx.QueryRowContext(ctx, `
+			SELECT MAX(COALESCE(cancel_at, current_period_end))
+			  FROM subscriptions
+			 WHERE user_id = $1
+			   AND source = 'stripe'
+			   AND `+entitlements.LiveRowPredicate, userID).Scan(&stripeEnd); err != nil {
+			return GrantResult{}, fmt.Errorf("redemption: read stripe period end: %w", err)
+		}
+		if stripeEnd.Valid && stripeEnd.Time.After(base) {
+			base = stripeEnd.Time
+		}
+		endTime := base.AddDate(0, months, 0)
+		if days > 0 {
+			endTime = base.AddDate(0, 0, days)
+		}
+		newEnd = sql.NullTime{Time: endTime, Valid: true}
 	}
 	effectivePlan := resolveEffectivePlan(requestedPlan, hasExisting, existingPlan)
 
@@ -370,7 +458,7 @@ func grantPremiumSubscription(ctx context.Context, tx *sql.Tx, userID uuid.UUID,
 	}
 
 	return GrantResult{
-		Description:    formatPremiumGrantDescription(effectivePlan, days, months),
+		Description:    formatPremiumGrantDescription(effectivePlan, effectivePermanent, days, months),
 		SubscriptionID: uuid.NullUUID{UUID: subID, Valid: true},
 		TierChanged:    true,
 		OldTier:        oldTier,
@@ -382,7 +470,7 @@ func grantPremiumSubscription(ctx context.Context, tx *sql.Tx, userID uuid.UUID,
 	}, nil
 }
 
-func syncCodeBoostSlotTx(ctx context.Context, tx *sql.Tx, subID, userID uuid.UUID, machTier string, newEnd time.Time) (serverID uuid.NullUUID, oldServerTier, newServerTier string, err error) {
+func syncCodeBoostSlotTx(ctx context.Context, tx *sql.Tx, subID, userID uuid.UUID, machTier string, newEnd sql.NullTime) (serverID uuid.NullUUID, oldServerTier, newServerTier string, err error) {
 	// Read the current assignment WITHOUT locking the slot so we can acquire
 	// the server lock before mutating bundle_boost_slots, matching server
 	// deletion's server -> slot lock order.

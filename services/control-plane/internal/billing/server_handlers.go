@@ -191,7 +191,8 @@ func (s *Service) loadServerBillingMeta(ctx context.Context, serverID, userID st
 		WHERE server_id = $1
 		  AND status IN ('active', 'trialing', 'past_due')
 		  AND (
-			(source IN ('stripe', 'bundle_slot', 'afterburner') AND current_period_end > NOW() - INTERVAL '6 hours')
+			(source IN ('stripe', 'afterburner') AND current_period_end > NOW() - INTERVAL '6 hours')
+			OR (source = 'bundle_slot' AND (current_period_end IS NULL OR current_period_end > NOW() - INTERVAL '6 hours'))
 			OR (source = 'code' AND (current_period_end IS NULL OR current_period_end > NOW()))
 		  )
 		ORDER BY CASE tier

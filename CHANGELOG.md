@@ -34,6 +34,7 @@ The API description now lists every route that takes a code in the request body.
 
 ### Added
 
+- **Redemption:** Supported permanent (`"permanent": true`, `current_period_end = NULL`) single-use `premium:subscription` codes and all bundled plans (`hypersonic_mach1..3`, `wing_mach1..3`, `squadron{4,8,12}_mach{1..3}`) in `issue-codes` (`--permanent`), `internal/redemption`, `internal/billing`, `internal/subscriptions`, and `internal/entitlements` (migrations `000315`–`000316`).
 - **Redemption & Promotions:** Added account-bound single-use redemption codes (`target_user_id`), `hypersonic_mach1` and exact-day (`days`) subscription grants with code-sourced boost-slot provisioning and expiry-sweep detachment, day-based code credit pricing, `CodeDTO.plan` on `GET /api/v1/subscriptions/me`, a branded promotional grant email template, and the crash-resumable `promo-campaign` operator CLI (`migrations 000311`–`000314`).
 - **Connections:** Added the CVNet-only encrypted connection descriptor vault API (`GET`/`PUT`/`DELETE /api/v1/users/me/connection-vault`), migration `000310`, `connectionVaultSync` capability flag (`true` on SaaS, `false` on self-hosted), atomic password-change rotation (`sync_domains.connection_vault`), destructive key-reset cleanup, and ADR 0054. (`Desktop#91`)
 - **Accounts:** Added the standalone browser Account Recovery Portal (`client/admin/recovery/` → `dist-recovery/`), served by the control plane at `/recovery/` only when `ACCOUNT_RECOVERY_WINDOW=true` (`404` when false) with strict CSP, `Referrer-Policy: no-referrer`, `Cache-Control: no-store`, query-string rejection (`400`), zero browser storage, and nginx proxy routes. Includes a user-facing account recovery and compromised-device guide. ([#938](https://github.com/Concord-Voice/Self-Hosted/issues/938))
@@ -43,6 +44,7 @@ The API description now lists every route that takes a code in the request body.
 
 ### Fixed
 
+- **Airspace:** Stopped flagging the terms `official` and `offcl` in public directory descriptions while preserving bare-name/keyword squatting checks and `Concord Voice`/`Concord Support` impersonation blocks.
 - **Account recovery:** Unconsumed recovery snapshots now stay available past their 24-hour expiry while an account is in `in_recovery`, so the hourly cleanup no longer deletes them or ends portal re-entry before recovery finishes. Normal 24-hour expiry is unchanged for all other states, and completion now marks expired snapshots consumed so the next cleanup removes them.
 - **MFA:** `GET /api/v1/mfa/status` now reports `email_phone_hardened` as `false` while phone verification is disabled on the server, and email/phone settings mutations clear any stale pairing flag instead of blocking with `409 Conflict` while existing sign-in and recovery checks stay fail-closed.
 - **API description:** `docs/api/openapi.yaml` now lists the three routes that take an invite or friend code in the request body, so that the code stays out of the URL: `POST /invites/preview`, `POST /friends/codes/preview` and `POST /friends/codes/claim`. (#114)

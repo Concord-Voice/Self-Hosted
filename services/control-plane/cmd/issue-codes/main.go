@@ -38,6 +38,7 @@ type issueOptions struct {
 	Months     int
 	Days       int
 	Plan       string
+	Permanent  bool
 	Count      int
 	Prefix     string
 	SingleUse  bool
@@ -85,7 +86,8 @@ func parseFlags(fs *flag.FlagSet, args []string) issueOptions {
 		grantKind  = fs.String("grant-kind", "", "Grant catalog key (e.g. premium:subscription, feature:custom_themes, cosmetic:profile_badge)")
 		months     = fs.Int("months", 0, "Months for premium:subscription grants (sets grant_params {\"months\":N}); ignored for other kinds")
 		days       = fs.Int("days", 0, "Exact days for premium:subscription grants (1..36500, mutually exclusive with --months)")
-		plan       = fs.String("plan", "", "Plan for premium:subscription grants: supersonic (the default when unset), wing, or hypersonic_mach1. Sets grant_params {\"plan\":P}")
+		plan       = fs.String("plan", "", "Plan for premium:subscription grants: supersonic (default), wing, hypersonic_mach1..3, wing_mach1..3, or squadron{4,8,12}_mach{1..3}. Sets grant_params {\"plan\":P}")
+		permanent  = fs.Bool("permanent", false, "Mint a permanent (never-expiring) single-use premium:subscription grant; mutually exclusive with --months and --days")
 		count      = fs.Int("count", 1, "Number of codes to mint")
 		prefix     = fs.String("prefix", "", "Non-secret support prefix (e.g. CV, PROMO); ≤16 chars")
 		singleUse  = fs.Bool("single-use", true, "Mark codes single-use (one-off). Set --single-use=false for promo codes")
@@ -104,6 +106,7 @@ func parseFlags(fs *flag.FlagSet, args []string) issueOptions {
 		Months:     *months,
 		Days:       *days,
 		Plan:       *plan,
+		Permanent:  *permanent,
 		Count:      *count,
 		Prefix:     *prefix,
 		SingleUse:  *singleUse,
@@ -156,6 +159,9 @@ func buildSpec(opts issueOptions) (redemption.IssueSpec, error) {
 		expiresAt = &t
 	}
 
+	if opts.Permanent && (opts.Months > 0 || opts.Days > 0) {
+		return redemption.IssueSpec{}, fmt.Errorf("--permanent cannot be used with --months or --days")
+	}
 	if opts.Days > 0 && opts.Months > 0 {
 		return redemption.IssueSpec{}, fmt.Errorf("--days and --months are mutually exclusive")
 	}
@@ -167,8 +173,11 @@ func buildSpec(opts issueOptions) (redemption.IssueSpec, error) {
 		return redemption.IssueSpec{}, fmt.Errorf("--months must be positive")
 	}
 	var params map[string]any
-	if opts.Months > 0 || opts.Days > 0 || opts.Plan != "" {
+	if opts.Months > 0 || opts.Days > 0 || opts.Plan != "" || opts.Permanent {
 		params = map[string]any{}
+	}
+	if opts.Permanent {
+		params["permanent"] = true
 	}
 	if opts.Months > 0 {
 		params["months"] = opts.Months
@@ -177,7 +186,7 @@ func buildSpec(opts issueOptions) (redemption.IssueSpec, error) {
 		params["days"] = opts.Days
 	}
 	if opts.Plan != "" {
-		// The issuer refuses a plan other than supersonic, wing, or hypersonic_mach1.
+		// The issuer validates the plan allowlist.
 		params["plan"] = opts.Plan
 	}
 
