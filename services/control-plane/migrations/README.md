@@ -89,7 +89,14 @@ ALTER TABLE users ADD COLUMN status VARCHAR(20) DEFAULT 'active';
 ALTER TABLE users DROP COLUMN IF EXISTS status;
 ```
 
-## Existing Migrations (000001–000314)
+## Existing Migrations (000001–000316)
+
+### Permanent bundled boost slots
+
+| # | Name | Description |
+| --- | --- | --- |
+| 000315 | permanent_bundle_boost_slots | Relaxes `server_subscriptions_bundle_slot_check` (`NOT VALID`) to allow `current_period_end IS NULL` on permanent code-sourced `bundle_slot` rows. Guarded down refuses while any permanent `bundle_slot` row exists. |
+| 000316 | validate_permanent_bundle_boost_slots | Validates `server_subscriptions_bundle_slot_check` in a separate transaction (`SHARE UPDATE EXCLUSIVE`). Down is a no-op (`000315` down restores the original CHECK constraint). |
 
 ### Promotional campaigns & account-bound redemption codes
 

@@ -591,3 +591,47 @@ func TestStartExpirySweepWorkerWithServer_DetachesSlotAndStartsVanityGrace(t *te
 		return len(srvNotifier.calls) == 1 && srvNotifier.calls[0] == [3]string{serverID.String(), "mach2", "groundspeed"}
 	}, 2*time.Second, 20*time.Millisecond)
 }
+
+func TestExpirySweeper_PermanentCodeBoostSlotIsNeverSwept(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	ctx := context.Background()
+
+	user := ts.CreateTestUser(t, "expiry_perm_mach3")
+	userID := uuid.MustParse(user.ID)
+	var serverID uuid.UUID
+	require.NoError(t, ts.DB.QueryRow(`
+		INSERT INTO servers (name, owner_id)
+		VALUES ('Permanent Boost Server', $1)
+		RETURNING id`, userID).Scan(&serverID))
+
+	var subID, slotID uuid.UUID
+	require.NoError(t, ts.DB.QueryRow(`
+		INSERT INTO subscriptions (user_id, tier, plan, status, source, current_period_end)
+		VALUES ($1, 'premium', 'hypersonic_mach3', 'active', 'code', NULL)
+		RETURNING id`, userID).Scan(&subID))
+	require.NoError(t, ts.DB.QueryRow(`
+		INSERT INTO bundle_boost_slots (subscription_id, owner_user_id, tier, assigned_server_id, assigned_at)
+		VALUES ($1, $2, 'mach3', $3, NOW())
+		RETURNING id`, subID, userID, serverID).Scan(&slotID))
+	_, err := ts.DB.Exec(`
+		INSERT INTO server_subscriptions (server_id, payer_user_id, tier, status, source, bundle_slot_id, current_period_start, current_period_end)
+		VALUES ($1, $2, 'mach3', 'active', 'bundle_slot', $3, NOW(), NULL)`, serverID, userID, slotID)
+	require.NoError(t, err)
+
+	changer := &recordingTierChange{}
+	sweeper := subscriptions.NewExpirySweeperWith(ts.DB, logger.New("test"), changer)
+	swept, err := sweeper.SweepExpired(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, 0, swept)
+	assert.Equal(t, "active", statusOf(t, ts.DB, subID))
+	assert.Empty(t, changer.calls)
+
+	var assigned sql.NullString
+	require.NoError(t, ts.DB.QueryRow(`SELECT assigned_server_id::text FROM bundle_boost_slots WHERE id = $1`, slotID).Scan(&assigned))
+	assert.True(t, assigned.Valid)
+	assert.Equal(t, serverID.String(), assigned.String)
+
+	var srvStatus string
+	require.NoError(t, ts.DB.QueryRow(`SELECT status FROM server_subscriptions WHERE bundle_slot_id = $1 AND source = 'bundle_slot'`, slotID).Scan(&srvStatus))
+	assert.Equal(t, "active", srvStatus)
+}

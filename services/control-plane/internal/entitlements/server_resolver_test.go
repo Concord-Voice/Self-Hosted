@@ -153,6 +153,30 @@ func TestResolveServerTierCheckedTx_SixHourRenewalBuffer(t *testing.T) {
 	tier, err = entitlements.ResolveServerTierCheckedTx(ctx, ts.DB, sCode)
 	require.NoError(t, err)
 	assert.Equal(t, entitlements.TierGroundspeed, tier)
+
+	// Permanent bundle_slot (current_period_end IS NULL) resolves to mach3 in single & batch queries.
+	sPerm := insertServer(t, ts)
+	var permSubID, permSlotID string
+	require.NoError(t, ts.DB.QueryRow(`
+		INSERT INTO subscriptions (user_id, tier, plan, status, source, current_period_end)
+		VALUES ($1, 'premium', 'hypersonic_mach3', 'active', 'code', NULL)
+		RETURNING id::text
+	`, owner).Scan(&permSubID))
+	require.NoError(t, ts.DB.QueryRow(`
+		INSERT INTO bundle_boost_slots (subscription_id, owner_user_id, tier)
+		VALUES ($1, $2, 'mach3')
+		RETURNING id::text
+	`, permSubID, owner).Scan(&permSlotID))
+	_, err = ts.DB.Exec(`
+		INSERT INTO server_subscriptions (server_id, payer_user_id, tier, status, source, bundle_slot_id, current_period_end)
+		VALUES ($1, $2, 'mach3', 'active', 'bundle_slot', $3, NULL)
+	`, sPerm, owner, permSlotID)
+	require.NoError(t, err)
+	tier, err = entitlements.ResolveServerTierCheckedTx(ctx, ts.DB, sPerm)
+	require.NoError(t, err)
+	assert.Equal(t, entitlements.TierMach3, tier)
+	batch := entitlements.ResolveServerTiers(ctx, ts.DB, []string{sPerm})
+	assert.Equal(t, entitlements.TierMach3, batch[sPerm])
 }
 
 func TestResolveServerTierForInstanceTx_SelfHostedShortCircuits(t *testing.T) {

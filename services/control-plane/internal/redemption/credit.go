@@ -20,12 +20,26 @@ import (
 // code is never stranded as credit nothing will spend.
 
 // Plans a premium code can name in grant_params {"plan": ...}. They mirror
-// billing.PlanSupersonic, billing.PlanWing, and billing.PlanHypersonicMach1;
-// billing imports this package, so it cannot be imported back.
+// billing's plan constants; billing imports this package, so it cannot be
+// imported back.
 const (
 	PlanSupersonic      = "supersonic"
 	PlanWing            = "wing"
 	PlanHypersonicMach1 = "hypersonic_mach1"
+	PlanHypersonicMach2 = "hypersonic_mach2"
+	PlanHypersonicMach3 = "hypersonic_mach3"
+	PlanWingMach1       = "wing_mach1"
+	PlanWingMach2       = "wing_mach2"
+	PlanWingMach3       = "wing_mach3"
+	PlanSquadron4Mach1  = "squadron4_mach1"
+	PlanSquadron4Mach2  = "squadron4_mach2"
+	PlanSquadron4Mach3  = "squadron4_mach3"
+	PlanSquadron8Mach1  = "squadron8_mach1"
+	PlanSquadron8Mach2  = "squadron8_mach2"
+	PlanSquadron8Mach3  = "squadron8_mach3"
+	PlanSquadron12Mach1 = "squadron12_mach1"
+	PlanSquadron12Mach2 = "squadron12_mach2"
+	PlanSquadron12Mach3 = "squadron12_mach3"
 )
 
 // ErrCreditUnavailable means the code would become credit but cannot (billing
@@ -129,11 +143,21 @@ func codePlanFromParams(params map[string]any) (string, bool) {
 	if !ok {
 		return PlanSupersonic, true
 	}
-	p, _ := v.(string)
-	if p != PlanSupersonic && p != PlanWing && p != PlanHypersonicMach1 {
+	p, ok := v.(string)
+	if !ok {
 		return "", false
 	}
-	return p, true
+	switch p {
+	case PlanSupersonic, PlanWing,
+		PlanHypersonicMach1, PlanHypersonicMach2, PlanHypersonicMach3,
+		PlanWingMach1, PlanWingMach2, PlanWingMach3,
+		PlanSquadron4Mach1, PlanSquadron4Mach2, PlanSquadron4Mach3,
+		PlanSquadron8Mach1, PlanSquadron8Mach2, PlanSquadron8Mach3,
+		PlanSquadron12Mach1, PlanSquadron12Mach2, PlanSquadron12Mach3:
+		return p, true
+	default:
+		return "", false
+	}
 }
 
 // creditGrant prices the claimed premium code as credit on sub and queues it

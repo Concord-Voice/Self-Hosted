@@ -419,3 +419,36 @@ func TestBuildSpec_DaysAndHypersonicMach1(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "--days must be positive")
 }
+
+func TestBuildSpec_PermanentHypersonicMach3(t *testing.T) {
+	fs := flag.NewFlagSet("issue-codes", flag.ContinueOnError)
+	opts := parseFlags(fs, []string{"-grant-kind=premium:subscription", "-plan=hypersonic_mach3", "-permanent"})
+	spec, err := buildSpec(opts)
+	require.NoError(t, err)
+	assert.Equal(t, true, spec.GrantParams["permanent"])
+	assert.Equal(t, redemption.PlanHypersonicMach3, spec.GrantParams["plan"])
+	_, hasMonths := spec.GrantParams["months"]
+	_, hasDays := spec.GrantParams["days"]
+	assert.False(t, hasMonths)
+	assert.False(t, hasDays)
+
+	_, err = buildSpec(issueOptions{
+		GrantKind:  redemption.GrantPremiumSubscription,
+		Plan:       redemption.PlanHypersonicMach3,
+		Permanent:  true,
+		Months:     12,
+		MaxRedeems: "1",
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "--permanent cannot be used with --months or --days")
+
+	_, err = buildSpec(issueOptions{
+		GrantKind:  redemption.GrantPremiumSubscription,
+		Plan:       redemption.PlanHypersonicMach3,
+		Permanent:  true,
+		Days:       30,
+		MaxRedeems: "1",
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "--permanent cannot be used with --months or --days")
+}

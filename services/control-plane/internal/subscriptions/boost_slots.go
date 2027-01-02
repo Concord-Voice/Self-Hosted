@@ -31,10 +31,10 @@ const boostSlotQuery = `SELECT b.id::text, b.tier, b.assigned_server_id::text, b
 	  AND s.status IN ('active', 'trialing', 'past_due')
 	  AND (
 		(s.source = 'stripe' AND s.current_period_end > NOW() - INTERVAL '6 hours')
-		OR (s.source = 'code' AND s.current_period_end IS NOT NULL AND s.current_period_end > NOW())
+		OR (s.source = 'code' AND (s.current_period_end IS NULL OR s.current_period_end > NOW()))
 	  )
 	ORDER BY CASE WHEN s.source = 'stripe' THEN 0 ELSE 1 END,
-	         s.current_period_end DESC,
+	         s.current_period_end DESC NULLS FIRST,
 	         s.created_at DESC,
 	         s.id
 	LIMIT 1`

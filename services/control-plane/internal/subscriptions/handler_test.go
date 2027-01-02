@@ -435,3 +435,31 @@ func TestGetMe_CodeSourcedHypersonicMach1ReturnsPlanAndBoostSlot(t *testing.T) {
 	require.NoError(t, err)
 	assert.NotContains(t, getMeBody(t, h, user), `"boost_slot"`)
 }
+
+func TestGetMe_PermanentCodeSourcedHypersonicMach3ReturnsPlanAndBoostSlot(t *testing.T) {
+	h, _, db := newTestHandler(t)
+	user := testhelpers.CreateUser(t, db)
+
+	var subID, slotID string
+	require.NoError(t, db.QueryRow(`
+		INSERT INTO subscriptions (user_id, tier, plan, status, source, current_period_end)
+		VALUES ($1, 'premium', 'hypersonic_mach3', 'active', 'code', NULL)
+		RETURNING id::text
+	`, user).Scan(&subID))
+	require.NoError(t, db.QueryRow(`
+		INSERT INTO bundle_boost_slots (subscription_id, owner_user_id, tier)
+		VALUES ($1, $2, 'mach3')
+		RETURNING id::text
+	`, subID, user).Scan(&slotID))
+
+	body := getMeBody(t, h, user)
+	var resp subscriptions.StatusDTO
+	require.NoError(t, json.Unmarshal([]byte(body), &resp))
+	require.NotNil(t, resp.Code)
+	assert.Nil(t, resp.Code.CurrentPeriodEnd)
+	require.NotNil(t, resp.Code.Plan)
+	assert.Equal(t, "hypersonic_mach3", *resp.Code.Plan)
+	require.NotNil(t, resp.BoostSlot)
+	assert.Equal(t, slotID, resp.BoostSlot.SlotID)
+	assert.Equal(t, "mach3", resp.BoostSlot.Tier)
+}

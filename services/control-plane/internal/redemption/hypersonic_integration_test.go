@@ -187,3 +187,84 @@ func TestGrantHypersonicMach1_NotifiesServerTierChangeOnLapsedExtend(t *testing.
 	require.Len(t, srvNotifier.calls, 1)
 	assert.Equal(t, [3]string{serverID.String(), "groundspeed", "mach1"}, srvNotifier.calls[0])
 }
+
+func TestGrantPermanentHypersonicMach3_StackingAndValidation(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	ctx := context.Background()
+	user := ts.CreateTestUser(t, "perm_mach3_user")
+	userID := uuid.MustParse(user.ID)
+
+	issuer := redemption.NewIssuer(ts.DB, redemption.NewCatalog(), redemption.NewDBAuditSink())
+	engine := redemption.NewEngine(ts.DB, redemption.NewCatalog(), nil)
+
+	// Validation: permanent cannot be non-single-use or combined with months/days.
+	_, err := issuer.Issue(ctx, redemption.IssueSpec{
+		GrantKind:   redemption.GrantPremiumSubscription,
+		GrantParams: map[string]any{"plan": redemption.PlanHypersonicMach3, "permanent": true},
+		Count:       1,
+		SingleUse:   false,
+		ExpiresAt:   func() *time.Time { exp := time.Now().Add(24 * time.Hour); return &exp }(),
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "single_use=true")
+
+	_, err = issuer.Issue(ctx, redemption.IssueSpec{
+		GrantKind:   redemption.GrantPremiumSubscription,
+		GrantParams: map[string]any{"plan": redemption.PlanHypersonicMach3, "permanent": true, "months": 1},
+		Count:       1,
+		SingleUse:   true,
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "permanent grants cannot be combined")
+
+	_, err = issuer.Issue(ctx, redemption.IssueSpec{
+		GrantKind:   redemption.GrantPremiumSubscription,
+		GrantParams: map[string]any{"plan": redemption.PlanHypersonicMach3, "permanent": "yes"},
+		Count:       1,
+		SingleUse:   true,
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "boolean")
+
+	// Mint and redeem permanent hypersonic_mach3 code.
+	codes, err := issuer.Issue(ctx, redemption.IssueSpec{
+		GrantKind:   redemption.GrantPremiumSubscription,
+		GrantParams: map[string]any{"plan": redemption.PlanHypersonicMach3, "permanent": true},
+		Count:       1,
+		SingleUse:   true,
+		Context:     redemption.IssuerContextCLI,
+	})
+	require.NoError(t, err)
+	out, err := engine.Redeem(ctx, userID, codes[0].Plaintext)
+	require.NoError(t, err)
+	assert.Equal(t, "Permanent Hypersonic (Mach 3) unlocked", out.Description)
+
+	var subID uuid.UUID
+	var plan string
+	var periodEnd sql.NullTime
+	require.NoError(t, ts.DB.QueryRow(`
+		SELECT id, plan, current_period_end FROM subscriptions
+		WHERE user_id = $1 AND source = 'code' AND status = 'active'`, userID).Scan(&subID, &plan, &periodEnd))
+	assert.Equal(t, redemption.PlanHypersonicMach3, plan)
+	assert.False(t, periodEnd.Valid, "permanent grant must have NULL current_period_end")
+
+	var slotTier string
+	require.NoError(t, ts.DB.QueryRow(`SELECT tier FROM bundle_boost_slots WHERE subscription_id = $1`, subID).Scan(&slotTier))
+	assert.Equal(t, "mach3", slotTier)
+
+	// Stacking a lower-tier timed code preserves hypersonic_mach3 AND permanent NULL period end.
+	lowerCodes, err := issuer.Issue(ctx, redemption.IssueSpec{
+		GrantKind:   redemption.GrantPremiumSubscription,
+		GrantParams: map[string]any{"plan": redemption.PlanHypersonicMach1, "days": 30},
+		Count:       1,
+		SingleUse:   true,
+		Context:     redemption.IssuerContextCLI,
+	})
+	require.NoError(t, err)
+	_, err = engine.Redeem(ctx, userID, lowerCodes[0].Plaintext)
+	require.NoError(t, err)
+
+	require.NoError(t, ts.DB.QueryRow(`SELECT plan, current_period_end FROM subscriptions WHERE id = $1`, subID).Scan(&plan, &periodEnd))
+	assert.Equal(t, redemption.PlanHypersonicMach3, plan)
+	assert.False(t, periodEnd.Valid, "stacking a timed code must not downgrade a permanent grant")
+}

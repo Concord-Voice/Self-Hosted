@@ -51,8 +51,11 @@ var (
 	errIssuePromoNoExpiry       = errors.New("redemption: unlimited promotional codes require an expires_at")
 	errIssuePrefixTooLong       = errors.New("redemption: code_prefix exceeds 16 chars")
 	errIssueBatchIDTooLong      = errors.New("redemption: batch_id exceeds 64 chars")
-	errIssuePlanUnknown         = errors.New("redemption: premium plan must be supersonic, wing, or hypersonic_mach1")
-	errIssueDurationInvalid     = errors.New("redemption: grant_params days (1..36500) and months are mutually exclusive")
+	errIssuePlanUnknown           = errors.New("redemption: premium plan must be supersonic, wing, hypersonic_mach1..3, wing_mach1..3, or squadron{4,8,12}_mach{1..3}")
+	errIssueDurationInvalid       = errors.New("redemption: grant_params days (1..36500) and months are mutually exclusive")
+	errIssuePermanentInvalid      = errors.New("redemption: grant_params permanent must be a boolean")
+	errIssuePermanentDuration     = errors.New("redemption: permanent grants cannot be combined with days or months")
+	errIssuePermanentNotSingleUse = errors.New("redemption: permanent grants require single_use=true")
 	errIssueSingleUseMaxRedeems = errors.New("redemption: single-use codes must have max_redemptions equal to 1")
 	errIssueMaxRedeemsInvalid   = errors.New("redemption: max_redemptions must be at least 1")
 	errIssueTargetUserInvalid   = errors.New("redemption: target_user_id requires count=1 and single_use=true")
@@ -115,6 +118,13 @@ func (i *Issuer) normalizeAndValidateSpec(spec IssueSpec) (IssueSpec, error) {
 		}
 		if err := validateDurationParams(spec.GrantParams); err != nil {
 			return IssueSpec{}, err
+		}
+		perm, err := validatePermanentParams(spec.GrantParams)
+		if err != nil {
+			return IssueSpec{}, err
+		}
+		if perm && !spec.SingleUse {
+			return IssueSpec{}, errIssuePermanentNotSingleUse
 		}
 	}
 	if spec.TargetUserID.Valid && (spec.Count != 1 || !spec.SingleUse) {

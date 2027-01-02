@@ -2160,7 +2160,8 @@ func detachErasedBoostSlotsTx(ctx context.Context, tx *sql.Tx, userID string, ow
 				  AND ss.tier IN ('mach2', 'mach3')
 				  AND ss.status IN ('active', 'trialing', 'past_due')
 				  AND (
-					(ss.source IN ('stripe', 'bundle_slot', 'afterburner') AND ss.current_period_end > NOW() - INTERVAL '6 hours')
+					(ss.source IN ('stripe', 'afterburner') AND ss.current_period_end > NOW() - INTERVAL '6 hours')
+					OR (ss.source = 'bundle_slot' AND (ss.current_period_end IS NULL OR ss.current_period_end > NOW() - INTERVAL '6 hours'))
 					OR (ss.source = 'code' AND (ss.current_period_end IS NULL OR ss.current_period_end > NOW()))
 				  )
 			  )

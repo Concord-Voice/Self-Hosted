@@ -238,7 +238,10 @@ func (h *Handler) handleIssueError(c *gin.Context, err error) {
 		errors.Is(err, errIssueSingleUseMaxRedeems),
 		errors.Is(err, errIssueMaxRedeemsInvalid),
 		errors.Is(err, errIssueTargetUserInvalid),
-		errors.Is(err, errIssueDurationInvalid):
+		errors.Is(err, errIssueDurationInvalid),
+		errors.Is(err, errIssuePermanentInvalid),
+		errors.Is(err, errIssuePermanentDuration),
+		errors.Is(err, errIssuePermanentNotSingleUse):
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 	default:
 		h.log.Error("redemption issue error", "error", err.Error())
