@@ -7,10 +7,8 @@ import (
 	"net/http"
 	"slices"
 
-	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/servertag"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
-	"github.com/lib/pq"
 )
 
 const (
@@ -88,75 +86,5 @@ func (h *Handler) queryChannelMembers(ctx context.Context, serverID string, view
 	if len(viewerIDs) == 0 {
 		return []MemberWithUser{}, nil
 	}
-
-	query := `
-		SELECT sm.user_id, u.username, u.display_name, u.bio, u.avatar_url, u.header_image_url, u.color_scheme,
-		       sm.role, sm.joined_at, sm.server_muted, sm.server_deafened, sm.timed_out_until,
-		       sm_badge.server_id, s_badge.tag_text, s_badge.tag_icon, s_badge.tag_color
-		FROM server_members sm
-		INNER JOIN users u ON sm.user_id = u.id
-		LEFT JOIN server_members sm_badge
-		    ON sm_badge.server_id = u.badge_server_id AND sm_badge.user_id = u.id
-		LEFT JOIN servers s_badge
-		    ON s_badge.id = sm_badge.server_id
-		WHERE sm.server_id = $1 AND sm.user_id = ANY($2::uuid[])
-		ORDER BY sm.joined_at ASC
-	`
-
-	rows, err := h.db.QueryContext(ctx, query, serverID, pq.Array(viewerIDs))
-	if err != nil {
-		h.log.Error("Failed to query channel members", "error", err)
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
-
-	members := []MemberWithUser{}
-	var rawTags []servertag.RawTag
-	for rows.Next() {
-		var member MemberWithUser
-		var timedOutUntil sql.NullTime
-		var badgeServerID, tagText, tagIcon, tagColor sql.NullString
-		err := rows.Scan(
-			&member.UserID,
-			&member.Username,
-			&member.DisplayName,
-			&member.Bio,
-			&member.AvatarURL,
-			&member.HeaderImageURL,
-			&member.ColorScheme,
-			&member.Role,
-			&member.JoinedAt,
-			&member.ServerMuted,
-			&member.ServerDeafened,
-			&timedOutUntil,
-			&badgeServerID,
-			&tagText,
-			&tagIcon,
-			&tagColor,
-		)
-		if err != nil {
-			h.log.Error("Failed to scan channel member", "error", err)
-			return nil, err
-		}
-		if timedOutUntil.Valid {
-			t := timedOutUntil.Time
-			member.TimedOutUntil = &t
-		}
-		members = append(members, member)
-		rawTags = append(rawTags, servertag.RawTag{
-			ServerID: badgeServerID.String,
-			Text:     tagText,
-			Icon:     tagIcon,
-			Color:    tagColor,
-		})
-	}
-	if err := rows.Err(); err != nil {
-		h.log.Error("Error iterating channel members", "error", err)
-		return nil, err
-	}
-	filteredTags := servertag.BatchFilterForDisplay(ctx, h.serverTiers, rawTags)
-	for i := range members {
-		members[i].ServerTag = filteredTags[i]
-	}
-	return members, nil
+	return h.queryServerMembersFiltered(ctx, serverID, viewerIDs)
 }

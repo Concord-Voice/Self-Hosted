@@ -30,6 +30,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"github.com/lib/pq"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -346,23 +347,30 @@ func (h *Handler) ListMemberPublicKeys(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"members": keys})
 }
 
+const serverMemberSelectFrom = `
+	SELECT sm.user_id, u.username, u.display_name, u.bio, u.avatar_url, u.header_image_url, u.color_scheme,
+	       sm.role, sm.joined_at, sm.server_muted, sm.server_deafened, sm.timed_out_until,
+	       sm_badge.server_id, s_badge.tag_text, s_badge.tag_icon, s_badge.tag_color
+	FROM server_members sm
+	INNER JOIN users u ON sm.user_id = u.id
+	LEFT JOIN server_members sm_badge
+	    ON sm_badge.server_id = u.badge_server_id AND sm_badge.user_id = u.id
+	LEFT JOIN servers s_badge
+	    ON s_badge.id = sm_badge.server_id`
+
 // queryServerMembers fetches all members of a server with user details.
 func (h *Handler) queryServerMembers(ctx context.Context, serverID string) ([]MemberWithUser, error) {
-	query := `
-		SELECT sm.user_id, u.username, u.display_name, u.bio, u.avatar_url, u.header_image_url, u.color_scheme,
-		       sm.role, sm.joined_at, sm.server_muted, sm.server_deafened, sm.timed_out_until,
-		       sm_badge.server_id, s_badge.tag_text, s_badge.tag_icon, s_badge.tag_color
-		FROM server_members sm
-		INNER JOIN users u ON sm.user_id = u.id
-		LEFT JOIN server_members sm_badge
-		    ON sm_badge.server_id = u.badge_server_id AND sm_badge.user_id = u.id
-		LEFT JOIN servers s_badge
-		    ON s_badge.id = sm_badge.server_id
-		WHERE sm.server_id = $1
-		ORDER BY sm.joined_at ASC
-	`
+	return h.queryServerMembersFiltered(ctx, serverID, nil)
+}
 
-	rows, err := h.db.QueryContext(ctx, query, serverID)
+func (h *Handler) queryServerMembersFiltered(ctx context.Context, serverID string, userIDs []string) ([]MemberWithUser, error) {
+	var rows *sql.Rows
+	var err error
+	if userIDs == nil {
+		rows, err = h.db.QueryContext(ctx, serverMemberSelectFrom+` WHERE sm.server_id = $1 ORDER BY sm.joined_at ASC`, serverID)
+	} else {
+		rows, err = h.db.QueryContext(ctx, serverMemberSelectFrom+` WHERE sm.server_id = $1 AND sm.user_id = ANY($2::uuid[]) ORDER BY sm.joined_at ASC`, serverID, pq.Array(userIDs))
+	}
 	if err != nil {
 		h.log.Error("Failed to query members", "error", err)
 		return nil, err

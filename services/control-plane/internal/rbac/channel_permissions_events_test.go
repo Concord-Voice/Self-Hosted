@@ -434,3 +434,70 @@ func TestCompleteChannelAuthorityMutationWithRotations_KeylessEmitsRevocationFra
 	}
 	assert.ElementsMatch(t, []string{voiceChID, linkedChatID}, revokedChannels)
 }
+
+func TestChannelPermissionsEvents_EdgeCases(t *testing.T) {
+	ch1 := uuid.NewString()
+	serverUUID := uuid.New()
+	serverID := serverUUID.String()
+
+	origSubs := serverSubscriberUserIDsLookup
+	origVisible := visibleChannelsLookup
+	origBroadcast := broadcastChannelListFn
+	t.Cleanup(func() {
+		serverSubscriberUserIDsLookup = origSubs
+		visibleChannelsLookup = origVisible
+		broadcastChannelListFn = origBroadcast
+	})
+
+	t.Run("announce ignores invalid server ID with non-nil hub", func(t *testing.T) {
+		called := false
+		broadcastChannelListFn = func(_ *websocket.Hub, _ context.Context, _ uuid.UUID, _ websocket.ChannelListEvent) bool {
+			called = true
+			return true
+		}
+		h := &Handler{hub: &websocket.Hub{}}
+		h.AnnounceChannelPermissionsUpdated(context.Background(), "not-a-uuid", []string{ch1})
+		assert.False(t, called)
+	})
+
+	t.Run("sync announce skips broadcast when all channel IDs are invalid", func(t *testing.T) {
+		called := false
+		broadcastChannelListFn = func(_ *websocket.Hub, _ context.Context, _ uuid.UUID, _ websocket.ChannelListEvent) bool {
+			called = true
+			return true
+		}
+		h := &Handler{hub: &websocket.Hub{}}
+		h.announceChannelPermissionsUpdatedSync(context.Background(), serverUUID, []string{"not-a-uuid", "also-invalid"})
+		assert.False(t, called)
+	})
+
+	t.Run("expand returns base IDs when db is nil", func(t *testing.T) {
+		h := &Handler{}
+		assert.Equal(t, []string{ch1}, h.expandChannelIDsWithLinkedChats(context.Background(), serverID, []string{ch1}))
+	})
+
+	t.Run("capture handles invalid server ID empty subscribers and empty visibility", func(t *testing.T) {
+		h := &Handler{hub: &websocket.Hub{}}
+
+		snap, err := h.CaptureConnectedChannelViewersTx(context.Background(), nil, "not-a-uuid", []string{ch1})
+		require.NoError(t, err)
+		assert.Empty(t, snap.before)
+
+		serverSubscriberUserIDsLookup = func(_ *websocket.Hub, _ uuid.UUID) ([]string, bool) {
+			return nil, true
+		}
+		snap, err = h.CaptureConnectedChannelViewersTx(context.Background(), nil, serverID, []string{ch1})
+		require.NoError(t, err)
+		assert.Empty(t, snap.before)
+
+		serverSubscriberUserIDsLookup = func(_ *websocket.Hub, _ uuid.UUID) ([]string, bool) {
+			return []string{uuid.NewString()}, true
+		}
+		visibleChannelsLookup = func(_ context.Context, _ channelperm.Queryer, _ string, _, _ []string) (map[string][]string, error) {
+			return map[string][]string{}, nil
+		}
+		snap, err = h.CaptureConnectedChannelViewersTx(context.Background(), nil, serverID, []string{ch1})
+		require.NoError(t, err)
+		assert.Empty(t, snap.before)
+	})
+}
