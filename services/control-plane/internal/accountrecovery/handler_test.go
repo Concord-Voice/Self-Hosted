@@ -1926,10 +1926,10 @@ func TestPortalHandler_RemediationSummary_AndAdapters(t *testing.T) {
 		switch {
 		case strings.Contains(q, "FROM recovery_portal_sessions"):
 			return testPortalSessionRows(testNow, nil), nil
-		case strings.Contains(q, "account_recovery_states") && strings.Contains(q, "in_recovery"):
-			return testInRecoveryExistsRow(true), nil
 		case strings.Contains(q, "FROM account_recovery_snapshots"):
 			return testSnapshotRows(), nil
+		case strings.Contains(q, "account_recovery_states") && strings.Contains(q, "in_recovery"):
+			return testInRecoveryExistsRow(true), nil
 		default:
 			return &fakeRows{}, nil
 		}
@@ -2206,10 +2206,10 @@ func TestPortalHandler_AdapterAndLockErrors(t *testing.T) {
 		switch {
 		case strings.Contains(q, "FROM recovery_portal_sessions"):
 			return testPortalSessionRows(testNow, nil), nil
-		case strings.Contains(q, "account_recovery_states") && strings.Contains(q, "in_recovery"):
-			return testInRecoveryExistsRow(true), nil
 		case strings.Contains(q, "FROM account_recovery_snapshots"):
 			return testSnapshotRows(), nil
+		case strings.Contains(q, "account_recovery_states") && strings.Contains(q, "in_recovery"):
+			return testInRecoveryExistsRow(true), nil
 		default:
 			return &fakeRows{}, nil
 		}

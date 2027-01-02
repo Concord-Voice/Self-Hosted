@@ -42,6 +42,7 @@ The API description now lists every route that takes a code in the request body.
 
 ### Fixed
 
+- **Account recovery:** Unconsumed recovery snapshots now stay available past their 24-hour expiry while an account is in `in_recovery`, so the hourly cleanup no longer deletes them or ends portal re-entry before recovery finishes. Normal 24-hour expiry is unchanged for all other states, and completion now marks expired snapshots consumed so the next cleanup removes them.
 - **MFA:** `GET /api/v1/mfa/status` now reports `email_phone_hardened` as `false` while phone verification is disabled on the server, and email/phone settings mutations clear any stale pairing flag instead of blocking with `409 Conflict` while existing sign-in and recovery checks stay fail-closed.
 - **API description:** `docs/api/openapi.yaml` now lists the three routes that take an invite or friend code in the request body, so that the code stays out of the URL: `POST /invites/preview`, `POST /friends/codes/preview` and `POST /friends/codes/claim`. (#114)
 - **Self-hosted SSO:** Default CVNet OIDC client registrations (`--allow-email-claim` omitted) can now complete sign-in when `EMAIL_POLICY` is `optional`; the server leaves `email` out of the granted scopes and omits the email claim instead of refusing the request with `invalid_scope`. Unknown scopes and requests missing `openid` are still refused, and `EMAIL_POLICY=required` still fails closed unless `--allow-email-claim` is set.

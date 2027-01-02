@@ -308,8 +308,7 @@ func CompleteRecoveryAffirmationTx(ctx context.Context, tx *sql.Tx, in CompleteA
 		UPDATE account_recovery_snapshots
 		SET consumed_at = clock_timestamp()
 		WHERE user_id = $1
-		  AND consumed_at IS NULL
-		  AND expires_at > clock_timestamp()`, in.UserID,
+		  AND consumed_at IS NULL`, in.UserID,
 	); err != nil {
 		return time.Time{}, fmt.Errorf("accountrecovery: consume active snapshots: %w", err)
 	}
