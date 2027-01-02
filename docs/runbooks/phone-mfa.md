@@ -296,7 +296,7 @@ decrypt-only key to every serving replica and drain writers that still use the
 old active version. Then wait 10 minutes, because an authenticator replacement
 started before the change can still be finished with the old key version until it
 expires. Run `mfa-rekey` from the same release as the server or
-later, because an older one does not know about consent records and can report
+later, because an older one does not know about consent records or retained `in_recovery` snapshots and can report
 success too early. It re-encrypts authenticator app secrets, verified phone
 factors and the numbers in consent records, including records whose account is gone. A pending phone
 enrollment or replacement can still need the old key until it finishes or
@@ -311,7 +311,8 @@ record.
 that the server keeps after an email or password change while
 `ACCOUNT_RECOVERY_WINDOW` is on. It cannot re-encrypt
 them. They expire after 24 hours, or after up to 7 days when the account changes
-again. Keep the old key until that count is zero too.
+again, unless the account is in `in_recovery`, in which case unconsumed retained
+snapshots stay live until recovery completes. Keep the old key until that count is zero too.
 
 ## Delivery, retries, and provider uncertainty
 

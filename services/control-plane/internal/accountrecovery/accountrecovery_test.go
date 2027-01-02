@@ -3,6 +3,7 @@ package accountrecovery
 import (
 	"bytes"
 	"context"
+	"database/sql/driver"
 	"errors"
 	"reflect"
 	"strings"
@@ -194,6 +195,96 @@ func TestInputValidationWithoutDB(t *testing.T) {
 	if err := SweepExpired(ctx, nil); !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("expected ErrInvalidInput, got %v", err)
 	}
+}
+
+func TestOpenRecoveryWindowTx_LocksStatesBeforeInsertSnapshot(t *testing.T) {
+	ctx := context.Background()
+	captureQuery := func(q string, _ []driver.NamedValue) (driver.Rows, error) {
+		switch {
+		case strings.Contains(q, "FROM users"):
+			return &fakeRows{
+				cols: []string{"username", "email", "password_hash", "credential_descriptor", "mfa_methods"},
+				data: [][]driver.Value{{"alice", "alice@example.test", "hash", []byte("desc"), "{}"}},
+			}, nil
+		case strings.Contains(q, "INSERT INTO account_recovery_snapshots"):
+			return &fakeRows{cols: []string{"id"}, data: [][]driver.Value{{"snap-1"}}}, nil
+		case strings.Contains(q, "INSERT INTO account_recovery_states"):
+			return &fakeRows{cols: []string{"eligible_expires_at"}, data: [][]driver.Value{{time.Now().UTC().Add(24 * time.Hour)}}}, nil
+		default:
+			return &fakeRows{}, nil
+		}
+	}
+
+	t.Run("lock error aborts before snapshot insert", func(t *testing.T) {
+		var sawInsert bool
+		db := newFakeDB(t, &fakeDBState{
+			queryFn: func(q string, args []driver.NamedValue) (driver.Rows, error) {
+				if strings.Contains(q, "INSERT INTO account_recovery_snapshots") {
+					sawInsert = true
+				}
+				return captureQuery(q, args)
+			},
+			execFn: func(q string, _ []driver.NamedValue) (driver.Result, error) {
+				if strings.Contains(q, "LOCK TABLE account_recovery_states IN ROW EXCLUSIVE MODE") {
+					return nil, errors.New("lock failed")
+				}
+				return fakeResult{affected: 1}, nil
+			},
+		})
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = tx.Rollback() }()
+
+		_, err = OpenRecoveryWindowTx(ctx, tx, OpenWindowInput{
+			UserID:      "u1",
+			TriggerKind: TriggerEmailChange,
+		})
+		if err == nil || !strings.Contains(err.Error(), "lock recovery states for window") {
+			t.Fatalf("got %v, want wrapped lock recovery states error", err)
+		}
+		if sawInsert {
+			t.Fatal("snapshot insert must not run when states lock fails")
+		}
+	})
+
+	t.Run("locks states before inserting snapshot", func(t *testing.T) {
+		var order []string
+		db := newFakeDB(t, &fakeDBState{
+			queryFn: func(q string, args []driver.NamedValue) (driver.Rows, error) {
+				if strings.Contains(q, "INSERT INTO account_recovery_snapshots") {
+					order = append(order, "insert_snapshot")
+				}
+				if strings.Contains(q, "INSERT INTO account_recovery_states") {
+					order = append(order, "upsert_state")
+				}
+				return captureQuery(q, args)
+			},
+			execFn: func(q string, _ []driver.NamedValue) (driver.Result, error) {
+				if strings.Contains(q, "LOCK TABLE account_recovery_states IN ROW EXCLUSIVE MODE") {
+					order = append(order, "lock_states")
+				}
+				return fakeResult{affected: 1}, nil
+			},
+		})
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = tx.Rollback() }()
+
+		_, err = OpenRecoveryWindowTx(ctx, tx, OpenWindowInput{
+			UserID:      "u1",
+			TriggerKind: TriggerEmailChange,
+		})
+		if err != nil {
+			t.Fatalf("OpenRecoveryWindowTx: %v", err)
+		}
+		if len(order) < 3 || order[0] != "lock_states" || order[1] != "insert_snapshot" || order[2] != "upsert_state" {
+			t.Fatalf("unexpected lock/write order: %v", order)
+		}
+	})
 }
 
 func TestIsValidCredentialEpoch(t *testing.T) {
