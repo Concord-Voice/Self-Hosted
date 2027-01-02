@@ -3,6 +3,7 @@ package rbac
 import (
 	"context"
 	"database/sql"
+	"sync"
 	"time"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac/channelperm"
@@ -25,12 +26,20 @@ var (
 	}
 )
 
-// AnnounceChannelPermissionsUpdated dispatches a viewer-projected
+type channelPermissionsAnnouncer struct {
+	mu      sync.Mutex
+	order   []uuid.UUID
+	pending map[uuid.UUID][]string
+	running bool
+}
+
+// AnnounceChannelPermissionsUpdated enqueues a viewer-projected
 // channel_permissions_updated event for channelIDs (plus any linked voice
-// chats) off the caller's request path. Each connected server subscriber
-// receives only the channel IDs they can currently view; non-viewers receive
-// no frame.
-func (h *Handler) AnnounceChannelPermissionsUpdated(ctx context.Context, serverID string, channelIDs []string) {
+// chats) on a single serialized, coalescing worker per Handler so bursts are
+// bounded and delivered in order off the caller's request path. Each connected
+// server subscriber receives only the channel IDs they can currently view;
+// non-viewers receive no frame.
+func (h *Handler) AnnounceChannelPermissionsUpdated(_ context.Context, serverID string, channelIDs []string) {
 	if h == nil || h.hub == nil || len(channelIDs) == 0 {
 		return
 	}
@@ -38,26 +47,56 @@ func (h *Handler) AnnounceChannelPermissionsUpdated(ctx context.Context, serverI
 	if err != nil {
 		return
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	idsCopy := append([]string(nil), channelIDs...)
-	baseCtx := context.WithoutCancel(ctx)
-	go func() {
-		defer func() {
-			if r := recover(); r != nil && h.log != nil {
-				h.log.Error(
-					"panic in channel permissions announcement",
-					"panic", r,
-					"failure_class", "channel_permissions_announce_panic",
-					"server_id", serverUUID.String(),
-				)
-			}
-		}()
-		safeCtx, cancel := context.WithTimeout(baseCtx, 10*time.Second)
-		defer cancel()
-		h.announceChannelPermissionsUpdatedSync(safeCtx, serverUUID, idsCopy)
+	h.permAnnouncer.mu.Lock()
+	if h.permAnnouncer.pending == nil {
+		h.permAnnouncer.pending = make(map[uuid.UUID][]string)
+	}
+	if _, queued := h.permAnnouncer.pending[serverUUID]; !queued {
+		h.permAnnouncer.order = append(h.permAnnouncer.order, serverUUID)
+	}
+	h.permAnnouncer.pending[serverUUID] = append(h.permAnnouncer.pending[serverUUID], idsCopy...)
+	startWorker := !h.permAnnouncer.running
+	if startWorker {
+		h.permAnnouncer.running = true
+	}
+	h.permAnnouncer.mu.Unlock()
+	if startWorker {
+		go h.drainChannelPermissionsAnnouncements()
+	}
+}
+
+func (h *Handler) drainChannelPermissionsAnnouncements() {
+	for {
+		h.permAnnouncer.mu.Lock()
+		if len(h.permAnnouncer.order) == 0 {
+			h.permAnnouncer.running = false
+			h.permAnnouncer.mu.Unlock()
+			return
+		}
+		serverUUID := h.permAnnouncer.order[0]
+		h.permAnnouncer.order = h.permAnnouncer.order[1:]
+		ids := h.permAnnouncer.pending[serverUUID]
+		delete(h.permAnnouncer.pending, serverUUID)
+		h.permAnnouncer.mu.Unlock()
+		h.runChannelPermissionsAnnouncement(serverUUID, ids)
+	}
+}
+
+func (h *Handler) runChannelPermissionsAnnouncement(serverUUID uuid.UUID, channelIDs []string) {
+	defer func() {
+		if r := recover(); r != nil && h.log != nil {
+			h.log.Error(
+				"panic in channel permissions announcement",
+				"panic", r,
+				"failure_class", "channel_permissions_announce_panic",
+				"server_id", serverUUID.String(),
+			)
+		}
 	}()
+	safeCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	h.announceChannelPermissionsUpdatedSync(safeCtx, serverUUID, channelIDs)
 }
 
 func (h *Handler) announceChannelPermissionsUpdatedSync(ctx context.Context, serverUUID uuid.UUID, channelIDs []string) {

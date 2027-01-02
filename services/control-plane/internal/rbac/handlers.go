@@ -357,6 +357,7 @@ type Handler struct {
 	// channelKeyAuthorityPreflight is the same seam for
 	// withServerChannelKeyAuthorityMutation: it runs after each attempt's
 	// preflight read and before the visibility lock, so a test can change the
+	permAnnouncer channelPermissionsAnnouncer
 	// channel set in between and force the wrapper's retry (#3454 §14.9).
 	// Production leaves it nil.
 	channelKeyAuthorityPreflight func()

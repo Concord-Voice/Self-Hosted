@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -115,6 +116,97 @@ func TestAnnounceChannelPermissionsUpdated_AsyncExpandsDedupsAndRecovers(t *test
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for panic-recovery goroutine")
 	}
+}
+
+func TestAnnounceChannelPermissionsUpdated_SerializedBoundedCoalescing(t *testing.T) {
+	serverID := uuid.NewString()
+	ch1 := uuid.NewString()
+	ch2 := uuid.NewString()
+	ch3 := uuid.NewString()
+	ch4 := uuid.NewString()
+
+	origLookup := linkedChatIDsLookup
+	origBroadcast := broadcastChannelListFn
+	t.Cleanup(func() {
+		linkedChatIDsLookup = origLookup
+		broadcastChannelListFn = origBroadcast
+	})
+
+	linkedChatIDsLookup = func(_ context.Context, _ interface{ QueryContext(context.Context, string, ...any) (*sql.Rows, error) }, _ string, _ []string) ([]string, error) {
+		return nil, nil
+	}
+
+	firstEntered := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	var active atomic.Int32
+	var maxActive atomic.Int32
+	batches := make(chan []string, 4)
+	callNum := atomic.Int32{}
+
+	broadcastChannelListFn = func(_ *websocket.Hub, _ context.Context, _ uuid.UUID, event websocket.ChannelListEvent) bool {
+		cur := active.Add(1)
+		for {
+			prev := maxActive.Load()
+			if cur <= prev || maxActive.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		defer active.Add(-1)
+
+		n := callNum.Add(1)
+		ids := make([]string, 0, len(event.Entries))
+		for _, e := range event.Entries {
+			s, ok := e.Value.(string)
+			require.True(t, ok)
+			ids = append(ids, s)
+		}
+		batches <- ids
+		if n == 1 {
+			close(firstEntered)
+			<-releaseFirst
+		}
+		if n == 2 {
+			panic("boom during coalesced batch")
+		}
+		return true
+	}
+
+	h := &Handler{hub: &websocket.Hub{}}
+	h.AnnounceChannelPermissionsUpdated(context.Background(), serverID, []string{ch1})
+	select {
+	case <-firstEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for first announcement")
+	}
+
+	// Enqueue two more updates while the first is still running: they must coalesce.
+	h.AnnounceChannelPermissionsUpdated(context.Background(), serverID, []string{ch2})
+	h.AnnounceChannelPermissionsUpdated(context.Background(), serverID, []string{ch3})
+	close(releaseFirst)
+
+	select {
+	case b1 := <-batches:
+		assert.Equal(t, []string{ch1}, b1)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for batch 1")
+	}
+	select {
+	case b2 := <-batches:
+		assert.Equal(t, []string{ch2, ch3}, b2)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for coalesced batch 2")
+	}
+
+	// Worker must recover from the panic in batch 2 and continue draining batch 3.
+	h.AnnounceChannelPermissionsUpdated(context.Background(), serverID, []string{ch4})
+	select {
+	case b3 := <-batches:
+		assert.Equal(t, []string{ch4}, b3)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for post-panic batch 3")
+	}
+
+	assert.Equal(t, int32(1), maxActive.Load(), "announcer must never run concurrently")
 }
 
 func TestCaptureConnectedChannelViewersTx(t *testing.T) {
