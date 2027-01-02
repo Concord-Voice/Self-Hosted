@@ -316,3 +316,23 @@ func TestCheckDirectoryServerTag(t *testing.T) {
 	assertCode(t, contentfilter.CheckDirectoryServerTag("n4z1"), contentfilter.CodeDirectoryDisallowed, "n4z1")
 	assertCode(t, contentfilter.CheckDirectoryServerTag("b1tch"), contentfilter.CodeDirectoryDisallowed, "b1tch")
 }
+
+func TestCheckDirectoryWithOptions_SkipReservedTerms(t *testing.T) {
+	opts := contentfilter.CheckOptions{SkipReservedTerms: true}
+
+	require.NoError(t, contentfilter.CheckDirectoryNameWithOptions("Concord Voice", opts))
+	require.NoError(t, contentfilter.CheckDirectoryNameWithOptions("Official Concord Support", opts))
+	require.NoError(t, contentfilter.CheckDirectoryKeywordWithOptions("Concord", opts))
+	require.NoError(t, contentfilter.CheckDirectoryKeywordWithOptions("STAFF", opts))
+	require.NoError(t, contentfilter.CheckDirectoryDescriptionWithOptions("Concord Voice Official Support", opts))
+
+	// Default strict calls still block reserved terms.
+	assertCode(t, contentfilter.CheckDirectoryName("Concord Voice"), contentfilter.CodeDirectoryReserved, "Concord Voice")
+	assertCode(t, contentfilter.CheckDirectoryKeyword("Concord"), contentfilter.CodeDirectoryReserved, "Concord")
+	assertCode(t, contentfilter.CheckDirectoryDescription("Concord Voice Official Support"), contentfilter.CodeDirectoryReserved, "Concord Voice Official Support")
+
+	// Slurs and profanity remain blocked even with SkipReservedTerms.
+	assertCode(t, contentfilter.CheckDirectoryNameWithOptions("Concord n1gg3r", opts), contentfilter.CodeDirectoryDisallowed, "Concord n1gg3r")
+	assertCode(t, contentfilter.CheckDirectoryKeywordWithOptions("f u c k us", opts), contentfilter.CodeDirectoryDisallowed, "f u c k us")
+	assertCode(t, contentfilter.CheckDirectoryDescriptionWithOptions("Official Concord f4gg0t", opts), contentfilter.CodeDirectoryDisallowed, "Official Concord f4gg0t")
+}

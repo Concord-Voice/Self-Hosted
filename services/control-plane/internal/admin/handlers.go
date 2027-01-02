@@ -76,6 +76,7 @@ var adminWebAuthnUserHandle = []byte("admin-user-handle")
 //
 //nolint:revive // Admin* package; Handler is the conventional name (no stutter — admin.Handler).
 type Handler struct {
+	db             *sql.DB
 	repo           *AdminRepo
 	audit          *AuditLog
 	sessions       *SessionStore
@@ -122,6 +123,7 @@ func NewHandler(db *sql.DB, rdb *redis.Client, log *logger.Logger, cfg *config.C
 
 	audit := NewAuditLog(db)
 	return &Handler{
+		db:                db,
 		repo:              NewAdminRepo(db),
 		audit:             audit,
 		server:            NewServerArea(audit, log),

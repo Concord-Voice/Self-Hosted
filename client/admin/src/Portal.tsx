@@ -9,12 +9,14 @@ import {
   RefreshCw,
   Server,
   Settings,
+  ShieldAlert,
   Users,
   type LucideIcon,
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { AdminsAddedNotice } from "./AdminsAddedNotice";
+import { AirspaceWorkspace } from "./AirspaceWorkspace";
 import { api } from "./api";
 import type {
   AdminCountersResponse,
@@ -67,6 +69,7 @@ export type Workspace =
   | "series"
   | "changes"
   | "server"
+  | "airspace"
   | "keys";
 
 interface WorkspaceDefinition {
@@ -118,6 +121,7 @@ const WORKSPACES: readonly WorkspaceDefinition[] = [
     id: "server",
     label: "Server",
   },
+  { count: "TOS", icon: ShieldAlert, id: "airspace", label: "Airspace" },
   { count: "You", icon: KeyRound, id: "keys", label: "Security keys" },
 ];
 
@@ -345,6 +349,14 @@ function WorkspaceContent({
         <ServerWorkspace
           onForbidden={onForbidden}
           onUnauthorized={onUnauthorized}
+        />
+      );
+    case "airspace":
+      return (
+        <AirspaceWorkspace
+          onForbidden={onForbidden}
+          onUnauthorized={onUnauthorized}
+          timeMode={timeMode}
         />
       );
     case "keys":

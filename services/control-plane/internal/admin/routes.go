@@ -24,6 +24,8 @@ const (
 	// Each Server read runs a root command through the host agent and writes an
 	// audit row, so the budget is tighter than the metrics one.
 	adminServerRateLimit = 30
+	// Directory moderation and allowlist reads/writes are operator-paced.
+	adminDirectoryRateLimit = 30
 	// Creating an admin is rare and mints a step-up-capable identity, so its
 	// budget is the tightest (VULN-139). It is counted per acting admin and
 	// client IP, so another admin behind the same address cannot spend it.
@@ -140,6 +142,23 @@ func RegisterRoutes(rg *gin.RouterGroup, h *Handler, metrics *opsmetrics.AdminHa
 				serverRoutes.GET("/jobs", h.server.ServerJobs)
 				serverRoutes.GET("/jobs/:id", h.server.ServerJob)
 				serverRoutes.GET("/backups", h.server.ServerBackups)
+			}
+
+			directoryRoutes := gated.Group("/directory")
+			directoryRoutes.Use(middleware.RateLimitByIPFailClosedWithHandlers(
+				rdb,
+				adminDirectoryRateLimit,
+				adminMetricsRateWindow,
+				adminRateLimited,
+				adminRateLimitUnavailable,
+			))
+			{
+				directoryRoutes.GET("/servers", h.DirectoryListServers)
+				directoryRoutes.POST("/stepup", h.DirectoryStepUpBegin)
+				directoryRoutes.POST("/servers/:id/delist", h.DirectoryDelistServer)
+				directoryRoutes.POST("/servers/:id/reinstate", h.DirectoryReinstateServer)
+				directoryRoutes.POST("/servers/:id/allowlist", h.DirectoryAllowlistGrant)
+				directoryRoutes.POST("/servers/:id/allowlist/revoke", h.DirectoryAllowlistRevoke)
 			}
 
 			// Service admission invite management (Self-Hosted#115).

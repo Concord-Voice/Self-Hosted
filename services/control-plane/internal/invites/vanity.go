@@ -297,7 +297,10 @@ func (h *Handler) PutVanityInvite(c *gin.Context) {
 	if !ok {
 		return
 	}
-	targetSlug, valErr := vanityinvite.ValidateSlug(req.Slug)
+	// Pre-transaction validation always enforces grammar, structural/route-colliding
+	// slugs, and Tier-1/2 slurs/profanity. Brand/authority checks run inside
+	// putVanityInviteTx after reading server_reserved_term_allowlist.
+	targetSlug, valErr := vanityinvite.ValidateSlugWithOptions(req.Slug, vanityinvite.ValidateOptions{SkipBrandReserved: true})
 	if valErr != nil {
 		var ve *vanityinvite.ValidationError
 		if errors.As(valErr, &ve) {
@@ -402,6 +405,17 @@ func (h *Handler) putVanityInviteTx(
 	}
 	if !entitlements.ForServer(tier).AllowVanityInvite {
 		return vanityInviteRow{}, mfaenforce.Unconfirmed, errVanityNotAllowed
+	}
+
+	var reservedExempt bool
+	if qErr := tx.QueryRowContext(ctx,
+		`SELECT EXISTS(SELECT 1 FROM server_reserved_term_allowlist WHERE server_id = $1)`,
+		serverID,
+	).Scan(&reservedExempt); qErr != nil {
+		return vanityInviteRow{}, mfaenforce.Unconfirmed, fmt.Errorf("read reserved term allowlist: %w", qErr)
+	}
+	if _, valErr := vanityinvite.ValidateSlugWithOptions(targetSlug, vanityinvite.ValidateOptions{SkipBrandReserved: reservedExempt}); valErr != nil {
+		return vanityInviteRow{}, mfaenforce.Unconfirmed, valErr
 	}
 
 	outcome, stepErr := mfaenforce.Require(ctx, tx, g, mfaenforce.Confirm{
@@ -622,6 +636,11 @@ func (h *Handler) executeDeleteVanityTx(ctx context.Context, tx *sql.Tx, serverI
 }
 
 func (h *Handler) writeVanityMutationError(c *gin.Context, err error) {
+	var ve *vanityinvite.ValidationError
+	if errors.As(err, &ve) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": ve.Message, "code": ve.Code})
+		return
+	}
 	if errors.Is(err, errVanityInsufficientPerm) {
 		c.JSON(http.StatusForbidden, gin.H{"error": errMsgInsufficientPerms})
 		return

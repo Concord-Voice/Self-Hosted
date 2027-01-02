@@ -107,4 +107,16 @@ const (
 	// EventServiceInvite marks issuing, revoking, or changing service-admission
 	// invites or service roles (Self-Hosted#115). Never stores plaintext codes.
 	EventServiceInvite = "service_invite"
+	// EventDirectoryServerDelisted marks an admin reactively delisting a server
+	// from the Airspace public directory for TOS/abuse enforcement.
+	EventDirectoryServerDelisted = "directory_server_delisted"
+	// EventDirectoryServerReinstated marks an admin lifting a reactive TOS
+	// delist on an Airspace server.
+	EventDirectoryServerReinstated = "directory_server_reinstated"
+	// EventDirectoryAllowlistGranted marks an admin granting a server explicit
+	// bypass of Tier-3 brand/authority reserved-term checks.
+	EventDirectoryAllowlistGranted = "directory_allowlist_granted"
+	// EventDirectoryAllowlistRevoked marks an admin revoking a server's
+	// reserved-term allowlist entry (with atomic hard-revoke cleanup).
+	EventDirectoryAllowlistRevoked = "directory_allowlist_revoked"
 )

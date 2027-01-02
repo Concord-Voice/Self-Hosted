@@ -44,10 +44,25 @@ func IsValidLookupSlug(raw string) bool {
 	return hasValidSlugChars(strings.ToLower(raw))
 }
 
+// ValidateOptions configures optional bypasses for vanity slug validation.
+// Grammar, structural/route-colliding slugs, and profanity/slurs are always enforced.
+type ValidateOptions struct {
+	// SkipBrandReserved skips brand/authority reserved-word and proximity checks
+	// for servers explicitly listed in server_reserved_term_allowlist.
+	SkipBrandReserved bool
+}
+
 // ValidateSlug normalizes a management-API vanity slug (lowercasing ASCII
 // uppercase without silent whitespace trimming) and enforces grammar,
 // anti-squatting, and profanity/slur policies.
 func ValidateSlug(raw string) (string, error) {
+	return ValidateSlugWithOptions(raw, ValidateOptions{})
+}
+
+// ValidateSlugWithOptions normalizes and validates a vanity slug with optional
+// brand/authority bypass while always enforcing grammar, structural slugs,
+// and profanity/slur checks.
+func ValidateSlugWithOptions(raw string, opts ValidateOptions) (string, error) {
 	if len(raw) < MinSlugLen || len(raw) > MaxSlugLen || !isASCIIAlphaNumHyphen(raw) {
 		return "", &ValidationError{
 			Code:    CodeInvalidSlug,
@@ -61,7 +76,7 @@ func ValidateSlug(raw string) (string, error) {
 			Message: "Custom invite link must be 3-32 characters using letters, numbers, and single hyphens",
 		}
 	}
-	if isReservedOrSquatting(slug) {
+	if isStructuralReserved(slug) || (!opts.SkipBrandReserved && isBrandOrAuthorityReserved(slug)) {
 		return "", &ValidationError{
 			Code:    CodeReservedSlug,
 			Message: "This custom invite link is reserved",

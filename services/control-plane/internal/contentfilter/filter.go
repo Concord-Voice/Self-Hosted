@@ -272,15 +272,29 @@ func loadWordList(path string) []string {
 	return ParseWordList(raw)
 }
 
+// CheckOptions configures optional bypasses for directory content checks.
+// Tier-1 slurs and Tier-2 profanity are always enforced regardless of options.
+type CheckOptions struct {
+	// SkipReservedTerms skips Tier-3 brand and authority impersonation checks
+	// for servers explicitly listed in server_reserved_term_allowlist.
+	SkipReservedTerms bool
+}
+
 // CheckDirectoryName validates a listed server name against profanity, slurs,
 // Concord brand impersonation, and whole-name authority squatting.
 func CheckDirectoryName(name string) error {
+	return CheckDirectoryNameWithOptions(name, CheckOptions{})
+}
+
+// CheckDirectoryNameWithOptions validates a listed server name with optional
+// reserved-term bypass while always enforcing Tier-1/2 slurs and profanity.
+func CheckDirectoryNameWithOptions(name string, opts CheckOptions) error {
 	groups := tokenizeNormalized(name)
 	runs := extractShortTokenRuns(groups)
 	if hasDisallowedGroups(groups, runs) {
 		return newDisallowedError()
 	}
-	if hasBrandSquatting(groups, runs) || hasWholePhraseAuthoritySquatting(groups) {
+	if !opts.SkipReservedTerms && (hasBrandSquatting(groups, runs) || hasWholePhraseAuthoritySquatting(groups)) {
 		return newReservedError()
 	}
 	return nil
@@ -289,13 +303,25 @@ func CheckDirectoryName(name string) error {
 // CheckDirectoryKeyword validates a directory search keyword against profanity,
 // slurs, Concord brand impersonation, and whole-keyword authority squatting.
 func CheckDirectoryKeyword(keyword string) error {
-	return CheckDirectoryName(keyword)
+	return CheckDirectoryKeywordWithOptions(keyword, CheckOptions{})
+}
+
+// CheckDirectoryKeywordWithOptions validates a directory search keyword with
+// optional reserved-term bypass while always enforcing Tier-1/2 slurs and profanity.
+func CheckDirectoryKeywordWithOptions(keyword string, opts CheckOptions) error {
+	return CheckDirectoryNameWithOptions(keyword, opts)
 }
 
 // CheckDirectoryDescription validates a directory description against profanity,
 // slurs, and combined Concord-authority impersonation without penalizing
 // unrelated adjacent prose words.
 func CheckDirectoryDescription(description string) error {
+	return CheckDirectoryDescriptionWithOptions(description, CheckOptions{})
+}
+
+// CheckDirectoryDescriptionWithOptions validates a directory description with
+// optional reserved-term bypass while always enforcing Tier-1/2 slurs and profanity.
+func CheckDirectoryDescriptionWithOptions(description string, opts CheckOptions) error {
 	if strings.TrimSpace(description) == "" {
 		return nil
 	}
@@ -304,7 +330,7 @@ func CheckDirectoryDescription(description string) error {
 	if hasDisallowedGroups(groups, runs) {
 		return newDisallowedError()
 	}
-	if hasDescriptionImpersonation(groups, runs) {
+	if !opts.SkipReservedTerms && hasDescriptionImpersonation(groups, runs) {
 		return newReservedError()
 	}
 	return nil

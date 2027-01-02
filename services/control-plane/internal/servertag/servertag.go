@@ -239,11 +239,25 @@ func IsValidColor(color string) bool {
 	return ok
 }
 
+// ValidateOptions configures optional bypasses for server tag validation.
+// UTF-8, length, forbidden-rune, icon, and color checks are always enforced.
+type ValidateOptions struct {
+	// SkipReservedTerms skips reserved-word impersonation checks for servers
+	// explicitly listed in server_reserved_term_allowlist.
+	SkipReservedTerms bool
+}
+
 // Validate normalizes and validates a server tag's text, icon, and color.
 // Text is normalized to Unicode NFC with case preserved, bounded to 2-5 runes
 // and at most 20 UTF-8 bytes, screened for disallowed Unicode categories and
 // markup delimiters, and checked against the confusable-folded reserved list.
 func Validate(text, icon, color string) (models.ServerTag, error) {
+	return ValidateWithOptions(text, icon, color, ValidateOptions{})
+}
+
+// ValidateWithOptions normalizes and validates a server tag with optional
+// reserved-term bypass while keeping all structural checks enabled.
+func ValidateWithOptions(text, icon, color string, opts ValidateOptions) (models.ServerTag, error) {
 	if !utf8.ValidString(text) {
 		return models.ServerTag{}, &ValidationError{
 			Code:    CodeInvalidText,
@@ -252,7 +266,7 @@ func Validate(text, icon, color string) (models.ServerTag, error) {
 	}
 
 	normalized := norm.NFC.String(text)
-	if err := validateText(normalized); err != nil {
+	if err := validateText(normalized, opts); err != nil {
 		return models.ServerTag{}, err
 	}
 	if !IsValidIcon(icon) {
@@ -275,7 +289,7 @@ func Validate(text, icon, color string) (models.ServerTag, error) {
 	}, nil
 }
 
-func validateText(text string) error {
+func validateText(text string, opts ValidateOptions) error {
 	runeCount := utf8.RuneCountInString(text)
 	if runeCount < MinTextRunes || runeCount > MaxTextRunes || len(text) > MaxTextBytes {
 		return &ValidationError{
@@ -291,7 +305,7 @@ func validateText(text string) error {
 			}
 		}
 	}
-	if isReservedText(text) {
+	if !opts.SkipReservedTerms && isReservedText(text) {
 		return &ValidationError{
 			Code:    CodeReservedText,
 			Message: "This server tag text is reserved",
