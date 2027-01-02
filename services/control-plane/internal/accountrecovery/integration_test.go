@@ -1666,3 +1666,133 @@ func TestIntegrationInRecoverySweepsConsumedAndDoesNotResurrectStalePriorSnapsho
 		t.Fatalf("expected unconsumed snapshot S2 to be retained during in_recovery, count=%d", count)
 	}
 }
+
+func TestIntegrationPreUpgradeInRecoveryExcludesPreContainmentExpiredSnapshot(t *testing.T) {
+	db, cleanup := dbtest.SetupTestDB(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	userID, emailAddr := insertTestUser(t, db)
+	s1Email := "preupgrade-s1-" + emailAddr
+	s2Email := "preupgrade-s2-" + emailAddr
+
+	tx := mustBeginTx(ctx, t, db)
+	s1, err := OpenRecoveryWindowTx(ctx, tx, OpenWindowInput{
+		UserID:              userID,
+		TriggerKind:         TriggerEmailChange,
+		NewPrimaryEmail:     s1Email,
+		NewPrimaryEmailNorm: s1Email,
+	})
+	if err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("OpenRecoveryWindowTx(S1): %v", err)
+	}
+	mustCommit(t, tx)
+
+	tx = mustBeginTx(ctx, t, db)
+	s2, err := OpenRecoveryWindowTx(ctx, tx, OpenWindowInput{
+		UserID:              userID,
+		TriggerKind:         TriggerEmailChange,
+		NewPrimaryEmail:     s2Email,
+		NewPrimaryEmailNorm: s2Email,
+	})
+	if err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("OpenRecoveryWindowTx(S2): %v", err)
+	}
+	deviceHash := sha256.Sum256([]byte("preupgrade-device"))
+	if _, err := EnterInRecoveryTx(ctx, tx, EnterInRecoveryInput{
+		UserID:               userID,
+		SnapshotID:           s2.SnapshotID,
+		DeviceCredentialHash: deviceHash[:],
+		RequiredChannels:     []CrucibleChannel{CrucibleChannelPrimaryEmail},
+	}); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("EnterInRecoveryTx(S2): %v", err)
+	}
+	mustCommit(t, tx)
+
+	// Simulate a pre-upgrade in_recovery row: S1 expired before recovery_started_at
+	// without being marked consumed; S2 expired after recovery_started_at.
+	if _, err := db.ExecContext(ctx, `
+		UPDATE account_recovery_states
+		SET recovery_started_at = NOW() - INTERVAL '2 hours',
+		    containment_snapshot_id = $2
+		WHERE user_id = $1`, userID, s2.SnapshotID); err != nil {
+		t.Fatalf("backdate recovery_started_at: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `
+		UPDATE account_recovery_snapshots
+		SET created_at = NOW() - INTERVAL '30 hours',
+		    expires_at = NOW() - INTERVAL '6 hours',
+		    consumed_at = NULL
+		WHERE id = $1`, s1.SnapshotID); err != nil {
+		t.Fatalf("backdate S1 before recovery_started_at: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `
+		UPDATE account_recovery_snapshots
+		SET created_at = NOW() - INTERVAL '25 hours',
+		    expires_at = NOW() - INTERVAL '1 hour',
+		    consumed_at = NULL
+		WHERE id = $1`, s2.SnapshotID); err != nil {
+		t.Fatalf("backdate S2 after recovery_started_at: %v", err)
+	}
+
+	assertLoadersReturnS2 := func(t *testing.T, label string) {
+		t.Helper()
+		tx := mustBeginTx(ctx, t, db)
+		earliest, err := LoadEarliestActiveSnapshotTx(ctx, tx, userID)
+		if err != nil {
+			_ = tx.Rollback()
+			t.Fatalf("%s: LoadEarliestActiveSnapshotTx: %v", label, err)
+		}
+		if earliest.ID != s2.SnapshotID {
+			_ = tx.Rollback()
+			t.Fatalf("%s: LoadEarliestActiveSnapshotTx got %s, want S2=%s", label, earliest.ID, s2.SnapshotID)
+		}
+		_, byEmail, found, err := LoadActiveSnapshotByOldEmailTx(ctx, tx, emailAddr)
+		if err != nil || !found || byEmail.ID != s2.SnapshotID {
+			_ = tx.Rollback()
+			t.Fatalf("%s: LoadActiveSnapshotByOldEmailTx = (found=%v, id=%s, err=%v), want S2=%s", label, found, byEmail.ID, err, s2.SnapshotID)
+		}
+		mustCommit(t, tx)
+	}
+
+	assertLoadersReturnS2(t, "s2_expired_after_start")
+
+	if err := SweepExpired(ctx, db); err != nil {
+		t.Fatalf("SweepExpired: %v", err)
+	}
+	var count int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM account_recovery_snapshots WHERE id = $1`, s1.SnapshotID).Scan(&count); err != nil {
+		t.Fatalf("count S1: %v", err)
+	}
+	if count != 0 {
+		t.Fatalf("expected pre-containment expired snapshot S1 to be swept, count=%d", count)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM account_recovery_snapshots WHERE id = $1`, s2.SnapshotID).Scan(&count); err != nil {
+		t.Fatalf("count S2: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("expected S2 to be retained during in_recovery, count=%d", count)
+	}
+
+	// Edge case: even if S2's expires_at <= recovery_started_at, keeping
+	// containment_snapshot_id = S2 preserves S2 in loaders and sweeper.
+	if _, err := db.ExecContext(ctx, `
+		UPDATE account_recovery_snapshots
+		SET expires_at = NOW() - INTERVAL '3 hours'
+		WHERE id = $1`, s2.SnapshotID); err != nil {
+		t.Fatalf("backdate S2 before recovery_started_at: %v", err)
+	}
+	assertLoadersReturnS2(t, "s2_containment_snapshot_id_fallback")
+	if err := SweepExpired(ctx, db); err != nil {
+		t.Fatalf("SweepExpired(containment_snapshot_id fallback): %v", err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM account_recovery_snapshots WHERE id = $1`, s2.SnapshotID).Scan(&count); err != nil {
+		t.Fatalf("count S2 fallback: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("expected containment_snapshot_id S2 to be retained even with expires_at <= recovery_started_at, count=%d", count)
+	}
+}

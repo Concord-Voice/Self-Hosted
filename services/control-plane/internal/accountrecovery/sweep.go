@@ -31,7 +31,14 @@ var expiredSweeps = []struct{ name, query string }{
 			JOIN users u ON u.id = s.user_id
 			JOIN account_recovery_states ars ON ars.user_id = s.user_id
 			WHERE s.expires_at <= clock_timestamp()
-			  AND (s.consumed_at IS NOT NULL OR ars.state <> 'in_recovery')
+			  AND (
+				s.consumed_at IS NOT NULL
+				OR ars.state <> 'in_recovery'
+				OR (
+					s.expires_at <= ars.recovery_started_at
+					AND s.id IS DISTINCT FROM ars.containment_snapshot_id
+				)
+			  )
 			ORDER BY s.expires_at
 			LIMIT $1
 			FOR NO KEY UPDATE OF u SKIP LOCKED

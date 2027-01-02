@@ -168,7 +168,13 @@ func LoadEarliestActiveSnapshotTx(ctx context.Context, tx *sql.Tx, userID string
 		LEFT JOIN account_recovery_states ars ON ars.user_id = s.user_id
 		WHERE s.user_id = $1
 		  AND s.consumed_at IS NULL
-		  AND (s.expires_at > clock_timestamp() OR ars.state = 'in_recovery')
+		  AND (
+			s.expires_at > clock_timestamp()
+			OR (
+				ars.state = 'in_recovery'
+				AND (s.expires_at > ars.recovery_started_at OR s.id = ars.containment_snapshot_id)
+			)
+		  )
 		ORDER BY s.created_at ASC, s.id ASC
 		LIMIT 1`, userID)
 	sr, err := scanSnapshotRow(row)
@@ -210,7 +216,13 @@ func LoadActiveSnapshotByOldEmailTx(ctx context.Context, tx *sql.Tx, normalizedO
 		JOIN account_recovery_states ars ON ars.user_id = s.user_id
 		WHERE s.old_primary_email_norm = $1
 		  AND s.consumed_at IS NULL
-		  AND (s.expires_at > clock_timestamp() OR ars.state = 'in_recovery')
+		  AND (
+			s.expires_at > clock_timestamp()
+			OR (
+				ars.state = 'in_recovery'
+				AND (s.expires_at > ars.recovery_started_at OR s.id = ars.containment_snapshot_id)
+			)
+		  )
 		  AND ars.state IN ('recovery_eligible', 'in_recovery')
 		ORDER BY s.created_at ASC, s.id ASC
 		LIMIT 1`, norm)
