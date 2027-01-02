@@ -11,12 +11,22 @@ import (
 	"github.com/google/uuid"
 )
 
-const connectedViewerSnapshotTimeout = time.Second
+var (
+	linkedChatIDsLookup           = LinkedChatIDs
+	visibleChannelsLookup         = channelperm.VisibleChannels
+	serverSubscriberUserIDsLookup = func(hub *websocket.Hub, serverID uuid.UUID) ([]string, bool) {
+		return hub.ServerSubscriberUserIDs(serverID)
+	}
+	broadcastChannelListFn = func(hub *websocket.Hub, ctx context.Context, serverID uuid.UUID, event websocket.ChannelListEvent) bool {
+		return hub.BroadcastChannelListToViewers(ctx, serverID, event)
+	}
+)
 
-// AnnounceChannelPermissionsUpdated broadcasts a viewer-projected
+// AnnounceChannelPermissionsUpdated dispatches a viewer-projected
 // channel_permissions_updated event for channelIDs (plus any linked voice
-// chats). Each connected server subscriber receives only the channel IDs they
-// can currently view; non-viewers receive no frame.
+// chats) off the caller's request path. Each connected server subscriber
+// receives only the channel IDs they can currently view; non-viewers receive
+// no frame.
 func (h *Handler) AnnounceChannelPermissionsUpdated(ctx context.Context, serverID string, channelIDs []string) {
 	if h == nil || h.hub == nil || len(channelIDs) == 0 {
 		return
@@ -25,10 +35,30 @@ func (h *Handler) AnnounceChannelPermissionsUpdated(ctx context.Context, serverI
 	if err != nil {
 		return
 	}
-	safeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-	defer cancel()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	idsCopy := append([]string(nil), channelIDs...)
+	baseCtx := context.WithoutCancel(ctx)
+	go func() {
+		defer func() {
+			if r := recover(); r != nil && h.log != nil {
+				h.log.Error(
+					"panic in channel permissions announcement",
+					"panic", r,
+					"failure_class", "channel_permissions_announce_panic",
+					"server_id", serverUUID.String(),
+				)
+			}
+		}()
+		safeCtx, cancel := context.WithTimeout(baseCtx, 10*time.Second)
+		defer cancel()
+		h.announceChannelPermissionsUpdatedSync(safeCtx, serverUUID, idsCopy)
+	}()
+}
 
-	expandedIDs := h.expandChannelIDsWithLinkedChats(safeCtx, serverUUID.String(), channelIDs)
+func (h *Handler) announceChannelPermissionsUpdatedSync(ctx context.Context, serverUUID uuid.UUID, channelIDs []string) {
+	expandedIDs := h.expandChannelIDsWithLinkedChats(ctx, serverUUID.String(), channelIDs)
 	entries := make([]websocket.ChannelListEntry, 0, len(expandedIDs))
 	seen := make(map[uuid.UUID]struct{}, len(expandedIDs))
 	for _, rawID := range expandedIDs {
@@ -48,7 +78,7 @@ func (h *Handler) AnnounceChannelPermissionsUpdated(ctx context.Context, serverI
 	if len(entries) == 0 {
 		return
 	}
-	h.hub.BroadcastChannelListToViewers(safeCtx, serverUUID, websocket.ChannelListEvent{
+	broadcastChannelListFn(h.hub, ctx, serverUUID, websocket.ChannelListEvent{
 		Type:    "channel_permissions_updated",
 		Data:    map[string]interface{}{"server_id": serverUUID.String()},
 		ListKey: "channel_ids",
@@ -73,9 +103,11 @@ func (h *Handler) expandChannelIDsWithLinkedChats(ctx context.Context, serverID 
 	if h.db == nil || len(result) == 0 {
 		return result
 	}
-	chatIDs, err := LinkedChatIDs(ctx, h.db, serverID, result)
+	chatIDs, err := linkedChatIDsLookup(ctx, h.db, serverID, result)
 	if err != nil {
-		h.log.Error("list linked chats for channel permissions event", "error", err, "failure_class", "linked_chat_lookup", "server_id", serverID)
+		if h.log != nil {
+			h.log.Error("list linked chats for channel permissions event", "error", err, "failure_class", "linked_chat_lookup", "server_id", serverID)
+		}
 		return result
 	}
 	for _, chatID := range chatIDs {
@@ -112,13 +144,21 @@ func (h *Handler) CaptureConnectedChannelViewersTx(
 	if err != nil {
 		return ConnectedChannelViewers{}, nil //nolint:nilerr // invalid serverID leaves connected-viewer snapshot empty; caller validates serverID
 	}
-	hubCtx, cancel := context.WithTimeout(ctx, connectedViewerSnapshotTimeout)
-	userIDs := h.hub.ServerSubscriberUserIDs(hubCtx, serverUUID)
-	cancel()
+	userIDs, ok := serverSubscriberUserIDsLookup(h.hub, serverUUID)
+	if !ok {
+		if h.log != nil {
+			h.log.Error(
+				"capture connected channel viewers: hub subscriber snapshot unavailable",
+				"failure_class", "connected_viewer_snapshot",
+				"server_id", serverUUID.String(),
+			)
+		}
+		return ConnectedChannelViewers{}, nil
+	}
 	if len(userIDs) == 0 {
 		return ConnectedChannelViewers{}, nil
 	}
-	visibleByUser, err := channelperm.VisibleChannels(ctx, tx, serverUUID.String(), userIDs, channelIDs)
+	visibleByUser, err := visibleChannelsLookup(ctx, tx, serverUUID.String(), userIDs, channelIDs)
 	if err != nil {
 		return ConnectedChannelViewers{}, err
 	}
@@ -156,7 +196,7 @@ func (h *Handler) MergeLostConnectedViewersTx(
 	if len(snapshot.before) == 0 || len(snapshot.userIDs) == 0 {
 		return deniedByChannel, nil
 	}
-	visibleByUser, err := channelperm.VisibleChannels(ctx, tx, serverID, snapshot.userIDs, snapshot.channelIDs)
+	visibleByUser, err := visibleChannelsLookup(ctx, tx, serverID, snapshot.userIDs, snapshot.channelIDs)
 	if err != nil {
 		return deniedByChannel, err
 	}

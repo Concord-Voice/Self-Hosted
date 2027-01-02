@@ -1,65 +1,74 @@
 package websocket
 
 import (
-	"context"
-
 	"github.com/google/uuid"
 )
 
-type serverSubscribersQuery struct {
-	serverID uuid.UUID
-	reply    chan []string
+func (h *Hub) recordServerSubUser(serverID, userID uuid.UUID) {
+	if h == nil || serverID == uuid.Nil || userID == uuid.Nil {
+		return
+	}
+	h.serverSubSnapshotMu.Lock()
+	defer h.serverSubSnapshotMu.Unlock()
+	if h.serverSubUsers == nil {
+		h.serverSubUsers = make(map[uuid.UUID]map[uuid.UUID]int)
+	}
+	users, ok := h.serverSubUsers[serverID]
+	if !ok {
+		users = make(map[uuid.UUID]int)
+		h.serverSubUsers[serverID] = users
+	}
+	users[userID]++
 }
 
-func (h *Hub) collectServerSubscriberUserIDs(serverID uuid.UUID) []string {
-	subs, ok := h.serverSubscriptions[serverID]
-	if !ok || len(subs) == 0 {
-		return nil
+func (h *Hub) unrecordServerSubUser(serverID, userID uuid.UUID) {
+	if h == nil || serverID == uuid.Nil || userID == uuid.Nil {
+		return
 	}
-	seen := make(map[uuid.UUID]struct{}, len(subs))
-	userIDs := make([]string, 0, len(subs))
-	for clientID := range subs {
-		client, ok := h.clients[clientID]
-		if !ok {
-			continue
-		}
-		if _, dup := seen[client.UserID]; dup {
-			continue
-		}
-		seen[client.UserID] = struct{}{}
-		userIDs = append(userIDs, client.UserID.String())
+	h.serverSubSnapshotMu.Lock()
+	defer h.serverSubSnapshotMu.Unlock()
+	users, ok := h.serverSubUsers[serverID]
+	if !ok {
+		return
 	}
-	return userIDs
+	count := users[userID]
+	if count <= 1 {
+		delete(users, userID)
+	} else {
+		users[userID] = count - 1
+	}
+	if len(users) == 0 {
+		delete(h.serverSubUsers, serverID)
+	}
 }
 
 // ServerSubscriberUserIDs returns the distinct user IDs with at least one
-// active connection subscribed to serverID. Safe to call from any goroutine;
-// returns nil if the hub is nil, stopped, or ctx expires before Run responds.
-func (h *Hub) ServerSubscriberUserIDs(ctx context.Context, serverID uuid.UUID) []string {
-	if h == nil || h.queryServerSubscribers == nil || serverID == uuid.Nil {
-		return nil
+// active connection subscribed to serverID, along with whether the snapshot
+// succeeded. Reads an RWMutex-guarded mirror so callers holding a database
+// transaction never block waiting on Hub.Run.
+func (h *Hub) ServerSubscriberUserIDs(serverID uuid.UUID) ([]string, bool) {
+	if h == nil || serverID == uuid.Nil {
+		return nil, false
 	}
-	if ctx == nil {
-		ctx = context.Background()
+	if h.done != nil {
+		select {
+		case <-h.done:
+			return nil, false
+		default:
+		}
 	}
-	reply := make(chan []string, 1)
-	query := serverSubscribersQuery{
-		serverID: serverID,
-		reply:    reply,
+	h.serverSubSnapshotMu.RLock()
+	users := h.serverSubUsers[serverID]
+	if len(users) == 0 {
+		h.serverSubSnapshotMu.RUnlock()
+		return nil, true
 	}
-	select {
-	case h.queryServerSubscribers <- query:
-	case <-h.done:
-		return nil
-	case <-ctx.Done():
-		return nil
+	userIDs := make([]string, 0, len(users))
+	for userID, count := range users {
+		if count > 0 {
+			userIDs = append(userIDs, userID.String())
+		}
 	}
-	select {
-	case userIDs := <-reply:
-		return userIDs
-	case <-h.done:
-		return nil
-	case <-ctx.Done():
-		return nil
-	}
+	h.serverSubSnapshotMu.RUnlock()
+	return userIDs, true
 }
