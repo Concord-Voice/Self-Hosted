@@ -220,7 +220,7 @@ class RunnerEngine(unittest.TestCase):
             ("postgres", "postgres:16-alpine", 5432, "pg_isready -U concord -d concord_test",
              ["-c", "max_connections=250", "-c", "fsync=off"]),
             ("redis", "redis:8-alpine", 6379, "redis-cli ping", []),
-            ("nats", "nats:2.15.3-alpine@sha256:558394a23dd3c36f2d3a64b51865fd09908010e80a542cea5e75c2af543ed62a",
+            ("nats", "nats:2.15.4-alpine@sha256:fa092d225d8f01cf6a2e8dd0cb51f2dc9457a4cabc47996c18eb1c0bd79aa523",
              4222, "wget -q --spider http://127.0.0.1:8222/healthz || exit 1",
              ["-js", "-c", "/etc/nats/nats-server.conf"]),
         )
