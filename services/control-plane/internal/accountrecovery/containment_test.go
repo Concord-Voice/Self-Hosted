@@ -293,6 +293,25 @@ func TestContainmentUnitBranches(t *testing.T) {
 				wantErr: ErrContainmentFailed,
 			},
 			{
+				name: "lock recovery states error",
+				queryFn: func(q string, _ []driver.NamedValue) (driver.Rows, error) {
+					switch {
+					case strings.Contains(q, "FROM users"):
+						return &fakeRows{cols: []string{"id"}, data: [][]driver.Value{{"u1"}}}, nil
+					case strings.Contains(q, "FROM account_recovery_states"):
+						return &fakeRows{cols: []string{"state"}, data: [][]driver.Value{{"recovery_eligible"}}}, nil
+					default:
+						return &fakeRows{}, nil
+					}
+				},
+				execFn: func(q string, _ []driver.NamedValue) (driver.Result, error) {
+					if strings.Contains(q, "LOCK TABLE account_recovery_states IN ROW EXCLUSIVE MODE") {
+						return nil, errors.New("lock recovery states fail")
+					}
+					return fakeResult{affected: 1}, nil
+				},
+			},
+			{
 				name: "consume expired prior snapshots error",
 				queryFn: func(q string, _ []driver.NamedValue) (driver.Rows, error) {
 					switch {
@@ -389,5 +408,45 @@ func TestContainmentUnitBranches(t *testing.T) {
 				}
 			})
 		}
+
+		t.Run("locks states in ROW EXCLUSIVE before consuming prior snapshots", func(t *testing.T) {
+			var execs []string
+			db := newFakeDB(t, &fakeDBState{
+				queryFn: func(q string, _ []driver.NamedValue) (driver.Rows, error) {
+					switch {
+					case strings.Contains(q, "FROM users"):
+						return &fakeRows{cols: []string{"id"}, data: [][]driver.Value{{"u1"}}}, nil
+					case strings.Contains(q, "FROM account_recovery_states"):
+						return &fakeRows{cols: []string{"state"}, data: [][]driver.Value{{"recovery_eligible"}}}, nil
+					case strings.Contains(q, "FROM account_recovery_snapshots"):
+						return &fakeRows{}, nil
+					default:
+						return &fakeRows{}, nil
+					}
+				},
+				execFn: func(q string, _ []driver.NamedValue) (driver.Result, error) {
+					execs = append(execs, q)
+					return fakeResult{affected: 1}, nil
+				},
+			})
+			tx, err := db.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = tx.Rollback() }()
+
+			if _, err := EnterInRecoveryTx(ctx, tx, baseIn); !errors.Is(err, ErrSnapshotNotFound) {
+				t.Fatalf("got %v, want ErrSnapshotNotFound", err)
+			}
+			if len(execs) < 2 {
+				t.Fatalf("expected at least 2 exec calls, got %d: %v", len(execs), execs)
+			}
+			if !strings.Contains(execs[0], "LOCK TABLE account_recovery_states IN ROW EXCLUSIVE MODE") {
+				t.Fatalf("exec[0] = %q, want LOCK TABLE account_recovery_states IN ROW EXCLUSIVE MODE", execs[0])
+			}
+			if !strings.Contains(execs[1], "UPDATE account_recovery_snapshots") {
+				t.Fatalf("exec[1] = %q, want UPDATE account_recovery_snapshots", execs[1])
+			}
+		})
 	})
 }

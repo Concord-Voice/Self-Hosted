@@ -172,10 +172,11 @@ func report(res mfa.RekeyResult, dryRun bool, activeVersion int, stdout, stderr 
 }
 
 // reportSnapshots names the account recovery snapshots that block key
-// retirement. mfa-rekey never re-seals them; they expire.
+// retirement. mfa-rekey never re-seals them; they expire unless an account is
+// in active recovery.
 func reportSnapshots(n int, w io.Writer) {
 	if n > 0 {
-		_, _ = fmt.Fprintf(w, "PENDING: %d live account recovery snapshot(s) still require an older key. They expire within 7 days. Retain the old key and rerun mfa-rekey until this is 0.\n", n)
+		_, _ = fmt.Fprintf(w, "PENDING: %d live account recovery snapshot(s) still require an older key. They expire within 7 days unless an account is in active recovery. Retain the old key and rerun mfa-rekey until this is 0.\n", n)
 	}
 }
 

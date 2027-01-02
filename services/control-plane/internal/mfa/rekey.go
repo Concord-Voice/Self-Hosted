@@ -24,7 +24,10 @@ type RekeyResult struct {
 	Pending int            // completed live pass: rows still not sealed under the active version, Failed rows included
 	Failed  []RekeyFailure // rows that could not be decrypted (left untouched)
 	// SnapshotPending counts live account recovery snapshots that still need a
-	// non-active key. It is not part of Pending: a re-run cannot clear it, time can.
+	// non-active key (unexpired outside StateInRecovery, or unconsumed snapshots
+	// retained while an account is in StateInRecovery). It is not part of
+	// Pending: a re-run cannot clear it until those snapshots expire or
+	// recovery completes.
 	SnapshotPending int
 }
 
@@ -88,7 +91,7 @@ func rekeyDryRun(ctx context.Context, db *sql.DB, active int) (res RekeyResult, 
 	if res.Scanned, err = countPendingRows(ctx, db, active); err != nil {
 		return res, err
 	}
-	res.SnapshotPending, err = countSnapshotsOnOldKey(ctx, db, countTOTPSnapshotsSQL, active, false)
+	res.SnapshotPending, err = countSnapshotsOnOldKey(ctx, db, totpSnapshotCountQueries, active, false)
 	return res, err
 }
 
@@ -106,19 +109,75 @@ func countPendingRows(ctx context.Context, db *sql.DB, active int) (int, error) 
 
 const countPendingSQL = `SELECT COUNT(*) FROM user_mfa_totp WHERE key_version <> $1`
 
-const (
-	countTOTPSnapshotsSQL = `SELECT COUNT(*) FROM account_recovery_snapshots
-		WHERE expires_at > clock_timestamp() AND totp_key_version <> $1`
-	countPhoneSnapshotsSQL = `SELECT COUNT(*) FROM account_recovery_snapshots
-		WHERE expires_at > clock_timestamp() AND phone_encryption_key_version <> $1`
+type snapshotCountQueries struct {
+	withContainment string
+	legacy          string
+}
+
+var (
+	totpSnapshotCountQueries = snapshotCountQueries{
+		withContainment: `SELECT COUNT(*)
+			FROM account_recovery_snapshots s
+			LEFT JOIN account_recovery_states ars ON ars.user_id = s.user_id
+			WHERE s.consumed_at IS NULL
+			  AND (
+				s.expires_at > clock_timestamp()
+				OR (
+					ars.state = 'in_recovery'
+					AND (s.expires_at > ars.recovery_started_at OR s.id = ars.containment_snapshot_id)
+				)
+			  )
+			  AND s.totp_key_version <> $1`,
+		legacy: `SELECT COUNT(*)
+			FROM account_recovery_snapshots s
+			LEFT JOIN account_recovery_states ars ON ars.user_id = s.user_id
+			WHERE s.consumed_at IS NULL
+			  AND (
+				s.expires_at > clock_timestamp()
+				OR (
+					ars.state = 'in_recovery'
+					AND s.expires_at > ars.recovery_started_at
+				)
+			  )
+			  AND s.totp_key_version <> $1`,
+	}
+	phoneSnapshotCountQueries = snapshotCountQueries{
+		withContainment: `SELECT COUNT(*)
+			FROM account_recovery_snapshots s
+			LEFT JOIN account_recovery_states ars ON ars.user_id = s.user_id
+			WHERE s.consumed_at IS NULL
+			  AND (
+				s.expires_at > clock_timestamp()
+				OR (
+					ars.state = 'in_recovery'
+					AND (s.expires_at > ars.recovery_started_at OR s.id = ars.containment_snapshot_id)
+				)
+			  )
+			  AND s.phone_encryption_key_version <> $1`,
+		legacy: `SELECT COUNT(*)
+			FROM account_recovery_snapshots s
+			LEFT JOIN account_recovery_states ars ON ars.user_id = s.user_id
+			WHERE s.consumed_at IS NULL
+			  AND (
+				s.expires_at > clock_timestamp()
+				OR (
+					ars.state = 'in_recovery'
+					AND s.expires_at > ars.recovery_started_at
+				)
+			  )
+			  AND s.phone_encryption_key_version <> $1`,
+	}
 )
 
 // countSnapshotsOnOldKey counts the live account recovery snapshots whose copy
-// of a factor still needs a non-active key. They are never re-sealed: they
-// expire on their own, and the old key must stay until they have. With lock it
-// first waits for writes in flight, so q must be a transaction. A database that
-// is older than the snapshots has none.
-func countSnapshotsOnOldKey(ctx context.Context, q rekeyQuerier, countSQL string, active int, lock bool) (int, error) {
+// of a factor still needs a non-active key. They are never re-sealed: unconsumed
+// snapshots normally expire within 7 days, or remain live while the account is
+// in in_recovery until recovery completes. With lock it locks
+// account_recovery_states before account_recovery_snapshots in SHARE mode to
+// wait for writes in flight, so q must be a transaction. A database older than
+// the snapshots table has none; a database predating containment_snapshot_id
+// uses the legacy predicate.
+func countSnapshotsOnOldKey(ctx context.Context, q rekeyQuerier, queries snapshotCountQueries, active int, lock bool) (int, error) {
 	var available bool
 	if err := q.QueryRowContext(ctx, `SELECT to_regclass('account_recovery_snapshots') IS NOT NULL`).Scan(&available); err != nil {
 		return 0, fmt.Errorf("check recovery snapshot schema: %w", err)
@@ -126,10 +185,28 @@ func countSnapshotsOnOldKey(ctx context.Context, q rekeyQuerier, countSQL string
 	if !available {
 		return 0, nil
 	}
+	var hasContainment bool
+	if err := q.QueryRowContext(ctx, `
+		SELECT EXISTS (
+			SELECT 1
+			FROM pg_attribute
+			WHERE attrelid = to_regclass('account_recovery_states')
+			  AND attname = 'containment_snapshot_id'
+			  AND NOT attisdropped
+		)`).Scan(&hasContainment); err != nil {
+		return 0, fmt.Errorf("check recovery state schema: %w", err)
+	}
 	if lock {
+		if _, err := q.ExecContext(ctx, `LOCK TABLE account_recovery_states IN SHARE MODE`); err != nil {
+			return 0, fmt.Errorf("lock recovery states for convergence check: %w", err)
+		}
 		if _, err := q.ExecContext(ctx, `LOCK TABLE account_recovery_snapshots IN SHARE MODE`); err != nil {
 			return 0, fmt.Errorf("lock recovery snapshots for convergence check: %w", err)
 		}
+	}
+	countSQL := queries.legacy
+	if hasContainment {
+		countSQL = queries.withContainment
 	}
 	var pending int
 	if err := q.QueryRowContext(ctx, countSQL, active).Scan(&pending); err != nil {
@@ -169,7 +246,7 @@ func countPendingRowsLocked(ctx context.Context, db *sql.DB, active int) (_, _ i
 	if err = tx.QueryRowContext(ctx, countPendingSQL, active).Scan(&pending); err != nil {
 		return 0, 0, fmt.Errorf("count pending rows: %w", err)
 	}
-	snapshots, err := countSnapshotsOnOldKey(ctx, tx, countTOTPSnapshotsSQL, active, true)
+	snapshots, err := countSnapshotsOnOldKey(ctx, tx, totpSnapshotCountQueries, active, true)
 	if err != nil {
 		return 0, 0, err
 	}

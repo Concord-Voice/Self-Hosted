@@ -271,3 +271,82 @@ func TestRekey_CountsLiveRecoverySnapshotsOnAnOldKey(t *testing.T) {
 		assert.Equal(t, 1, res.SnapshotPending, "only the live snapshot still needs the old key (dry run %v)", dryRun)
 	}
 }
+
+func TestRekey_CountsRetainedInRecoverySnapshotsOnOldKey(t *testing.T) {
+	ts := setupRecoveryTS(t)
+	ring := rotatedRing(t)
+	v1Ring := v1OnlyRing(t)
+
+	insertSnapshot := func(userID string, createdAgo, expiresIn time.Duration, consumed bool) string {
+		t.Helper()
+		var consumedAt any
+		if consumed {
+			consumedAt = time.Now().UTC()
+		}
+		var id string
+		err := ts.DB.QueryRow(`INSERT INTO account_recovery_snapshots
+			(user_id, trigger_kind, old_username, new_username, old_primary_email, new_primary_email,
+			 old_primary_email_norm, new_primary_email_norm, old_password_hash,
+			 totp_secret_enc, totp_secret_nonce, totp_key_version,
+			 phone_factor_id, phone_factor_revision, phone_ciphertext, phone_nonce,
+			 phone_encryption_key_version, phone_destination_digest, phone_selected_route,
+			 created_at, expires_at, consumed_at)
+			SELECT $1, $2, 'a', 'a', 'a@example.test', 'a@example.test', 'a@example.test', 'a@example.test', 'h',
+			 totp_secret_enc, totp_secret_nonce, key_version,
+			 gen_random_uuid(), gen_random_uuid(), E'\\x010203', E'\\x040506',
+			 1, repeat('a', 64), 'text',
+			 NOW() - $3 * INTERVAL '1 second',
+			 NOW() - $3 * INTERVAL '1 second' + $4 * INTERVAL '1 second',
+			 $5
+			FROM user_mfa_totp WHERE user_id = $1
+			RETURNING id`,
+			userID,
+			string(accountrecovery.TriggerPasswordChange),
+			createdAgo.Seconds(),
+			expiresIn.Seconds(),
+			consumedAt,
+		).Scan(&id)
+		require.NoError(t, err)
+		return id
+	}
+
+	// 1. Unconsumed unexpired snapshot (counted).
+	liveUser := seedSealedRow(t, ts, v1Ring, "rekeylive", "rekey live")
+	insertSnapshot(liveUser, time.Hour, 24*time.Hour, false)
+
+	// 2. Unconsumed expired snapshot of in_recovery account with expires_at > recovery_started_at (counted).
+	inRecUser := seedSealedRow(t, ts, v1Ring, "rekeyinrec", "rekey inrec")
+	insertSnapshot(inRecUser, 26*time.Hour, 24*time.Hour, false)
+	// 5. Pre-containment expired snapshot of same in_recovery account (NOT counted).
+	insertSnapshot(inRecUser, 32*time.Hour, 24*time.Hour, false)
+	// 4. Consumed snapshot during in_recovery (NOT counted).
+	insertSnapshot(inRecUser, 25*time.Hour, 24*time.Hour, true)
+	_, err := ts.DB.Exec(`INSERT INTO account_recovery_states (user_id, state, recovery_started_at)
+		VALUES ($1, 'in_recovery', NOW() - INTERVAL '4 hours')`, inRecUser)
+	require.NoError(t, err)
+
+	// 3. Unconsumed expired snapshot matching containment_snapshot_id even with expires_at <= recovery_started_at (counted).
+	fallbackUser := seedSealedRow(t, ts, v1Ring, "rekeyfallback", "rekey fallback")
+	fallbackSnapID := insertSnapshot(fallbackUser, 30*time.Hour, 24*time.Hour, false)
+	_, err = ts.DB.Exec(`INSERT INTO account_recovery_states (user_id, state, recovery_started_at, containment_snapshot_id)
+		VALUES ($1, 'in_recovery', NOW() - INTERVAL '2 hours', $2)`, fallbackUser, fallbackSnapID)
+	require.NoError(t, err)
+
+	// 6. Expired snapshots outside in_recovery (NOT counted) + consumed unexpired (NOT counted).
+	eligibleUser := seedSealedRow(t, ts, v1Ring, "rekeyelig", "rekey eligible")
+	insertSnapshot(eligibleUser, 26*time.Hour, 24*time.Hour, false)
+	insertSnapshot(eligibleUser, time.Hour, 24*time.Hour, true)
+	_, err = ts.DB.Exec(`INSERT INTO account_recovery_states (user_id, state, eligible_opened_at, eligible_expires_at)
+		VALUES ($1, 'recovery_eligible', NOW() - INTERVAL '26 hours', NOW() - INTERVAL '2 hours')`, eligibleUser)
+	require.NoError(t, err)
+
+	for _, dryRun := range []bool{true, false} {
+		totpRes, err := mfa.Rekey(t.Context(), ts.DB, ring, 100, dryRun)
+		require.NoError(t, err)
+		assert.Equal(t, 3, totpRes.SnapshotPending, "TOTP expected live + in_recovery + containment_snapshot_id (dry run %v)", dryRun)
+
+		phoneRes, err := mfa.RekeyPhoneFactors(t.Context(), ts.DB, ring, 100, dryRun)
+		require.NoError(t, err)
+		assert.Equal(t, 3, phoneRes.SnapshotPending, "phone expected live + in_recovery + containment_snapshot_id (dry run %v)", dryRun)
+	}
+}
