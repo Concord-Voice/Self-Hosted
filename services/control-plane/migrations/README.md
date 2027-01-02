@@ -89,7 +89,16 @@ ALTER TABLE users ADD COLUMN status VARCHAR(20) DEFAULT 'active';
 ALTER TABLE users DROP COLUMN IF EXISTS status;
 ```
 
-## Existing Migrations (000001–000310)
+## Existing Migrations (000001–000314)
+
+### Promotional campaigns & account-bound redemption codes
+
+| # | Name | Description |
+| --- | --- | --- |
+| 000311 | redemption_code_target_user | Add nullable `target_user_id` column and `NOT VALID` FK to `redemption_codes` |
+| 000312 | promo_campaign_deliveries | Create `promo_campaign_deliveries` ledger table with `NOT VALID` FKs (guarded down refuses when `'sent'` rows exist) |
+| 000313 | validate_promo_campaign_fks | Validate the `000311`–`000312` foreign keys in a separate transaction |
+| 000314 | idx_redemption_codes_target_user | Add concurrent partial index on `redemption_codes (target_user_id)` |
 
 Migrations 000243–000244 add custom vanity invite links (`server_vanity_invites`, `server_vanity_invite_holdbacks`, the `BEFORE DELETE ON servers` holdback trigger `record_deleted_server_vanity_holdback`, and the concurrent `idx_server_invites_lower_code` index). The 000243 down migration refuses while any active/in-grace slug or unexpired holdback remains.
 

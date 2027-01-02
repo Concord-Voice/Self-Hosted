@@ -540,8 +540,9 @@ func runControlPlane() (runErr error) {
 	// entitlement Cache is Redis-backed and stateless, so a second instance is
 	// equivalent to the router's).
 	expiryEntCache := entitlements.NewCacheForInstance(redisClient, db, cfg.InstanceType)
+	expiryServerCache := entitlements.NewServerCacheForInstance(redisClient, db, cfg.InstanceType)
 	expiryNotifier := api.NewEntitlementNotifierWithNATS(hub, natsClient, cfg.JWTSecret, entitlementWatermark, log)
-	subscriptions.StartExpirySweepWorker(cleanupCtx, db, log, expiryEntCache, expiryNotifier, subscriptions.DefaultExpirySweepInterval)
+	subscriptions.StartExpirySweepWorkerWithServer(cleanupCtx, db, log, expiryEntCache, expiryNotifier, subscriptions.ServerExpiryDeps{Cache: expiryServerCache, Notifier: expiryNotifier}, subscriptions.DefaultExpirySweepInterval)
 
 	// Reclaims object-store bytes staged by chunked attachment upload sessions
 	// that were never committed or cancelled (#2157 PR 2).

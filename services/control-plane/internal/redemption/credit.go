@@ -20,11 +20,12 @@ import (
 // code is never stranded as credit nothing will spend.
 
 // Plans a premium code can name in grant_params {"plan": ...}. They mirror
-// billing.PlanSupersonic and billing.PlanWing; billing imports this package,
-// so it cannot be imported back.
+// billing.PlanSupersonic, billing.PlanWing, and billing.PlanHypersonicMach1;
+// billing imports this package, so it cannot be imported back.
 const (
-	PlanSupersonic = "supersonic"
-	PlanWing       = "wing"
+	PlanSupersonic      = "supersonic"
+	PlanWing            = "wing"
+	PlanHypersonicMach1 = "hypersonic_mach1"
 )
 
 // ErrCreditUnavailable means the code would become credit but cannot (billing
@@ -53,6 +54,7 @@ type CreditRequest struct {
 	FoundersRate   bool
 	CodePlan       string
 	Months         int
+	Days           int
 	Confirmed      bool
 }
 
@@ -128,7 +130,7 @@ func codePlanFromParams(params map[string]any) (string, bool) {
 		return PlanSupersonic, true
 	}
 	p, _ := v.(string)
-	if p != PlanSupersonic && p != PlanWing {
+	if p != PlanSupersonic && p != PlanWing && p != PlanHypersonicMach1 {
 		return "", false
 	}
 	return p, true
@@ -151,12 +153,18 @@ func (e *Engine) creditGrant(ctx context.Context, tx *sql.Tx, sub stripeSub, cla
 	if !ok {
 		return GrantResult{}, ErrCodeNotValid
 	}
+	days := daysFromParams(params)
+	months := monthsFromParams(params)
+	if days > 0 {
+		months = 0
+	}
 	res, err := e.crediter.QuoteCredit(CreditRequest{
 		SubscribedPlan: sub.plan.String,
 		Interval:       sub.interval.String,
 		FoundersRate:   sub.foundersRate,
 		CodePlan:       codePlan,
-		Months:         monthsFromParams(params),
+		Months:         months,
+		Days:           days,
 		Confirmed:      confirmed,
 	})
 	if err != nil {

@@ -36,6 +36,7 @@ import (
 type issueOptions struct {
 	GrantKind  string
 	Months     int
+	Days       int
 	Plan       string
 	Count      int
 	Prefix     string
@@ -83,7 +84,8 @@ func parseFlags(fs *flag.FlagSet, args []string) issueOptions {
 	var (
 		grantKind  = fs.String("grant-kind", "", "Grant catalog key (e.g. premium:subscription, feature:custom_themes, cosmetic:profile_badge)")
 		months     = fs.Int("months", 0, "Months for premium:subscription grants (sets grant_params {\"months\":N}); ignored for other kinds")
-		plan       = fs.String("plan", "", "Plan for premium:subscription grants: supersonic (the default when unset) or wing. Sets grant_params {\"plan\":P}")
+		days       = fs.Int("days", 0, "Exact days for premium:subscription grants (1..36500, mutually exclusive with --months)")
+		plan       = fs.String("plan", "", "Plan for premium:subscription grants: supersonic (the default when unset), wing, or hypersonic_mach1. Sets grant_params {\"plan\":P}")
 		count      = fs.Int("count", 1, "Number of codes to mint")
 		prefix     = fs.String("prefix", "", "Non-secret support prefix (e.g. CV, PROMO); ≤16 chars")
 		singleUse  = fs.Bool("single-use", true, "Mark codes single-use (one-off). Set --single-use=false for promo codes")
@@ -100,6 +102,7 @@ func parseFlags(fs *flag.FlagSet, args []string) issueOptions {
 	return issueOptions{
 		GrantKind:  *grantKind,
 		Months:     *months,
+		Days:       *days,
 		Plan:       *plan,
 		Count:      *count,
 		Prefix:     *prefix,
@@ -153,15 +156,28 @@ func buildSpec(opts issueOptions) (redemption.IssueSpec, error) {
 		expiresAt = &t
 	}
 
+	if opts.Days > 0 && opts.Months > 0 {
+		return redemption.IssueSpec{}, fmt.Errorf("--days and --months are mutually exclusive")
+	}
+
+	if opts.Days < 0 {
+		return redemption.IssueSpec{}, fmt.Errorf("--days must be positive")
+	}
+	if opts.Months < 0 {
+		return redemption.IssueSpec{}, fmt.Errorf("--months must be positive")
+	}
 	var params map[string]any
-	if opts.Months > 0 || opts.Plan != "" {
+	if opts.Months > 0 || opts.Days > 0 || opts.Plan != "" {
 		params = map[string]any{}
 	}
 	if opts.Months > 0 {
 		params["months"] = opts.Months
 	}
+	if opts.Days > 0 {
+		params["days"] = opts.Days
+	}
 	if opts.Plan != "" {
-		// The issuer refuses a plan other than supersonic or wing.
+		// The issuer refuses a plan other than supersonic, wing, or hypersonic_mach1.
 		params["plan"] = opts.Plan
 	}
 

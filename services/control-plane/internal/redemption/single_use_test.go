@@ -265,9 +265,10 @@ func TestEngine_ClaimCode_RejectsSingleUseWithNullCapAndExistingCount(t *testing
 	eng := NewEngine(db, NewCatalog(), nil)
 
 	ctx := context.Background()
+	userID := uuid.New()
 	tx1, err := db.BeginTx(ctx, nil)
 	require.NoError(t, err)
-	_, err = eng.claimCode(ctx, tx1, hashAlreadyUsedNullCap)
+	_, err = eng.claimCode(ctx, tx1, hashAlreadyUsedNullCap, userID)
 	require.ErrorIs(t, err, ErrCodeNotValid)
 	require.Equal(t, int64(1), state.rows[hashAlreadyUsedNullCap].redemptionCount)
 	_ = tx1.Rollback()
@@ -275,7 +276,7 @@ func TestEngine_ClaimCode_RejectsSingleUseWithNullCapAndExistingCount(t *testing
 	// Control: a fresh single_use row claims once and rejects the second attempt.
 	tx2, err := db.BeginTx(ctx, nil)
 	require.NoError(t, err)
-	claim, err := eng.claimCode(ctx, tx2, hashFreshSingleUse)
+	claim, err := eng.claimCode(ctx, tx2, hashFreshSingleUse, userID)
 	require.NoError(t, err)
 	require.Equal(t, "feature:custom_themes", claim.grantKind)
 	require.Equal(t, int64(1), state.rows[hashFreshSingleUse].redemptionCount)
@@ -283,7 +284,7 @@ func TestEngine_ClaimCode_RejectsSingleUseWithNullCapAndExistingCount(t *testing
 
 	tx3, err := db.BeginTx(ctx, nil)
 	require.NoError(t, err)
-	_, err = eng.claimCode(ctx, tx3, hashFreshSingleUse)
+	_, err = eng.claimCode(ctx, tx3, hashFreshSingleUse, userID)
 	require.ErrorIs(t, err, ErrCodeNotValid)
 	_ = tx3.Rollback()
 }

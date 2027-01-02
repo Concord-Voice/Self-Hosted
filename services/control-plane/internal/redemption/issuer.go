@@ -25,7 +25,8 @@ type IssueSpec struct {
 	SingleUse   bool           // true for one-off
 	MaxRedeems  *int           // nil = unlimited (promo); pointer distinguishes nil from 0
 	ExpiresAt   *time.Time     // hard expiry; required for unlimited promo (validated)
-	BatchID     string         // campaign label shared across the batch; ≤64 chars
+	BatchID      string         // campaign label shared across the batch; ≤64 chars
+	TargetUserID uuid.NullUUID  // optional account binding (requires Count=1 and SingleUse=true)
 	// CreatedBy is the issuer's user id, recorded on every row (audit). May be
 	// uuid.Nil for the CLI path (operator-on-the-box, no user identity); the
 	// audit log still records the operator context.
@@ -50,9 +51,11 @@ var (
 	errIssuePromoNoExpiry       = errors.New("redemption: unlimited promotional codes require an expires_at")
 	errIssuePrefixTooLong       = errors.New("redemption: code_prefix exceeds 16 chars")
 	errIssueBatchIDTooLong      = errors.New("redemption: batch_id exceeds 64 chars")
-	errIssuePlanUnknown         = errors.New("redemption: premium plan must be supersonic or wing")
+	errIssuePlanUnknown         = errors.New("redemption: premium plan must be supersonic, wing, or hypersonic_mach1")
+	errIssueDurationInvalid     = errors.New("redemption: grant_params days (1..36500) and months are mutually exclusive")
 	errIssueSingleUseMaxRedeems = errors.New("redemption: single-use codes must have max_redemptions equal to 1")
 	errIssueMaxRedeemsInvalid   = errors.New("redemption: max_redemptions must be at least 1")
+	errIssueTargetUserInvalid   = errors.New("redemption: target_user_id requires count=1 and single_use=true")
 )
 
 // MaxBatchSize is the hard upper bound on the number of codes a single issue
@@ -110,6 +113,12 @@ func (i *Issuer) normalizeAndValidateSpec(spec IssueSpec) (IssueSpec, error) {
 		if _, ok := codePlanFromParams(spec.GrantParams); !ok {
 			return IssueSpec{}, errIssuePlanUnknown
 		}
+		if err := validateDurationParams(spec.GrantParams); err != nil {
+			return IssueSpec{}, err
+		}
+	}
+	if spec.TargetUserID.Valid && (spec.Count != 1 || !spec.SingleUse) {
+		return IssueSpec{}, errIssueTargetUserInvalid
 	}
 	return normalizeAndValidateLimits(spec)
 }
@@ -152,6 +161,27 @@ func (i *Issuer) validateSpec(spec IssueSpec) error {
 // plaintext is held in memory just long enough to return it to the issuer. SQL
 // is fully parameterized.
 func (i *Issuer) Issue(ctx context.Context, spec IssueSpec) ([]IssuedCode, error) {
+	tx, err := i.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("redemption: begin issue tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	issued, err := i.IssueTx(ctx, tx, spec)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("redemption: commit issue: %w", err)
+	}
+	return issued, nil
+}
+
+// IssueTx mints spec.Count codes inside the caller-supplied transaction without
+// committing or rolling it back. The caller owns the transaction boundary so
+// issuance can be composed atomically with campaign ledger updates or
+// revocations.
+func (i *Issuer) IssueTx(ctx context.Context, tx *sql.Tx, spec IssueSpec) ([]IssuedCode, error) {
 	spec, err := i.normalizeAndValidateSpec(spec)
 	if err != nil {
 		return nil, err
@@ -161,12 +191,6 @@ func (i *Issuer) Issue(ctx context.Context, spec IssueSpec) ([]IssuedCode, error
 	if err != nil {
 		return nil, fmt.Errorf("redemption: marshal grant_params: %w", err)
 	}
-
-	tx, err := i.db.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, fmt.Errorf("redemption: begin issue tx: %w", err)
-	}
-	defer func() { _ = tx.Rollback() }()
 
 	// Re-assert the allocation bound immediately before the size-driven
 	// allocation. validateSpec already rejects an out-of-range Count, but this
@@ -194,12 +218,12 @@ func (i *Issuer) Issue(ctx context.Context, spec IssueSpec) ([]IssuedCode, error
 		err = tx.QueryRowContext(ctx, `
 			INSERT INTO redemption_codes
 				(code_hash, code_prefix, grant_kind, grant_params,
-				 single_use, max_redemptions, expires_at, batch_id, created_by)
-			VALUES ($1, NULLIF($2,''), $3, $4, $5, $6, $7, NULLIF($8,''), $9)
+				 single_use, max_redemptions, expires_at, batch_id, created_by, target_user_id)
+			VALUES ($1, NULLIF($2,''), $3, $4, $5, $6, $7, NULLIF($8,''), $9, $10)
 			RETURNING id`,
 			hash, spec.Prefix, spec.GrantKind, paramsJSON,
 			spec.SingleUse, nullableInt(spec.MaxRedeems), nullableTime(spec.ExpiresAt),
-			spec.BatchID, nullableUUID(spec.CreatedBy),
+			spec.BatchID, nullableUUID(spec.CreatedBy), nullableUUID(spec.TargetUserID),
 		).Scan(&id)
 		if err != nil {
 			// A hash collision (astronomically improbable at 130 bits) or any
@@ -226,9 +250,6 @@ func (i *Issuer) Issue(ctx context.Context, spec IssueSpec) ([]IssuedCode, error
 		return nil, fmt.Errorf("redemption: record generation audit: %w", err)
 	}
 
-	if err := tx.Commit(); err != nil {
-		return nil, fmt.Errorf("redemption: commit issue: %w", err)
-	}
 	return issued, nil
 }
 

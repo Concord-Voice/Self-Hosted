@@ -91,13 +91,11 @@ type creditRow struct {
 
 // codeCreditAmount is what a code is worth as credit, in cents.
 //
-// Same plan: the code covers whole renewals, so its months are priced at what
-// the subscription renews for (founders rate included): months × the monthly
-// renewal, or months/12 of the yearly one. A partial year rounds UP to the
-// cent, in the user's favour. Another plan: face value, months × that plan's
-// monthly list price, which the user has confirmed.
+// Same plan: the code covers whole renewals (or rounded-up day fractions when
+// Days > 0), priced at what the subscription renews for (founders rate
+// included). Another plan: face value at that plan's monthly list price, which
+// the user has confirmed.
 func codeCreditAmount(req redemption.CreditRequest) (amount int64, matched bool, err error) {
-	months := int64(req.Months)
 	if req.CodePlan == req.SubscribedPlan {
 		o, ok := findOffer(req.SubscribedPlan, req.Interval)
 		if !ok {
@@ -107,6 +105,14 @@ func codeCreditAmount(req redemption.CreditRequest) (amount int64, matched bool,
 		if req.FoundersRate {
 			unit = foundersUnitAmount(unit)
 		}
+		if req.Days > 0 {
+			days := int64(req.Days)
+			if o.interval == stripe.PriceRecurringIntervalYear {
+				return (days*unit + 359) / 360, true, nil
+			}
+			return (days*unit + 29) / 30, true, nil
+		}
+		months := int64(req.Months)
 		if o.interval == stripe.PriceRecurringIntervalYear {
 			return (months*unit + 11) / 12, true, nil
 		}
@@ -116,7 +122,10 @@ func codeCreditAmount(req redemption.CreditRequest) (amount int64, matched bool,
 	if !ok {
 		return 0, false, errUnknownPlan
 	}
-	return months * o.unitAmount, false, nil
+	if req.Days > 0 {
+		return (int64(req.Days)*o.unitAmount + 29) / 30, false, nil
+	}
+	return int64(req.Months) * o.unitAmount, false, nil
 }
 
 // QuoteCredit prices the code as credit. It calls nothing. A code for another
@@ -131,9 +140,13 @@ func (s *Service) QuoteCredit(req redemption.CreditRequest) (redemption.CreditRe
 			Amount: amount, Currency: catalogCurrency, CodePlan: req.CodePlan, SubscribedPlan: req.SubscribedPlan,
 		}
 	}
+	desc := fmt.Sprintf("Concord code credit: %d month(s) of %s", req.Months, req.CodePlan)
+	if req.Days > 0 {
+		desc = fmt.Sprintf("Concord code credit: %d day(s) of %s", req.Days, req.CodePlan)
+	}
 	return redemption.CreditResult{
 		Amount: amount, Currency: catalogCurrency, Matched: matched,
-		StripeDescription: fmt.Sprintf("Concord code credit: %d month(s) of %s", req.Months, req.CodePlan),
+		StripeDescription: desc,
 	}, nil
 }
 

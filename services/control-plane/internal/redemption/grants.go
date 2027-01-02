@@ -30,6 +30,13 @@ type GrantResult struct {
 	TierChanged      bool
 	OldTier, NewTier string
 	ChangeVersion    int64
+	// ServerID, OldServerTier, and NewServerTier feed post-commit
+	// OnServerTierChange when extending a code-sourced boost slot changes an
+	// assigned server's resolved tier (e.g. an unswept lapsed grant restored to
+	// mach1).
+	ServerID      uuid.NullUUID
+	OldServerTier string
+	NewServerTier string
 	// creditQueued is set when the grant became a billing_credit_outbox row
 	// (#2033 D1), for the engine to apply after the commit.
 	creditQueued bool
@@ -117,11 +124,114 @@ func (c *Catalog) Supports(grantKind string) bool {
 
 // ── Grant effects ─────────────────────────────────────────────────────────
 
-const defaultPremiumMonths = 1
+const (
+	defaultPremiumMonths = 1
+	maxPremiumDays       = 36500
+)
+
+func includedMachTierForPlan(plan string) string {
+	if plan == PlanHypersonicMach1 {
+		return "mach1"
+	}
+	return ""
+}
+
+func resolveEffectivePlan(requestedPlan string, hasExisting bool, existingPlan sql.NullString) string {
+	if includedMachTierForPlan(requestedPlan) != "" {
+		return requestedPlan
+	}
+	if hasExisting && existingPlan.Valid && includedMachTierForPlan(existingPlan.String) != "" {
+		return existingPlan.String
+	}
+	return requestedPlan
+}
+
+func formatPremiumGrantDescription(effectivePlan string, days, months int) string {
+	if effectivePlan == PlanHypersonicMach1 {
+		if days > 0 {
+			unit := "day"
+			if days != 1 {
+				unit = "days"
+			}
+			return fmt.Sprintf("Hypersonic (Mach 1) unlocked for %d %s", days, unit)
+		}
+		unit := "month"
+		if months != 1 {
+			unit = "months"
+		}
+		return fmt.Sprintf("Hypersonic (Mach 1) unlocked for %d %s", months, unit)
+	}
+	if days > 0 {
+		unit := "day"
+		if days != 1 {
+			unit = "days"
+		}
+		return fmt.Sprintf("Premium unlocked for %d %s", days, unit)
+	}
+	unit := "month"
+	if months != 1 {
+		unit = "months"
+	}
+	return fmt.Sprintf("Premium unlocked for %d %s", months, unit)
+}
+
+func parsePositiveIntParam(v any) (int, bool) {
+	switch t := v.(type) {
+	case float64:
+		if t != float64(int(t)) {
+			return 0, false
+		}
+		return int(t), true
+	case json.Number:
+		i, err := t.Int64()
+		if err != nil {
+			return 0, false
+		}
+		return int(i), true
+	case int:
+		return t, true
+	default:
+		return 0, false
+	}
+}
+
+func daysFromParams(params map[string]any) int {
+	v, ok := params["days"]
+	if !ok {
+		return 0
+	}
+	n, ok := parsePositiveIntParam(v)
+	if !ok || n < 1 {
+		return 0
+	}
+	if n > maxPremiumDays {
+		return maxPremiumDays
+	}
+	return n
+}
+
+func validateDurationParams(params map[string]any) error {
+	if params == nil {
+		return nil
+	}
+	_, hasDays := params["days"]
+	_, hasMonths := params["months"]
+	if hasDays && hasMonths {
+		return errIssueDurationInvalid
+	}
+	if hasDays {
+		n, ok := parsePositiveIntParam(params["days"])
+		if !ok || n < 1 || n > maxPremiumDays {
+			return errIssueDurationInvalid
+		}
+	}
+	return nil
+}
 
 // grantPremiumSubscription creates or extends the user's code-sourced
 // subscription row to premium. grant_params {"months": N} extends
-// current_period_end by N months (default 1). It reads and writes only the
+// current_period_end by N months (default 1); {"days": N} extends by N exact
+// days (mutually exclusive with "months"). It reads and writes only the
 // user's source='code' row, of which the partial unique index
 // idx_subscriptions_user_live_code allows at most one in a live status: if that
 // row exists it extends from the greater of NOW() and the existing period end
@@ -130,13 +240,23 @@ const defaultPremiumMonths = 1
 // billing period (#2033 spec §5 regression lock). It is read for one thing: a
 // live Stripe subscription set to end (a renewing one takes code credit
 // instead, #2033 D1 in engine.go) pushes the start out to where the paid
-// period ends, so the code's months follow it rather than run in parallel.
+// period ends, so the code's duration follows it rather than run in parallel.
+//
+// For bundled plans (for example, hypersonic_mach1), this also upserts the
+// subscription's bundle_boost_slots row and extends any assigned live
+// server_subscriptions row while honoring the canonical users -> servers lock
+// order.
 //
 // All SQL is parameterized. The tier move (free→premium, or premium→premium
 // extension) is reported via GrantResult so the engine fires OnTierChange after
 // commit.
 func grantPremiumSubscription(ctx context.Context, tx *sql.Tx, userID uuid.UUID, _ string, params map[string]any) (GrantResult, error) {
+	days := daysFromParams(params)
 	months := monthsFromParams(params)
+	requestedPlan, ok := codePlanFromParams(params)
+	if !ok {
+		return GrantResult{}, ErrCodeNotValid
+	}
 
 	// The engine already holds the users row FOR UPDATE for this transaction
 	// (lockUser, taken before the code claim and the ledger insert). That lock
@@ -155,16 +275,17 @@ func grantPremiumSubscription(ctx context.Context, tx *sql.Tx, userID uuid.UUID,
 	// Filtering that row out by period would make the INSERT below collide with
 	// the index (23505).
 	var (
-		existingID  uuid.UUID
-		periodEnd   sql.NullTime
-		hasExisting bool
+		existingID   uuid.UUID
+		periodEnd    sql.NullTime
+		existingPlan sql.NullString
+		hasExisting  bool
 	)
 	err := tx.QueryRowContext(ctx, `
-		SELECT id, current_period_end
+		SELECT id, current_period_end, plan
 		  FROM subscriptions
 		 WHERE user_id = $1
 		   AND source = 'code'
-		   AND status IN ('active', 'trialing', 'past_due')`, userID).Scan(&existingID, &periodEnd)
+		   AND status IN ('active', 'trialing', 'past_due')`, userID).Scan(&existingID, &periodEnd, &existingPlan)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		hasExisting = false
@@ -193,25 +314,41 @@ func grantPremiumSubscription(ctx context.Context, tx *sql.Tx, userID uuid.UUID,
 		base = stripeEnd.Time
 	}
 	newEnd := base.AddDate(0, months, 0)
+	if days > 0 {
+		newEnd = base.AddDate(0, 0, days)
+	}
+	effectivePlan := resolveEffectivePlan(requestedPlan, hasExisting, existingPlan)
 
 	var subID uuid.UUID
 	if hasExisting {
 		subID = existingID
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE subscriptions
-			   SET tier = $1, status = 'active',
-			       current_period_end = $2, updated_at = NOW()
-			 WHERE id = $3`,
-			entitlements.TierPremium, newEnd, subID); err != nil {
+			   SET tier = $1, status = 'active', plan = $2,
+			       current_period_end = $3, updated_at = NOW()
+			 WHERE id = $4`,
+			entitlements.TierPremium, effectivePlan, newEnd, subID); err != nil {
 			return GrantResult{}, fmt.Errorf("redemption: extend subscription: %w", err)
 		}
 	} else {
 		if err := tx.QueryRowContext(ctx, `
-			INSERT INTO subscriptions (user_id, tier, status, source, current_period_end)
-			VALUES ($1, $2, 'active', 'code', $3)
+			INSERT INTO subscriptions (user_id, tier, status, source, plan, current_period_end)
+			VALUES ($1, $2, 'active', 'code', $3, $4)
 			RETURNING id`,
-			userID, entitlements.TierPremium, newEnd).Scan(&subID); err != nil {
+			userID, entitlements.TierPremium, effectivePlan, newEnd).Scan(&subID); err != nil {
 			return GrantResult{}, fmt.Errorf("redemption: create subscription: %w", err)
+		}
+	}
+
+	var (
+		serverID      uuid.NullUUID
+		oldServerTier string
+		newServerTier string
+	)
+	if machTier := includedMachTierForPlan(effectivePlan); machTier != "" {
+		serverID, oldServerTier, newServerTier, err = syncCodeBoostSlotTx(ctx, tx, subID, userID, machTier, newEnd)
+		if err != nil {
+			return GrantResult{}, err
 		}
 	}
 
@@ -232,18 +369,74 @@ func grantPremiumSubscription(ctx context.Context, tx *sql.Tx, userID uuid.UUID,
 		return GrantResult{}, fmt.Errorf("redemption: bump entitlement version: %w", err)
 	}
 
-	plural := "month"
-	if months != 1 {
-		plural = "months"
-	}
 	return GrantResult{
-		Description:    fmt.Sprintf("Premium unlocked for %d %s", months, plural),
+		Description:    formatPremiumGrantDescription(effectivePlan, days, months),
 		SubscriptionID: uuid.NullUUID{UUID: subID, Valid: true},
 		TierChanged:    true,
 		OldTier:        oldTier,
 		NewTier:        entitlements.TierPremium,
 		ChangeVersion:  changeVersion,
+		ServerID:       serverID,
+		OldServerTier:  oldServerTier,
+		NewServerTier:  newServerTier,
 	}, nil
+}
+
+func syncCodeBoostSlotTx(ctx context.Context, tx *sql.Tx, subID, userID uuid.UUID, machTier string, newEnd time.Time) (serverID uuid.NullUUID, oldServerTier, newServerTier string, err error) {
+	// Read the current assignment WITHOUT locking the slot so we can acquire
+	// the server lock before mutating bundle_boost_slots, matching server
+	// deletion's server -> slot lock order.
+	var preAssigned uuid.NullUUID
+	if scanErr := tx.QueryRowContext(ctx, `
+		SELECT assigned_server_id
+		  FROM bundle_boost_slots
+		 WHERE subscription_id = $1`, subID).Scan(&preAssigned); scanErr != nil && !errors.Is(scanErr, sql.ErrNoRows) {
+		return uuid.NullUUID{}, "", "", fmt.Errorf("redemption: read bundle boost slot assignment: %w", scanErr)
+	}
+	if preAssigned.Valid {
+		if _, err := tx.ExecContext(ctx, `SELECT 1 FROM servers WHERE id = $1 FOR SHARE`, preAssigned.UUID); err != nil {
+			return uuid.NullUUID{}, "", "", fmt.Errorf("redemption: lock assigned server: %w", err)
+		}
+		oldServerTier, err = entitlements.ResolveServerTierCheckedTx(ctx, tx, preAssigned.UUID.String())
+		if err != nil {
+			return uuid.NullUUID{}, "", "", fmt.Errorf("redemption: resolve boosted server tier before grant: %w", err)
+		}
+	}
+
+	var slotID uuid.UUID
+	var assignedServer uuid.NullUUID
+	if err := tx.QueryRowContext(ctx, `
+		INSERT INTO bundle_boost_slots (subscription_id, owner_user_id, tier)
+		VALUES ($1, $2, $3)
+		ON CONFLICT (subscription_id) DO UPDATE SET
+			tier = EXCLUDED.tier,
+			updated_at = NOW()
+		RETURNING id, assigned_server_id`,
+		subID, userID, machTier).Scan(&slotID, &assignedServer); err != nil {
+		return uuid.NullUUID{}, "", "", fmt.Errorf("redemption: upsert bundle boost slot: %w", err)
+	}
+	if !assignedServer.Valid {
+		return uuid.NullUUID{}, "", "", nil
+	}
+	if !preAssigned.Valid || preAssigned.UUID != assignedServer.UUID {
+		return uuid.NullUUID{}, "", "", errors.New("redemption: bundle boost slot assignment changed concurrently")
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE server_subscriptions
+		   SET tier = $2,
+		       current_period_end = $3,
+		       updated_at = NOW()
+		 WHERE bundle_slot_id = $1
+		   AND source = 'bundle_slot'
+		   AND status IN ('active', 'trialing', 'past_due')`,
+		slotID, machTier, newEnd); err != nil {
+		return uuid.NullUUID{}, "", "", fmt.Errorf("redemption: extend bundle server subscription: %w", err)
+	}
+	newServerTier, err = entitlements.ResolveServerTierCheckedTx(ctx, tx, assignedServer.UUID.String())
+	if err != nil {
+		return uuid.NullUUID{}, "", "", fmt.Errorf("redemption: resolve boosted server tier after grant: %w", err)
+	}
+	return assignedServer, oldServerTier, newServerTier, nil
 }
 
 // grantFeatureFlag is the feature:<capability> effect. Beta scope: feature/
