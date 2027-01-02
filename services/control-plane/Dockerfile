@@ -46,7 +46,7 @@ COPY . .
 RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
     CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/ \
-      ./cmd/server ./cmd/migrate-media ./cmd/mfa-rekey
+      ./cmd/server ./cmd/migrate-media ./cmd/mfa-rekey ./cmd/issue-codes
 
 # Final stage. Tracks the supported Alpine line -- 3.21 reaches EOL 2026-11-01.
 FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
@@ -69,7 +69,7 @@ WORKDIR /home/appuser
 
 # Copy binaries from builder
 COPY --from=builder /out/server ./main
-COPY --from=builder /out/migrate-media /out/mfa-rekey ./
+COPY --from=builder /out/migrate-media /out/mfa-rekey /out/issue-codes ./
 
 # Copy migrations
 COPY --from=builder /app/migrations ./migrations
