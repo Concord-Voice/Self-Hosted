@@ -129,16 +129,17 @@ func (h *Handler) serverAllowsTag(ctx context.Context, serverID string) bool {
 // a server update transaction when the server has a directory listing row, and
 // enforces directory content filtering when the server is publicly listed.
 func SyncServerNameTx(ctx context.Context, tx *sql.Tx, serverID, serverName string, allowServerTag bool) error {
-	var isListed bool
+	var isListed, reservedTermExempt bool
 	var desc, tagText string
 	var tags, keywords pq.StringArray
 	err := tx.QueryRowContext(ctx, `
-		SELECT sdl.is_listed, sdl.description, sdl.tags, sdl.keywords, COALESCE(s.tag_text, '')
+		SELECT sdl.is_listed, sdl.description, sdl.tags, sdl.keywords, COALESCE(s.tag_text, ''),
+		       EXISTS(SELECT 1 FROM server_reserved_term_allowlist srta WHERE srta.server_id = s.id)
 		FROM server_directory_listings sdl
 		JOIN servers s ON s.id = sdl.server_id
 		WHERE sdl.server_id = $1
 		FOR UPDATE OF sdl
-	`, serverID).Scan(&isListed, &desc, &tags, &keywords, &tagText)
+	`, serverID).Scan(&isListed, &desc, &tags, &keywords, &tagText, &reservedTermExempt)
 	if err == sql.ErrNoRows {
 		return nil
 	}
@@ -146,7 +147,7 @@ func SyncServerNameTx(ctx context.Context, tx *sql.Tx, serverID, serverName stri
 		return fmt.Errorf("read directory listing for search sync: %w", err)
 	}
 	if isListed {
-		if cfErr := contentfilter.CheckDirectoryName(serverName); cfErr != nil {
+		if cfErr := contentfilter.CheckDirectoryNameWithOptions(serverName, contentfilter.CheckOptions{SkipReservedTerms: reservedTermExempt}); cfErr != nil {
 			return cfErr
 		}
 		if allowServerTag {

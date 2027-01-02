@@ -109,6 +109,12 @@ func newValidationError(code, msg string) error {
 
 // ValidateDescription NFC-normalizes, trims, and validates a directory description.
 func ValidateDescription(raw string) (string, error) {
+	return ValidateDescriptionWithOptions(raw, contentfilter.CheckOptions{})
+}
+
+// ValidateDescriptionWithOptions NFC-normalizes, trims, and validates a directory
+// description with optional reserved-term bypass.
+func ValidateDescriptionWithOptions(raw string, opts contentfilter.CheckOptions) (string, error) {
 	cleaned := strings.TrimSpace(norm.NFC.String(raw))
 	if cleaned == "" {
 		return "", nil
@@ -121,7 +127,7 @@ func ValidateDescription(raw string) (string, error) {
 			return "", newValidationError("invalid_description", "Description contains disallowed control or invisible characters")
 		}
 	}
-	if err := contentfilter.CheckDirectoryDescription(cleaned); err != nil {
+	if err := contentfilter.CheckDirectoryDescriptionWithOptions(cleaned, opts); err != nil {
 		return "", wrapContentFilterError(err)
 	}
 	return cleaned, nil
@@ -155,13 +161,19 @@ func ValidateTags(raw []string, isListed bool) ([]string, error) {
 // ValidateKeywords validates 0..4 search keywords with NFC normalization,
 // delimiter/control rejection, reserved-impersonation checks, and NFKD dedup.
 func ValidateKeywords(raw []string) ([]string, error) {
+	return ValidateKeywordsWithOptions(raw, contentfilter.CheckOptions{})
+}
+
+// ValidateKeywordsWithOptions validates 0..4 search keywords with optional
+// reserved-term bypass while always enforcing structural and slur/profanity checks.
+func ValidateKeywordsWithOptions(raw []string, opts contentfilter.CheckOptions) ([]string, error) {
 	if len(raw) > MaxKeywords {
 		return nil, newValidationError("too_many_keywords", fmt.Sprintf("At most %d keywords are allowed", MaxKeywords))
 	}
 	seenFold := make(map[string]struct{}, len(raw))
 	out := make([]string, 0, len(raw))
 	for _, item := range raw {
-		cleaned, folded, err := validateSingleKeyword(item)
+		cleaned, folded, err := validateSingleKeyword(item, opts)
 		if err != nil {
 			return nil, err
 		}
@@ -174,7 +186,7 @@ func ValidateKeywords(raw []string) ([]string, error) {
 	return out, nil
 }
 
-func validateSingleKeyword(raw string) (string, string, error) {
+func validateSingleKeyword(raw string, opts contentfilter.CheckOptions) (string, string, error) {
 	cleaned := strings.TrimSpace(norm.NFC.String(raw))
 	runeCount := utf8.RuneCountInString(cleaned)
 	if runeCount < MinKeywordRunes || runeCount > MaxKeywordRunes {
@@ -191,7 +203,7 @@ func validateSingleKeyword(raw string) (string, string, error) {
 			return "", "", newValidationError("invalid_keyword_characters", "Keyword contains disallowed characters or delimiters")
 		}
 	}
-	if err := contentfilter.CheckDirectoryKeyword(cleaned); err != nil {
+	if err := contentfilter.CheckDirectoryKeywordWithOptions(cleaned, opts); err != nil {
 		return "", "", wrapContentFilterError(err)
 	}
 	folded := foldSearchTokens(cleaned)
@@ -203,7 +215,13 @@ func validateSingleKeyword(raw string) (string, string, error) {
 
 // ValidateListingServerName validates a server name for public Airspace listing.
 func ValidateListingServerName(name string) error {
-	if err := contentfilter.CheckDirectoryName(name); err != nil {
+	return ValidateListingServerNameWithOptions(name, contentfilter.CheckOptions{})
+}
+
+// ValidateListingServerNameWithOptions validates a server name for public
+// Airspace listing with optional reserved-term bypass.
+func ValidateListingServerNameWithOptions(name string, opts contentfilter.CheckOptions) error {
+	if err := contentfilter.CheckDirectoryNameWithOptions(name, opts); err != nil {
 		return wrapContentFilterError(err)
 	}
 	return nil

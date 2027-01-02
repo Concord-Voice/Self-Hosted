@@ -653,3 +653,32 @@ func TestUpdateServer_ServerTag_MFAEnforced(t *testing.T) {
 	assert.False(t, ic.Valid)
 	assert.False(t, col.Valid)
 }
+
+func TestUpdateServer_ServerTag_AllowlistedReservedText(t *testing.T) {
+	h := setupServerTagHarness(t)
+	owner := h.ts.CreateTestUser(t, "tagallowowner")
+	serverID := h.ts.CreateTestServer(t, owner.ID, "Concord Voice")
+	h.resolver.setTier(serverID, entitlements.TierMach2)
+
+	// Non-allowlisted server is refused with 400 server_tag_reserved.
+	w := doTagReq(t, h.router, http.MethodPatch, "/api/v1/servers/"+serverID,
+		`{"name":"Concord Voice","server_tag":{"text":"CNCRD","icon":"shield","color":"cobalt"}}`, owner.AccessToken)
+	require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+	assert.Equal(t, "server_tag_reserved", parseBodyMap(t, w)["code"])
+
+	// Allowlist the server.
+	_, err := h.ts.DB.Exec(`
+		INSERT INTO server_reserved_term_allowlist (server_id, reason, granted_by)
+		VALUES ($1, 'Official Concord Voice server', 'test-admin')
+	`, serverID)
+	require.NoError(t, err)
+
+	// Allowlisted Mach 2+ server can set "CNCRD".
+	w = doTagReq(t, h.router, http.MethodPatch, "/api/v1/servers/"+serverID,
+		`{"name":"Concord Voice","server_tag":{"text":"CNCRD","icon":"shield","color":"cobalt"}}`, owner.AccessToken)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	txt, ic, col := readDBServerTag(t, h.ts.DB, serverID)
+	assert.Equal(t, "CNCRD", txt.String)
+	assert.Equal(t, "shield", ic.String)
+	assert.Equal(t, "cobalt", col.String)
+}

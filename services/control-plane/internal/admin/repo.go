@@ -586,6 +586,42 @@ func (r *AdminRepo) CountActiveCredentials(ctx context.Context, adminID string) 
 	return n, nil
 }
 
+// RecheckActingAdminTx re-validates inside a mutating transaction that the
+// acting admin is still active at the same session generation and still holds
+// the WebAuthn credential used for step-up.
+func (r *AdminRepo) RecheckActingAdminTx(ctx context.Context, tx *sql.Tx, adminID string, sessionGeneration int64, credentialID []byte) error {
+	var generation int64
+	const lockActiveAdmin = `
+		SELECT session_generation
+		FROM admin_users
+		WHERE id = $1 AND status = $2
+		FOR SHARE
+	`
+	if err := tx.QueryRowContext(ctx, lockActiveAdmin, adminID, string(StatusActive)).Scan(&generation); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrAdminAuthenticationStateChanged
+		}
+		return fmt.Errorf("lock acting admin: %w", err)
+	}
+	if generation != sessionGeneration {
+		return ErrAdminAuthenticationStateChanged
+	}
+	var present bool
+	const stepUpFactorStillRegistered = `
+		SELECT EXISTS (
+			SELECT 1 FROM admin_webauthn_credentials
+			WHERE credential_id = $1 AND admin_id = $2
+		)
+	`
+	if err := tx.QueryRowContext(ctx, stepUpFactorStillRegistered, credentialID, adminID).Scan(&present); err != nil {
+		return fmt.Errorf("check acting admin credential: %w", err)
+	}
+	if !present {
+		return ErrAdminAuthenticationStateChanged
+	}
+	return nil
+}
+
 // requireOneRow maps a zero-rows-affected result to ErrAdminNotFound.
 func requireOneRow(res sql.Result) error {
 	n, err := res.RowsAffected()

@@ -548,3 +548,42 @@ func TestVanityInvite_PutBodyValidation(t *testing.T) {
 		})
 	}
 }
+
+func TestVanityInvite_AllowlistedBrandSlug(t *testing.T) {
+	ts, h, tiers := newVanityTestEnv(t)
+	owner := testhelpers.CreateUser(t, ts.DB)
+	testdb.RememberActor(t, ts.DB, owner.String())
+	serverID := testhelpers.CreateServer(t, ts.DB, owner)
+	testhelpers.AddServerMember(t, ts.DB, serverID, owner)
+	tiers.setTier(serverID.String(), entitlements.TierMach2)
+	seedServerTierSub(t, serverID, owner, entitlements.TierMach2, "active", time.Now().UTC().Add(30*24*time.Hour))
+
+	// Non-allowlisted server cannot claim "concord".
+	w := doVanityRequest(t, h, http.MethodPut, "/api/v1/servers/"+serverID.String()+"/vanity-invite", owner.String(), map[string]any{"slug": "concord"})
+	require.Equal(t, http.StatusBadRequest, w.Code)
+	assert.Contains(t, w.Body.String(), "vanity_slug_reserved")
+
+	// Allowlist the server.
+	_, err := testdb.AdminDB(t).Exec(`
+		INSERT INTO server_reserved_term_allowlist (server_id, reason, granted_by)
+		VALUES ($1, 'Official Concord server', 'test-admin')
+	`, serverID)
+	require.NoError(t, err)
+
+	// Structural slugs remain blocked.
+	for _, structural := range []string{"api", "login"} {
+		w = doVanityRequest(t, h, http.MethodPut, "/api/v1/servers/"+serverID.String()+"/vanity-invite", owner.String(), map[string]any{"slug": structural})
+		require.Equal(t, http.StatusBadRequest, w.Code, structural)
+		assert.Contains(t, w.Body.String(), "vanity_slug_reserved")
+	}
+
+	// Disallowed slugs remain blocked.
+	w = doVanityRequest(t, h, http.MethodPut, "/api/v1/servers/"+serverID.String()+"/vanity-invite", owner.String(), map[string]any{"slug": "n1gg3r"})
+	require.Equal(t, http.StatusBadRequest, w.Code)
+	assert.Contains(t, w.Body.String(), "vanity_slug_disallowed")
+
+	// Brand slug now succeeds.
+	w = doVanityRequest(t, h, http.MethodPut, "/api/v1/servers/"+serverID.String()+"/vanity-invite", owner.String(), map[string]any{"slug": "concord"})
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.Contains(t, w.Body.String(), `"slug":"concord"`)
+}

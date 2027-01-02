@@ -104,6 +104,22 @@ func resolveEffectiveServerTagTx(
 		Icon:     existingIcon,
 		Color:    existingColor,
 	}
+	if parsed.action == serverTagSet && !servertag.EqualNormalized(existingText, existingIcon, existingColor, parsed.tag) {
+		var reservedExempt bool
+		if qErr := tx.QueryRowContext(
+			ctx,
+			`SELECT EXISTS(SELECT 1 FROM server_reserved_term_allowlist WHERE server_id = $1)`,
+			serverID,
+		).Scan(&reservedExempt); qErr != nil {
+			return parsedServerTag{}, servertag.RawTag{}, fmt.Errorf("read reserved term allowlist: %w", qErr)
+		}
+		if !reservedExempt && servertag.IsReservedText(parsed.tag.Text) {
+			return parsedServerTag{}, servertag.RawTag{}, &servertag.ValidationError{
+				Code:    servertag.CodeReservedText,
+				Message: "This server tag text is reserved",
+			}
+		}
+	}
 	if parsed.action != serverTagSet || allowServerTag {
 		return parsed, prevTag, nil
 	}
@@ -312,6 +328,14 @@ func (h *Handler) respondUpdateServerError(c *gin.Context, err error) {
 			"code":          "server_tag_mach2",
 			"required_tier": entitlements.TierMach2,
 			"current_tier":  tierErr.currentTier,
+		})
+		return
+	}
+	var tagErr *servertag.ValidationError
+	if errors.As(err, &tagErr) {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"error": tagErr.Message,
+			"code":  tagErr.Code,
 		})
 		return
 	}

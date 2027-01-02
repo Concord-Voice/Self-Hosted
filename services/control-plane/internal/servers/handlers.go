@@ -1065,7 +1065,9 @@ func parseServerTagRequest(raw json.RawMessage) (parsedServerTag, *mediaRefusal)
 		return parsedServerTag{}, badServerTagRequest("invalid_server_tag", "server_tag requires text, icon, and color")
 	}
 
-	validated, err := servertag.Validate(*in.Text, *in.Icon, *in.Color)
+	// Pre-transaction check enforces UTF-8, length, forbidden runes, icon, and color.
+	// Reserved-term checks run inside resolveEffectiveServerTagTx under the server lock.
+	validated, err := servertag.ValidateWithOptions(*in.Text, *in.Icon, *in.Color, servertag.ValidateOptions{SkipReservedTerms: true})
 	if err != nil {
 		var ve *servertag.ValidationError
 		if errors.As(err, &ve) {

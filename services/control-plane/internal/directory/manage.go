@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/channels"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/contentfilter"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/credepoch"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/invites"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/mfaenforce"
@@ -271,7 +272,11 @@ func (h *Handler) RotateDirectoryInvite(c *gin.Context) {
 }
 
 func validateUpsertRequest(req UpsertDirectoryRequest) (validatedUpsert, error) {
-	desc, err := ValidateDescription(req.Description)
+	// Pre-transaction validation always runs structural checks and Tier-1/2
+	// slur/profanity filtering. Tier-3 reserved-term checks run inside the
+	// mutation transaction after reading server_reserved_term_allowlist.
+	preOpts := contentfilter.CheckOptions{SkipReservedTerms: true}
+	desc, err := ValidateDescriptionWithOptions(req.Description, preOpts)
 	if err != nil {
 		return validatedUpsert{}, err
 	}
@@ -283,7 +288,7 @@ func validateUpsertRequest(req UpsertDirectoryRequest) (validatedUpsert, error) 
 	if err != nil {
 		return validatedUpsert{}, err
 	}
-	keywords, err := ValidateKeywords(req.Keywords)
+	keywords, err := ValidateKeywordsWithOptions(req.Keywords, preOpts)
 	if err != nil {
 		return validatedUpsert{}, err
 	}
@@ -299,9 +304,10 @@ func validateUpsertRequest(req UpsertDirectoryRequest) (validatedUpsert, error) 
 }
 
 type serverListingMeta struct {
-	name     string
-	tagText  string
-	allowTag bool
+	name               string
+	tagText            string
+	allowTag           bool
+	reservedTermExempt bool
 }
 
 func (h *Handler) runManageGateTx(
@@ -355,9 +361,10 @@ func (h *Handler) runManageGateTx(
 		}
 		meta := serverListingMeta{allowTag: allowTag}
 		if nameErr := tx.QueryRowContext(ctx,
-			`SELECT name, COALESCE(tag_text, '') FROM servers WHERE id = $1`,
+			`SELECT s.name, COALESCE(s.tag_text, ''), EXISTS(SELECT 1 FROM server_reserved_term_allowlist srta WHERE srta.server_id = s.id)
+			 FROM servers s WHERE s.id = $1`,
 			serverID,
-		).Scan(&meta.name, &meta.tagText); nameErr != nil {
+		).Scan(&meta.name, &meta.tagText, &meta.reservedTermExempt); nameErr != nil {
 			return fmt.Errorf("read server name: %w", nameErr)
 		}
 		return fn(ctx, tx, meta)
@@ -391,10 +398,17 @@ func manageDirectoryDenial(ctx context.Context, q stepup.RowQuerier, serverID, u
 }
 
 func validateListedServerMetadata(in validatedUpsert, meta serverListingMeta) error {
+	opts := contentfilter.CheckOptions{SkipReservedTerms: meta.reservedTermExempt}
+	if _, err := ValidateDescriptionWithOptions(in.description, opts); err != nil {
+		return err
+	}
+	if _, err := ValidateKeywordsWithOptions(in.keywords, opts); err != nil {
+		return err
+	}
 	if !in.isListed {
 		return nil
 	}
-	if err := ValidateListingServerName(meta.name); err != nil {
+	if err := ValidateListingServerNameWithOptions(meta.name, opts); err != nil {
 		return err
 	}
 	if !meta.allowTag {

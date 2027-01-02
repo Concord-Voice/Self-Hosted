@@ -10,21 +10,28 @@ import (
 //go:embed wordlists/severe_roots.txt wordlists/profanity_exact.txt
 var wordlistFS embed.FS
 
-var reservedExactWords = []string{
+// structuralReservedExactWords are route-colliding or platform-structural slugs
+// that remain blocked even for servers on server_reserved_term_allowlist.
+var structuralReservedExactWords = []string{
 	"api", "app", "auth", "cdn", "docs", "download", "downloads", "f",
-	"favicon", "friends", "health", "healthz", "help", "home", "index",
+	"favicon", "friends", "health", "healthz", "home", "index",
 	"invite", "invites", "join", "login", "logout", "media", "oauth",
-	"privacy", "readyz", "register", "robots", "security", "settings",
-	"signup", "sitemap", "static", "status", "support", "terms", "tos",
+	"privacy", "readyz", "register", "robots", "settings",
+	"signup", "sitemap", "static", "status", "terms", "tos",
 	"updates", "verify", "well-known", "ws", "www",
 	"billing", "pricing", "redeem", "sso", "feedback", "abuse", "legal",
 	"dmca", "internal", "localhost", "null", "undefined", "server",
 	"servers", "channel", "channels", "user", "users", "account",
 	"profile", "explore", "discover",
+}
+
+// brandAuthorityExactWords are brand and authority terms that may be bypassed
+// only for servers explicitly listed in server_reserved_term_allowlist.
+var brandAuthorityExactWords = []string{
 	"concord", "concordvoice", "concord-voice", "admin", "administrator",
 	"staff", "moderator", "mod", "mods", "owner", "system", "official",
 	"verified", "team", "dev", "devs", "developer", "developers", "root",
-	"bot", "bots", "trust", "safety",
+	"bot", "bots", "trust", "safety", "help", "support", "security",
 }
 
 var brandProximityRoots = []string{
@@ -44,7 +51,8 @@ var benignMaskWords = []string{
 }
 
 var (
-	reservedExactSet      map[string]struct{}
+	structuralReservedSet map[string]struct{}
+	brandAuthoritySet     map[string]struct{}
 	foldedBrandRoots      []string
 	foldedBenignMaskWords []string
 	benignMaskSet         map[string]struct{}
@@ -56,9 +64,13 @@ var (
 )
 
 func init() {
-	reservedExactSet = make(map[string]struct{}, len(reservedExactWords))
-	for _, w := range reservedExactWords {
-		reservedExactSet[w] = struct{}{}
+	structuralReservedSet = make(map[string]struct{}, len(structuralReservedExactWords))
+	for _, w := range structuralReservedExactWords {
+		structuralReservedSet[w] = struct{}{}
+	}
+	brandAuthoritySet = make(map[string]struct{}, len(brandAuthorityExactWords))
+	for _, w := range brandAuthorityExactWords {
+		brandAuthoritySet[w] = struct{}{}
 	}
 	foldedBrandRoots = make([]string, len(brandProximityRoots))
 	for i, r := range brandProximityRoots {
@@ -112,12 +124,21 @@ func loadWordList(path string) []string {
 	return contentfilter.ParseWordList(raw)
 }
 
-func isReservedOrSquatting(slug string) bool {
-	if _, ok := reservedExactSet[slug]; ok {
+func isStructuralReserved(slug string) bool {
+	if _, ok := structuralReservedSet[slug]; ok {
 		return true
 	}
 	compact := strings.ReplaceAll(slug, "-", "")
-	if _, ok := reservedExactSet[compact]; ok {
+	_, ok := structuralReservedSet[compact]
+	return ok
+}
+
+func isBrandOrAuthorityReserved(slug string) bool {
+	if _, ok := brandAuthoritySet[slug]; ok {
+		return true
+	}
+	compact := strings.ReplaceAll(slug, "-", "")
+	if _, ok := brandAuthoritySet[compact]; ok {
 		return true
 	}
 	if matchesBrandImpersonation(compact) || matchesBrandImpersonation(collapseRepeats(foldLeet(compact))) {

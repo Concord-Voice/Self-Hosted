@@ -24,6 +24,10 @@ const adminIDContextKey = "admin_id"
 // session (the create_admin step-up does) and never hold the cookie value.
 const adminSessionContextKey = "admin_session_binding"
 
+// adminSessionGenerationContextKey holds the verified session generation from
+// AdminAuthRequired so mutating transactions can re-check acting admin state.
+const adminSessionGenerationContextKey = "admin_session_generation"
+
 // adminSessionBinding is a domain-separated SHA-256 of a session id. The id is
 // 256 random bits, so the digest cannot be reversed or guessed, and the
 // domain keeps it distinct from the sign-in notice's session digest.
@@ -82,6 +86,7 @@ func AdminAuthRequired(sessions *SessionStore, authority SessionGenerationResolv
 
 		c.Set(adminIDContextKey, sess.AdminID)
 		c.Set(adminSessionContextKey, adminSessionBinding(sid))
+		c.Set(adminSessionGenerationContextKey, sess.SessionGeneration)
 		c.Next()
 	}
 }

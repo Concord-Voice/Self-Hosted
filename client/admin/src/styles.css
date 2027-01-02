@@ -1393,3 +1393,145 @@ td .status {
 .server-actions-jobs {
   margin-top: 16px;
 }
+
+/* Airspace reactive moderation and reserved-term allowlist */
+.airspace-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 12px;
+  margin-bottom: 16px;
+}
+
+.airspace-controls .segmented-control {
+  flex-wrap: wrap;
+  max-width: 100%;
+}
+
+.airspace-search-field {
+  display: grid;
+  flex: 1 1 220px;
+  min-width: 0;
+  gap: 5px;
+}
+
+.airspace-search-field input,
+.airspace-reason-field textarea {
+  width: 100%;
+  min-width: 0;
+  padding: 8px 10px;
+  color: var(--paper);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-base);
+  background: var(--night);
+  font: inherit;
+  font-weight: 400;
+}
+
+.airspace-server-name {
+  font-weight: 700;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.airspace-server-id {
+  display: block;
+  margin-top: 2px;
+  color: var(--muted);
+  font-size: 11px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.airspace-server-desc {
+  margin: 4px 0 0;
+  color: var(--muted-strong);
+  font-size: 12px;
+  font-weight: 400;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.airspace-status,
+.airspace-flag {
+  display: inline-block;
+  margin: 2px 4px 2px 0;
+  padding: 2px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-base);
+  font-size: 11px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.airspace-status-listed {
+  color: var(--healthy);
+  border-color: var(--healthy);
+}
+
+.airspace-status-delisted {
+  color: var(--critical);
+  border-color: var(--critical);
+}
+
+.airspace-status-unlisted {
+  color: var(--muted-strong);
+}
+
+.airspace-flag {
+  color: var(--gold);
+  border-color: var(--gold);
+}
+
+.airspace-meta-cell,
+.airspace-reason-cell {
+  max-width: 240px;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+}
+
+.airspace-delist-btn {
+  border-color: var(--critical);
+  color: var(--critical);
+}
+
+.airspace-status-allowlisted {
+  color: var(--healthy);
+  border-color: var(--healthy);
+}
+
+.airspace-row-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.airspace-dialog {
+  max-width: 520px;
+}
+
+.airspace-existing-reason {
+  margin: 0 0 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-base);
+  background: var(--night);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.airspace-reason-field {
+  display: grid;
+  gap: 6px;
+  margin-bottom: 12px;
+}
+
+.airspace-reason-field small {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.airspace-audit-confirmation {
+  border-color: var(--healthy);
+  color: var(--healthy);
+}

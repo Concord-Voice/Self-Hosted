@@ -846,3 +846,51 @@ func TestDirectory_ContentFilterOnListAndRename(t *testing.T) {
 	})
 	assert.Equal(t, http.StatusOK, rec.Code)
 }
+
+func TestDirectory_AllowlistedServerReservedTerms(t *testing.T) {
+	h := setupDirectoryHarness(t, "")
+	owner := h.ts.CreateTestUser(t, "dir_allowlist_owner")
+	officialServer := h.ts.CreateTestServer(t, owner.ID, "Concord Voice")
+
+	// Non-allowlisted server named "Concord Voice" is blocked.
+	rec := doJSONReq(t, h.router, http.MethodPut, "/api/v1/servers/"+officialServer+"/directory", owner.AccessToken, map[string]any{
+		"is_listed":   true,
+		"description": "Official Concord Voice Support",
+		"keywords":    []string{"Concord"},
+		"tags":        []string{"community", "support"},
+	})
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	assert.Contains(t, rec.Body.String(), "directory_listing_reserved")
+
+	// Add explicit allowlist row.
+	_, err := h.ts.DB.Exec(`
+		INSERT INTO server_reserved_term_allowlist (server_id, reason, granted_by)
+		VALUES ($1, 'Official Concord Voice server', 'test-admin')
+	`, officialServer)
+	require.NoError(t, err)
+
+	// Allowlisted server succeeds for name, description, and keyword.
+	rec = doJSONReq(t, h.router, http.MethodPut, "/api/v1/servers/"+officialServer+"/directory", owner.AccessToken, map[string]any{
+		"is_listed":   true,
+		"description": "Official Concord Voice Support",
+		"keywords":    []string{"Concord"},
+		"tags":        []string{"community", "support"},
+	})
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+	// Listed rename to reserved brand phrase succeeds while allowlisted.
+	rec = doJSONReq(t, h.router, http.MethodPatch, "/api/v1/servers/"+officialServer, owner.AccessToken, map[string]any{
+		"name": "Concord Voice Official",
+	})
+	assert.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+	// Tier-1/2 slurs/profanity remain blocked even when allowlisted.
+	rec = doJSONReq(t, h.router, http.MethodPut, "/api/v1/servers/"+officialServer+"/directory", owner.AccessToken, map[string]any{
+		"is_listed":   true,
+		"description": "Official Concord n1gg3r",
+		"keywords":    []string{"Concord"},
+		"tags":        []string{"community", "support"},
+	})
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	assert.Contains(t, rec.Body.String(), "directory_listing_disallowed")
+}

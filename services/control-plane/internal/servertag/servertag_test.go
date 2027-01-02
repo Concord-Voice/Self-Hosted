@@ -307,6 +307,38 @@ func TestValidate_IconAndColor(t *testing.T) {
 	})
 }
 
+func TestValidateWithOptions_SkipReservedTerms(t *testing.T) {
+	opts := servertag.ValidateOptions{SkipReservedTerms: true}
+
+	got, err := servertag.ValidateWithOptions("CNCRD", "shield", "cobalt", opts)
+	require.NoError(t, err)
+	assert.Equal(t, "CNCRD", got.Text)
+
+	got, err = servertag.ValidateWithOptions("STAFF", "shield", "cobalt", opts)
+	require.NoError(t, err)
+	assert.Equal(t, "STAFF", got.Text)
+
+	// Default strict call still rejects reserved tags.
+	_, strictErr := servertag.Validate("CNCRD", "shield", "cobalt")
+	require.Error(t, strictErr)
+	var ve *servertag.ValidationError
+	require.ErrorAs(t, strictErr, &ve)
+	assert.Equal(t, servertag.CodeReservedText, ve.Code)
+
+	// Structural checks still run even with SkipReservedTerms.
+	_, err = servertag.ValidateWithOptions("X", "shield", "cobalt", opts)
+	require.ErrorAs(t, err, &ve)
+	assert.Equal(t, servertag.CodeInvalidText, ve.Code)
+
+	_, err = servertag.ValidateWithOptions("STAFF", "invalid", "cobalt", opts)
+	require.ErrorAs(t, err, &ve)
+	assert.Equal(t, servertag.CodeInvalidIcon, ve.Code)
+
+	_, err = servertag.ValidateWithOptions("STAFF", "shield", "invalid", opts)
+	require.ErrorAs(t, err, &ve)
+	assert.Equal(t, servertag.CodeInvalidColor, ve.Code)
+}
+
 func TestEqualNormalized(t *testing.T) {
 	candidate := models.ServerTag{Text: "Café", Icon: "shield", Color: "cobalt"}
 

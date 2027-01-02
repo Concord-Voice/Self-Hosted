@@ -195,3 +195,38 @@ func TestIsValidLookupSlug(t *testing.T) {
 	assert.False(t, vanityinvite.IsValidLookupSlug("abc-"))
 	assert.Equal(t, "apex-squad", vanityinvite.NormalizeLookup("Apex-Squad"))
 }
+
+func TestValidateSlugWithOptions_SkipBrandReserved(t *testing.T) {
+	opts := vanityinvite.ValidateOptions{SkipBrandReserved: true}
+
+	for _, slug := range []string{"concord", "concord-voice", "official", "concord-support", "staff"} {
+		got, err := vanityinvite.ValidateSlugWithOptions(slug, opts)
+		require.NoError(t, err, "allowlisted slug %q should pass", slug)
+		assert.Equal(t, slug, got)
+
+		// Default strict call still blocks it.
+		_, strictErr := vanityinvite.ValidateSlug(slug)
+		require.Error(t, strictErr)
+		var ve *vanityinvite.ValidationError
+		require.ErrorAs(t, strictErr, &ve)
+		assert.Equal(t, vanityinvite.CodeReservedSlug, ve.Code)
+	}
+
+	// Structural/route-colliding slugs stay blocked even when allowlisted.
+	for _, slug := range []string{"api", "login", "well-known", "robots"} {
+		_, err := vanityinvite.ValidateSlugWithOptions(slug, opts)
+		require.Error(t, err, "structural slug %q must stay blocked", slug)
+		var ve *vanityinvite.ValidationError
+		require.ErrorAs(t, err, &ve)
+		assert.Equal(t, vanityinvite.CodeReservedSlug, ve.Code)
+	}
+
+	// Slurs and profanity stay blocked even when allowlisted.
+	for _, slug := range []string{"concord-fuck", "n1gg3r"} {
+		_, err := vanityinvite.ValidateSlugWithOptions(slug, opts)
+		require.Error(t, err, "disallowed slug %q must stay blocked", slug)
+		var ve *vanityinvite.ValidationError
+		require.ErrorAs(t, err, &ve)
+		assert.Equal(t, vanityinvite.CodeDisallowedSlug, ve.Code)
+	}
+}
