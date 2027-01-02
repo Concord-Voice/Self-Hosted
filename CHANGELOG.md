@@ -43,6 +43,7 @@ The API description now lists every route that takes a code in the request body.
 
 ### Fixed
 
+- **MFA key rotation:** Qualified `pg_catalog.pg_attribute` in `mfa-rekey` recovery snapshot convergence queries so pooled connections always resolve the system catalog explicitly.
 - **CI:** Synced the pinned NATS test broker and CI service image to `2.15.4` to match `docker-compose.yml` after `#963`.
 - **MFA key rotation:** `mfa-rekey` convergence checks now count unconsumed recovery snapshots retained past 24 hours while an account is in `in_recovery`, so operators do not retire an old TOTP or phone encryption key while active recovery still depends on it.
 - **Account recovery:** Unconsumed recovery snapshots now stay available past their 24-hour expiry while an account is in `in_recovery`, so the hourly cleanup no longer deletes them or ends portal re-entry before recovery finishes. Normal 24-hour expiry is unchanged for all other states, and completion now marks expired snapshots consumed so the next cleanup removes them.
