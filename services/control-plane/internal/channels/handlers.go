@@ -1777,6 +1777,7 @@ func (h *Handler) runSyncedChannelMoveAttempt(ctx context.Context, request synce
 		return syncedChannelMoveOutput{}, err
 	}
 	h.authority.CompleteChannelAuthorityMutationWithRotations(ctx, request.serverID, request.target.affectedIDs, plan, out.rotations, out.deniedByChannel)
+	h.authority.AnnounceChannelPermissionsUpdated(ctx, request.serverID, request.target.affectedIDs)
 	h.authority.LogAdministratorOverrideStrips(ctx, request.serverID, request.userID, out.stripCause, out.strips, out.rotations)
 	return out, nil
 }
@@ -1818,6 +1819,10 @@ func (h *Handler) moveSyncedChannelTx(ctx context.Context, tx *sql.Tx, request s
 	}
 	out.stripCause = rbac.StripCauseSyncedChannelMove
 	out.strips = state.deleted
+	connectedBefore, err := h.authority.CaptureConnectedChannelViewersTx(ctx, tx, request.serverID, state.fenceIDs)
+	if err != nil {
+		return err
+	}
 	// A synced move out of every category (group_id now NULL) deleted the
 	// rows and copies nothing.
 	if out.channel.GroupID != nil {
@@ -1832,6 +1837,10 @@ func (h *Handler) moveSyncedChannelTx(ctx context.Context, tx *sql.Tx, request s
 	out.rotations, out.deniedByChannel, err = h.authority.RevokeDeniedChannelKeyCandidatesTx(
 		ctx, tx, request.serverID, request.userID, state.fenceIDs, state.candidates,
 	)
+	if err != nil {
+		return err
+	}
+	out.deniedByChannel, err = h.authority.MergeLostConnectedViewersTx(ctx, tx, request.serverID, connectedBefore, out.deniedByChannel)
 	return err
 }
 

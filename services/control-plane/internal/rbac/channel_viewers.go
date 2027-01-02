@@ -39,6 +39,16 @@ func (r *Resolver) VisibleChannelIDsForUsersFresh(
 	return channelperm.VisibleChannels(ctx, r.db, serverID, userIDs, channelIDs)
 }
 
+// AllVisibleUserIDsForChannelFresh returns every member of serverID who can
+// currently view channelID (including linked voice chat authority and SBAC
+// overrides), bypassing the permission cache.
+func (r *Resolver) AllVisibleUserIDsForChannelFresh(
+	ctx context.Context,
+	serverID, channelID string,
+) ([]string, error) {
+	return channelperm.AllViewers(ctx, r.db, serverID, channelID)
+}
+
 // FilterVisibleUserIDsForChannelTx is the transaction-bound variant for a
 // channel being created or updated in the caller's transaction.
 func (r *Resolver) FilterVisibleUserIDsForChannelTx(

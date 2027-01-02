@@ -646,6 +646,7 @@ func (h *Handler) ListRoles(c *gin.Context) {
 	resp := gin.H{"roles": roles, "capabilities": gin.H{
 		"view_member_activity": true,
 		"voice_any_rank":       true,
+		"channel_members":      true,
 	}}
 
 	// Self-scoped: the CALLER's own ceiling only, never another member's. The
@@ -2939,10 +2940,12 @@ func (h *Handler) respondChannelOverrideWriteError(c *gin.Context, serverID, cha
 func (h *Handler) completeChannelOverrideWrite(ctx context.Context, req channelOverrideRequest, plan PresenceRecheckPlan, state channelOverrideWriteState) {
 	if state.revocationReady && state.targetLostView {
 		h.completeSupersededTemporaryGrant(ctx, req.serverID, req.channelID, req.request.TargetID, plan, state.rotation, state.chatRotation)
+		h.AnnounceChannelPermissionsUpdated(ctx, req.serverID, []string{req.channelID})
 		return
 	}
 	if !state.supersededTemporaryGrant {
 		h.CompleteChannelAuthorityMutationWithRotations(ctx, req.serverID, []string{req.channelID}, plan, state.ordinaryRotations, state.ordinaryDeniedByChannel)
+		h.AnnounceChannelPermissionsUpdated(ctx, req.serverID, []string{req.channelID})
 		return
 	}
 	if err := h.resolver.PublishPermissionInputChange(ctx, ServerPermissionChange(req.serverID)); err != nil {
@@ -2951,6 +2954,7 @@ func (h *Handler) completeChannelOverrideWrite(ctx context.Context, req channelO
 	h.recheckVoiceChannel(req.serverID, req.channelID)
 	h.presenceExecute(plan)
 	h.revalidateChannelSubscribers(req.serverID, req.channelID)
+	h.AnnounceChannelPermissionsUpdated(ctx, req.serverID, []string{req.channelID})
 }
 
 func (h *Handler) auditChannelOverrideWrite(ctx context.Context, req channelOverrideRequest, state channelOverrideWriteState) {
@@ -3464,6 +3468,7 @@ func (h *Handler) DeleteChannelOverride(c *gin.Context) {
 	}
 
 	h.CompleteChannelAuthorityMutationWithRotations(c.Request.Context(), serverID, []string{channelID}, plan, rotations, deniedByChannel)
+	h.AnnounceChannelPermissionsUpdated(c.Request.Context(), serverID, []string{channelID})
 
 	// Audit log
 	if h.audit != nil {
@@ -4057,6 +4062,7 @@ func (h *Handler) UpsertCategoryOverride(c *gin.Context) {
 	}
 	h.settleRoleGate(c.Request.Context(), state.gateOutcome, confirm, userID)
 	h.CompleteChannelAuthorityMutationWithRotations(c.Request.Context(), serverID, channelIDs, plan, state.rotations, state.deniedByChannel)
+	h.AnnounceChannelPermissionsUpdated(c.Request.Context(), serverID, channelIDs)
 
 	// Audit log — xmax=0 means INSERT (new row), otherwise UPDATE (conflict)
 	if h.audit != nil {
@@ -4161,6 +4167,7 @@ func (h *Handler) DeleteCategoryOverride(c *gin.Context) {
 	}
 
 	h.CompleteChannelAuthorityMutationWithRotations(c.Request.Context(), serverID, channelIDs, plan, rotations, deniedByChannel)
+	h.AnnounceChannelPermissionsUpdated(c.Request.Context(), serverID, channelIDs)
 
 	// Audit log
 	if h.audit != nil {
@@ -4559,6 +4566,7 @@ func (h *Handler) SetChannelPermissionSync(c *gin.Context) {
 	} else {
 		h.presenceExecute(plan)
 	}
+	h.AnnounceChannelPermissionsUpdated(c.Request.Context(), req.serverID, []string{req.channelID})
 
 	if h.audit != nil {
 		chID := req.channelID

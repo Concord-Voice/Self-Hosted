@@ -6281,6 +6281,47 @@ paths:
                 $ref: '#/components/schemas/Error'
         '429':
           $ref: '#/components/responses/RateLimited'
+  /channels/{id}/members:
+    get:
+      tags:
+      - Channels
+      - Members
+      summary: List members who can view a channel
+      description: >-
+        Return the server members who currently have permission to view the
+        channel (including owner/administrator bypasses, role permissions,
+        channel/category SBAC overrides, and linked voice chat inheritance).
+        Missing channels, non-members, unknown channel types, and members
+        lacking view permission all return the same 404 body so the endpoint
+        cannot reveal private channel existence.
+        Rate limit: 60 requests per minute.
+      operationId: listChannelMembers
+      security:
+      - BearerAuth: []
+      parameters:
+      - $ref: '#/components/parameters/ChannelId'
+      responses:
+        '200':
+          description: Channel viewer member list
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  members:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/MemberWithUser'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          description: Channel not found or access denied
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          $ref: '#/components/responses/RateLimited'
   /channels/{id}/permissions:
     get:
       tags:
@@ -29330,6 +29371,14 @@ paths:
         | `permissions_changed` | none (`data` is `{}`) | Sent to the account''s own connected clients after
         a committed change to its MFA factors. Names no factor and no direction; the client re-reads its
         permissions. |
+
+        | `channel_permissions_updated` | `server_id`, `channel_ids[]` | Viewer-projected notification after
+        a channel/category SBAC override, permission-sync, or synced-topology change. Each connected server
+        subscriber receives only the `channel_ids` it can currently view; non-viewers receive no frame. |
+
+        | `ownership_transferred` | `server_id`, `old_owner_id`, `new_owner_id` | Server ownership transfer completed. |
+
+        | `ownership_transfer_reversed` | `server_id`, `owner_id` | Server ownership transfer reversed back to the previous owner. |
 
         | `channel_created` | channel fields | New channel |
 

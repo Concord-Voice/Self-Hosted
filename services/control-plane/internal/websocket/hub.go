@@ -455,6 +455,11 @@ type Hub struct {
 	// handleDisconnectSession on Run, so only Run writes it.
 	rebindSession chan sessionRebind
 
+	// queryServerSubscribers returns distinct connected user IDs currently
+	// subscribed to a server. Executed on Hub.Run so serverSubscriptions stays
+	// single-owner with no lock added to the hot path.
+	queryServerSubscribers chan serverSubscribersQuery
+
 	// Signal to recompute and broadcast server voice counts. Consumed on Hub.Run
 	// to arm a 250ms coalesce timer; actual SQL + RBAC visibility work runs off
 	// Hub.Run serialized by voiceCountSlots (1 worker max) and generation-fenced.
@@ -858,6 +863,7 @@ func newHub(db *sql.DB, redisClient *redis.Client, opsCounters ...OpsCounter) *H
 		disconnectFamily:             make(chan familyDisconnect),
 		securityCleanup:              make(chan *Client),
 		rebindSession:                make(chan sessionRebind),
+		queryServerSubscribers:       make(chan serverSubscribersQuery),
 		voiceCountSignal:             make(chan struct{}, 1),
 		voiceCountSlots:              make(chan struct{}, voiceCountWorkerSlotLimit),
 		voiceCountSlotFreed:          make(chan struct{}, 1),
@@ -1701,6 +1707,9 @@ func (h *Hub) Run() {
 				rebind.client.SessionID = rebind.sessionID
 			}
 			close(rebind.done)
+
+		case query := <-h.queryServerSubscribers:
+			query.reply <- h.collectServerSubscriberUserIDs(query.serverID)
 
 		case <-onlineCountC:
 			h.flushOnlineCounts()

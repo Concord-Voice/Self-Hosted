@@ -585,6 +585,7 @@ func (h *Handler) DeleteChannelGroup(c *gin.Context) {
 		return
 	}
 	h.authority.CompleteChannelAuthorityMutationWithRotations(c.Request.Context(), serverID, lockedChannelIDs, plan, rotations, deniedByChannel)
+	h.authority.AnnounceChannelPermissionsUpdated(c.Request.Context(), serverID, lockedChannelIDs)
 	h.authority.LogAdministratorOverrideStrips(c.Request.Context(), serverID, userID, rbac.StripCauseChannelGroupDelete, strips, rotations)
 
 	h.log.Info("Channel group deleted", "group_id", groupID, "user_id", userID)
@@ -684,6 +685,10 @@ func (h *Handler) deleteChannelGroupAuthorityTx(ctx context.Context, tx *sql.Tx,
 	if err != nil {
 		return actualIDs, nil, nil, nil, strips, err
 	}
+	connectedBefore, err := h.authority.CaptureConnectedChannelViewersTx(ctx, tx, serverID, fenceIDs)
+	if err != nil {
+		return actualIDs, nil, nil, nil, strips, err
+	}
 	if strips, err = deleteChannelGroupChildrenTx(ctx, tx, serverID, groupID, actualIDs); err != nil {
 		return actualIDs, nil, nil, nil, strips, err
 	}
@@ -696,6 +701,10 @@ func (h *Handler) deleteChannelGroupAuthorityTx(ctx context.Context, tx *sql.Tx,
 		return actualIDs, nil, nil, nil, strips, err
 	}
 	rotations, deniedByChannel, err := h.authority.RevokeDeniedChannelKeyCandidatesTx(ctx, tx, serverID, userID, fenceIDs, candidates)
+	if err != nil {
+		return actualIDs, nil, nil, nil, strips, err
+	}
+	deniedByChannel, err = h.authority.MergeLostConnectedViewersTx(ctx, tx, serverID, connectedBefore, deniedByChannel)
 	if err != nil {
 		return actualIDs, nil, nil, nil, strips, err
 	}
@@ -1167,6 +1176,7 @@ func (h *Handler) reorderSyncedChannels(c *gin.Context, serverID, userID string,
 		return
 	}
 	h.authority.CompleteChannelAuthorityMutationWithRotations(c.Request.Context(), serverID, affected, plan, rotations, deniedByChannel)
+	h.authority.AnnounceChannelPermissionsUpdated(c.Request.Context(), serverID, affected)
 	h.authority.LogAdministratorOverrideStrips(c.Request.Context(), serverID, userID, rbac.StripCauseChannelReorder, strips, rotations)
 	remaining := filterDeletedReorderedChannels(req.Channels, authorityRotationDeletedChannelIDs(rotations))
 	if len(remaining) > 0 {
@@ -1237,10 +1247,18 @@ func (h *Handler) reorderChannelAuthorityTx(ctx context.Context, tx *sql.Tx, req
 	if err != nil {
 		return affected, nil, nil, err
 	}
+	connectedBefore, err := h.authority.CaptureConnectedChannelViewersTx(ctx, tx, request.serverID, fenceIDs)
+	if err != nil {
+		return affected, nil, nil, err
+	}
 	if err := applyReorderedChannelChangesTx(ctx, tx, request.serverID, request.reorder, locked, strips, actorPerms); err != nil {
 		return affected, nil, nil, err
 	}
 	rotations, deniedByChannel, err := h.authority.RevokeDeniedChannelKeyCandidatesTx(ctx, tx, request.serverID, request.userID, fenceIDs, candidates)
+	if err != nil {
+		return affected, nil, nil, err
+	}
+	deniedByChannel, err = h.authority.MergeLostConnectedViewersTx(ctx, tx, request.serverID, connectedBefore, deniedByChannel)
 	if err != nil {
 		return affected, nil, nil, err
 	}

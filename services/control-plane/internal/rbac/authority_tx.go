@@ -671,6 +671,10 @@ func (h *Handler) runServerChannelKeyAuthorityWrite(
 	if err != nil {
 		return result, err
 	}
+	connectedBefore, err := h.CaptureConnectedChannelViewersTx(ctx, tx, serverID, locked.all)
+	if err != nil {
+		return result, err
+	}
 	fenceChannelIDs := locked.all
 	writeErr := write(ctx, tx)
 	if writeErr != nil && !errors.Is(writeErr, errChannelAuthorityMutationNoop) {
@@ -697,6 +701,10 @@ func (h *Handler) runServerChannelKeyAuthorityWrite(
 	result.Rotations, result.DeniedByChannel, err = h.RevokeDeniedChannelKeyCandidatesTx(
 		ctx, tx, serverID, actorID, fenceChannelIDs, candidates,
 	)
+	if err != nil {
+		return result, err
+	}
+	result.DeniedByChannel, err = h.MergeLostConnectedViewersTx(ctx, tx, serverID, connectedBefore, result.DeniedByChannel)
 	return result, err
 }
 
@@ -840,10 +848,22 @@ func (h *Handler) fencePostStateLossTx(
 	if err != nil {
 		return nil, nil, err
 	}
+	connectedBefore, err := h.CaptureConnectedChannelViewersTx(ctx, tx, serverID, fenceChannelIDs)
+	if err != nil {
+		return nil, nil, err
+	}
 	if err := write(); err != nil {
 		return nil, nil, err
 	}
-	return h.revokeDeniedChannelKeyCandidatesTx(ctx, tx, serverID, actor, fenceChannelIDs, candidates)
+	rotations, deniedByChannel, err := h.revokeDeniedChannelKeyCandidatesTx(ctx, tx, serverID, actor, fenceChannelIDs, candidates)
+	if err != nil {
+		return nil, nil, err
+	}
+	deniedByChannel, err = h.MergeLostConnectedViewersTx(ctx, tx, serverID, connectedBefore, deniedByChannel)
+	if err != nil {
+		return nil, nil, err
+	}
+	return rotations, deniedByChannel, nil
 }
 
 // FenceKnownLossTx is the tx-local coordinator for a caller that already
@@ -1195,19 +1215,18 @@ func (h *Handler) CompleteChannelAuthorityMutationWithRotations(
 	defer cancel()
 	h.invalidateSyncedChannelCaches(safeCtx, serverID, channelIDs)
 	h.presenceExecute(plan)
-	if len(rotations) == 0 {
-		return
-	}
-	rotator := keyrotation.NewContextRotator(
-		h.db, h.log, h.resolver.CanDistributeChannelKeyTx,
-		websocket.KeyRevocationContextBroadcaster(h.hub),
-	)
-	for _, rotation := range rotations {
-		if err := rotator.BroadcastContext(safeCtx, rotation); err != nil {
-			h.log.Error("topology key revocation delivery failed", "failure_class", "key_revocation_delivery")
+	if len(rotations) > 0 {
+		rotator := keyrotation.NewContextRotator(
+			h.db, h.log, h.resolver.CanDistributeChannelKeyTx,
+			websocket.KeyRevocationContextBroadcaster(h.hub),
+		)
+		for _, rotation := range rotations {
+			if err := rotator.BroadcastContext(safeCtx, rotation); err != nil {
+				h.log.Error("topology key revocation delivery failed", "failure_class", "key_revocation_delivery")
+			}
 		}
 	}
-	if h.hub == nil {
+	if h.hub == nil || len(deniedByChannel) == 0 {
 		return
 	}
 	for channelID, userIDs := range deniedByChannel {
